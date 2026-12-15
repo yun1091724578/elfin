@@ -333,6 +333,7 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         &parsed_src,
     ));
     violations.extend(crate::arch_hygiene::check_too_many_arguments_ratchet(
+        repo_root,
         &parsed_src,
     ));
     violations.extend(crate::arch_hygiene::check_readme_corin_version_sync(

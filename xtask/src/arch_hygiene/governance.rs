@@ -342,39 +342,111 @@ pub(crate) fn check_too_many_arguments_ratchet_with(
 }
 
 pub(crate) fn check_too_many_arguments_ratchet(
+    repo_root: &Path,
     parsed_crates: &[ParsedCrateSources],
 ) -> Vec<String> {
-    check_too_many_arguments_ratchet_with(parsed_crates, TOO_MANY_ARGS_EXEMPTIONS)
+    let mut violations =
+        check_too_many_arguments_ratchet_with(parsed_crates, TOO_MANY_ARGS_EXEMPTIONS);
+    // Dogfood our own zero-exemption ratchet on `xtask/src/**` too so governance code never
+    // silently exempts itself from production lint standards.
+    let xtask_src = repo_root.join("xtask").join("src");
+    if xtask_src.is_dir() {
+        let mut paths = Vec::new();
+        crate::arch::collect_rs_files(&xtask_src, &mut paths);
+        for path in paths {
+            let label = crate::arch::rel_posix(&path, repo_root);
+            if let Ok(source) = std::fs::read_to_string(&path) {
+                if let Ok(ast) = syn::parse_file(&source) {
+                    let count = count_allow_lint_in_file(&ast, "clippy::too_many_arguments");
+                    if count > 0 {
+                        violations.push(format!(
+                            "{label}: xtask 自身也不允许使用 `#[allow(clippy::too_many_arguments)]`（发现 {count} 处）。Fix: 用参数结构体收口函数签名"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    violations
 }
 
 // ============================================================================
-// 3. README <-> Cargo.toml `corin` Version Sync Guard
+// 3. README <-> Cargo.toml `corin` Version Sync Guard (Fail-Closed on 0 Hits)
 // ============================================================================
+
+fn extract_semver_prefix(s: &str) -> Option<&str> {
+    let end = s
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    let cand = &s[..end];
+    let parts: Vec<&str> = cand.split('.').collect();
+    if parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+fn extract_corin_version_from_cargo_toml(root_cargo_toml: &str) -> Option<String> {
+    for line in root_cargo_toml.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("corin = ") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(unquoted) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if extract_semver_prefix(unquoted) == Some(unquoted) {
+                return Some(unquoted.to_string());
+            }
+        }
+        // Also support inline-table form: `corin = { version = "1.4.0", ... }`.
+        if rest.starts_with('{') {
+            if let Some(after_ver) = rest.split("version").nth(1) {
+                let after_eq = after_ver.trim_start().strip_prefix('=')?.trim_start();
+                if let Some(after_q) = after_eq.strip_prefix('"') {
+                    if let Some(end_q) = after_q.find('"') {
+                        let ver = &after_q[..end_q];
+                        if extract_semver_prefix(ver) == Some(ver) {
+                            return Some(ver.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 pub(crate) fn check_readme_corin_version_sync_str(
     root_cargo_toml: &str,
     readme_md: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    let expected_ver = root_cargo_toml.lines().find_map(|line| {
-        let trimmed = line.trim();
-        let rest = trimmed.strip_prefix("corin = ")?;
-        let unquoted = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
-        Some(unquoted.to_string())
-    });
-
-    let Some(expected) = expected_ver else {
+    let Some(expected) = extract_corin_version_from_cargo_toml(root_cargo_toml) else {
+        violations.push(
+            "Cargo.toml: 未能从根 Cargo.toml 解析 `corin` 版本号（fail closed）。Fix: 检查 `[workspace.dependencies]` 中的 `corin` 声明"
+                .to_string(),
+        );
         return violations;
     };
 
-    // Detect stale `corin` version references in README.md such as ``[`corin`](...) `0.3.0` `` or
-    // `` `corin-process` `0.3.0` ``.
+    let mut matched_citations = 0usize;
+
+    // Detect stale `corin` version references in README.md across BOTH structured markdown forms
+    // (``[`corin`](...) `X.Y.Z` ``, `` `corin-process` `X.Y.Z` ``) AND prose references
+    // (`Corin X.Y.Z`, `corin X.Y.Z`, `corin-process X.Y.Z`). Fail closed if 0 citations match so
+    // a README wording change can never silently turn this guard into a no-op green light.
     for (idx, line) in readme_md.lines().enumerate() {
         let line_no = idx + 1;
+        let mut seen_on_line = BTreeSet::new();
         for marker in ["[`corin`](", "`corin-process` `"] {
             if let Some(pos) = line.find(marker) {
                 let tail = &line[pos + marker.len()..];
-                // Find the next backtick-wrapped version token `X.Y.Z` on the same line.
                 let search = if marker.ends_with('`') {
                     tail
                 } else if let Some(after_link) = tail.find(") `") {
@@ -384,15 +456,53 @@ pub(crate) fn check_readme_corin_version_sync_str(
                 };
                 if let Some(end_bt) = search.find('`') {
                     let cited = &search[..end_bt];
-                    if cited != expected && cited.chars().next().is_some_and(|c| c.is_ascii_digit())
-                    {
-                        violations.push(format!(
-                            "README.md:{line_no}: 文档引用 corin 版本 `{cited}`，与根 Cargo.toml 锁定的 `{expected}` 不一致。Fix: 同步更新 README.md 版本号"
-                        ));
+                    if extract_semver_prefix(cited) == Some(cited) {
+                        matched_citations += 1;
+                        seen_on_line.insert((pos, cited.to_string()));
+                        if cited != expected {
+                            violations.push(format!(
+                                "README.md:{line_no}: 文档引用 corin 版本 `{cited}`，与根 Cargo.toml 锁定的 `{expected}` 不一致。Fix: 同步更新 README.md 版本号"
+                            ));
+                        }
                     }
                 }
             }
         }
+
+        // Prose scan: case-insensitive `corin <X.Y.Z>` or `corin-process <X.Y.Z>` (optionally backticked).
+        let lower = line.to_ascii_lowercase();
+        for needle in ["corin-process ", "corin "] {
+            let mut offset = 0usize;
+            while let Some(rel) = lower[offset..].find(needle) {
+                let abs = offset + rel;
+                let prev_is_ident = abs > 0
+                    && matches!(
+                        lower.as_bytes()[abs - 1],
+                        b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'
+                    );
+                offset = abs + needle.len();
+                if prev_is_ident {
+                    continue;
+                }
+                let after = line[offset..].trim_start_matches('`');
+                if let Some(cited) = extract_semver_prefix(after) {
+                    if !seen_on_line.iter().any(|(_, c)| c == cited) {
+                        matched_citations += 1;
+                        if cited != expected {
+                            violations.push(format!(
+                                "README.md:{line_no}: 文档引用 corin 版本 `{cited}`，与根 Cargo.toml 锁定的 `{expected}` 不一致。Fix: 同步更新 README.md 版本号"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if matched_citations == 0 {
+        violations.push(format!(
+            "README.md: 未检测到任何 Corin 版本号引用（期望与根 Cargo.toml 锁定的 `{expected}` 对齐，fail closed 以防门禁静默空转）。Fix: 在 README.md 中明示 `Corin {expected}`"
+        ));
     }
 
     violations

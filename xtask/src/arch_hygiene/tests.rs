@@ -91,75 +91,76 @@ fn intra_crate_dag_guard_catches_2_and_3_node_cycles_including_reexport_and_bott
 }
 
 #[test]
-fn intra_crate_tier_order_blocks_upward_edges_unregistered_modules_and_stale_specs() {
-    let tiers = &[
-        ModuleTierSpec {
-            crate_dir: "demo",
-            module_prefix: "error",
-            subtree: false,
-            tier: 0,
-        },
-        ModuleTierSpec {
-            crate_dir: "demo",
-            module_prefix: "policy",
-            subtree: true,
-            tier: 1,
-        },
-        ModuleTierSpec {
-            crate_dir: "demo",
-            module_prefix: "run",
-            subtree: true,
-            tier: 2,
-        },
-        ModuleTierSpec {
-            crate_dir: "demo",
-            module_prefix: "ghost",
-            subtree: false,
-            tier: 3,
-        },
-    ];
+fn intra_crate_role_layering_blocks_upward_edges_and_stale_overrides() {
+    let overrides = &[ModuleTierSpec {
+        crate_dir: "demo",
+        module_prefix: "ghost",
+        subtree: false,
+        tier: 3,
+    }];
 
-    // 1. Upward edge (policy tier 1 -> run tier 2), unregistered module (`orphan`),
-    //    and stale tier spec (`ghost`) all fail closed.
+    // 1. Upward role edge (domain role 0 -> service role 2, service role 2 -> plugin role 3),
+    //    stale override spec (`ghost`), AND automatic zero-registration domain module (`fresh`)
+    //    all behave as designed.
     let bad = synthetic_crate(
         "demo",
         "demo",
         &[
             ("error.rs", "pub struct Err;"),
-            ("policy/context.rs", "use crate::run::turn::T;"),
-            ("run/turn.rs", "use crate::error::Err; pub struct T;"),
-            ("orphan.rs", "pub struct Unregistered;"),
+            ("domain_a.rs", "use crate::service::Svc;"),
+            ("service.rs", "use crate::plugin::Plg; pub struct Svc;"),
+            ("plugin.rs", "use crate::error::Err; pub struct Plg;"),
+            ("fresh.rs", "pub struct ZeroFrictionNewDomainModule;"),
         ],
     );
-    let v = check_crate_module_dag_and_tiers(&bad, tiers, true);
+    let v = check_crate_module_dag_and_tiers(&bad, overrides, true);
     assert!(
-        v.iter().any(|m| m.contains("逆向跨层依赖")),
-        "upward tier edge must fail: {v:?}"
+        v.iter()
+            .any(|m| m.contains("逆向跨层依赖") && m.contains("domain_a")),
+        "domain -> service upward role edge must fail: {v:?}"
     );
     assert!(
         v.iter()
-            .any(|m| m.contains("未在 INTRA_CRATE_MODULE_TIERS 登记") && m.contains("orphan")),
-        "unregistered module must fail closed: {v:?}"
+            .any(|m| m.contains("逆向跨层依赖") && m.contains("service")),
+        "service -> plugin upward role edge must fail: {v:?}"
+    );
+    assert!(
+        !v.iter().any(|m| m.contains("fresh")),
+        "new domain module must work automatically without manual registration: {v:?}"
     );
     assert!(
         v.iter()
             .any(|m| m.contains("过期条目") && m.contains("ghost")),
-        "stale tier entry must fail: {v:?}"
+        "stale role override entry must fail: {v:?}"
     );
 
-    // 2. Clean downward DAG with exact tier coverage passes.
-    let clean_tiers = &tiers[..3];
+    // 2. Clean downward Corin role layering passes with zero manual entries.
     let clean = synthetic_crate(
         "demo",
         "demo",
         &[
             ("error.rs", "pub struct Err;"),
-            ("policy/context.rs", "use crate::error::Err;"),
-            ("run/turn.rs", "use crate::policy::context;"),
+            ("policy/context.rs", "use crate::error::Err; pub struct C;"),
+            ("service.rs", "use crate::policy::context::C; pub struct S;"),
+            ("plugin.rs", "use crate::service::S;"),
         ],
     );
-    let v_ok = check_crate_module_dag_and_tiers(&clean, clean_tiers, true);
-    assert!(v_ok.is_empty(), "clean tiered DAG must pass: {v_ok:?}");
+    let v_ok = check_crate_module_dag_and_tiers(&clean, &[], true);
+    assert!(v_ok.is_empty(), "clean Corin role DAG must pass: {v_ok:?}");
+
+    // 3. Role precedence: `service::tests`, `plugin::sub`, `interceptor::sub` all resolve to role 3,
+    //    `service::core` resolves to role 1, `service::handlers` to role 2, and domain modules to 0.
+    assert_eq!(default_corin_module_role("error"), 0);
+    assert_eq!(default_corin_module_role("policy::context"), 0);
+    assert_eq!(default_corin_module_role("service::core"), 1);
+    assert_eq!(default_corin_module_role("service"), 2);
+    assert_eq!(default_corin_module_role("service::handlers"), 2);
+    assert_eq!(default_corin_module_role("service::tests"), 3);
+    assert_eq!(default_corin_module_role("plugin"), 3);
+    assert_eq!(default_corin_module_role("plugin::sub"), 3);
+    assert_eq!(default_corin_module_role("interceptor"), 3);
+    assert_eq!(default_corin_module_role("interceptor::sub"), 3);
+    assert_eq!(default_corin_module_role("tests"), 3);
 }
 
 #[test]
@@ -527,16 +528,49 @@ fn too_many_arguments_ratchet_catches_new_growth_and_stale_exemptions() {
 fn readme_corin_version_sync_guard_catches_stale_version_drift() {
     use super::governance::check_readme_corin_version_sync_str;
 
-    let cargo = "[workspace.dependencies]\ncorin = \"1.0.0\"\ncorin-process = \"1.0.0\"\n";
+    let cargo = "[workspace.dependencies]\ncorin = \"1.4.0\"\ncorin-process = \"1.4.0\"\n";
     let stale_readme =
         "基于 [`corin`](https://crates.io/crates/corin) `0.3.0` 与 `corin-process` `0.3.0`。\n";
     let v = check_readme_corin_version_sync_str(cargo, stale_readme);
     assert_eq!(v.len(), 2, "both stale versions must fail: {v:?}");
 
-    let fresh_readme =
-        "基于 [`corin`](https://crates.io/crates/corin) `1.0.0` 与 `corin-process` `1.0.0`。\n";
+    let stale_prose = "基于 Corin 的运行时。Corin 1.2.0 由 Cargo 从 crates.io 获取。\n";
+    let v_prose = check_readme_corin_version_sync_str(cargo, stale_prose);
+    assert_eq!(
+        v_prose.len(),
+        1,
+        "stale prose Corin version must fail: {v_prose:?}"
+    );
+
+    let zero_match = "基于 Corin 的运行时，未写版本号。\n";
+    let v_zero = check_readme_corin_version_sync_str(cargo, zero_match);
+    assert!(
+        v_zero
+            .iter()
+            .any(|m| m.contains("未检测到任何 Corin 版本号引用")),
+        "zero citations must fail closed instead of silently passing: {v_zero:?}"
+    );
+
+    let fresh_readme = "基于 Corin 的运行时。Corin 1.4.0 由 Cargo 从 crates.io 获取。\n";
     let ok = check_readme_corin_version_sync_str(cargo, fresh_readme);
-    assert!(ok.is_empty(), "matching versions must pass: {ok:?}");
+    assert!(ok.is_empty(), "matching prose version must pass: {ok:?}");
+
+    // Inline-table `corin = { version = "1.4.0", ... }` must also be parsed accurately.
+    let table_cargo =
+        "[workspace.dependencies]\ncorin = { version = \"1.4.0\", default-features = false }\n";
+    assert!(check_readme_corin_version_sync_str(table_cargo, fresh_readme).is_empty());
+    assert_eq!(
+        check_readme_corin_version_sync_str(table_cargo, stale_prose).len(),
+        1
+    );
+
+    // Missing `corin` version in Cargo.toml must fail closed rather than silently passing.
+    let missing_cargo = "[workspace.dependencies]\nserde = \"1.0\"\n";
+    assert!(
+        check_readme_corin_version_sync_str(missing_cargo, fresh_readme)
+            .iter()
+            .any(|m| m.contains("未能从根 Cargo.toml 解析"))
+    );
 }
 
 #[test]

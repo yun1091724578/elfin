@@ -1,5 +1,5 @@
 use super::governance::is_test_context_attrs;
-use super::{ModuleTierSpec, ParsedCrateSources, INTRA_CRATE_MODULE_TIERS};
+use super::{ModuleTierSpec, ParsedCrateSources, INTRA_CRATE_ROLE_OVERRIDES};
 use crate::arch::{has_cfg_test, ident_name};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::{self, Visit};
@@ -333,6 +333,29 @@ fn resolve_module_tier(crate_dir: &str, module_id: &str, tiers: &[ModuleTierSpec
     best.map(|(_, _, tier)| tier)
 }
 
+/// Default coarse Corin architectural role for any intra-crate module without a manual override:
+/// - `0`: domain / core implementation (every normal module — zero manual registration, strictly
+///   acyclic via 3-color DFS);
+/// - `1`: service state core (`service::core`);
+/// - `2`: Corin service façade & handlers (`service` / `service::*`);
+/// - `3`: Corin plugin, interceptor, or test harness wiring
+///   (`plugin` / `plugin::*` / `interceptor` / `interceptor::*` / `tests` / `*::tests`).
+pub(crate) fn default_corin_module_role(module_id: &str) -> u8 {
+    if matches!(module_id, "plugin" | "interceptor" | "tests")
+        || module_id.starts_with("plugin::")
+        || module_id.starts_with("interceptor::")
+        || module_id.ends_with("::tests")
+    {
+        3
+    } else if module_id == "service::core" {
+        1
+    } else if module_id == "service" || module_id.starts_with("service::") {
+        2
+    } else {
+        0
+    }
+}
+
 fn detect_module_cycles(crate_dir: &str, adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Color {
@@ -341,66 +364,62 @@ fn detect_module_cycles(crate_dir: &str, adj: &BTreeMap<String, BTreeSet<String>
         Visited,
     }
 
-    let mut color: BTreeMap<String, Color> =
-        adj.keys().map(|k| (k.clone(), Color::Unvisited)).collect();
-    let mut stack: Vec<String> = Vec::new();
-    let mut reported: BTreeSet<String> = BTreeSet::new();
-    let mut violations = Vec::new();
+    struct CycleDfs<'a> {
+        crate_dir: &'a str,
+        adj: &'a BTreeMap<String, BTreeSet<String>>,
+        color: BTreeMap<String, Color>,
+        stack: Vec<String>,
+        reported: BTreeSet<String>,
+        violations: Vec<String>,
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dfs(
-        crate_dir: &str,
-        node: &str,
-        adj: &BTreeMap<String, BTreeSet<String>>,
-        color: &mut BTreeMap<String, Color>,
-        stack: &mut Vec<String>,
-        reported: &mut BTreeSet<String>,
-        violations: &mut Vec<String>,
-    ) {
-        color.insert(node.to_string(), Color::Visiting);
-        stack.push(node.to_string());
-        if let Some(neighbors) = adj.get(node) {
-            for next in neighbors {
-                match color.get(next).copied().unwrap_or(Color::Unvisited) {
-                    Color::Visiting => {
-                        if let Some(pos) = stack.iter().position(|n| n == next) {
-                            let mut chain = stack[pos..].to_vec();
-                            chain.push(next.clone());
-                            let rendered = chain.join(" -> ");
-                            if reported.insert(rendered.clone()) {
-                                violations.push(format!(
-                                    "crates/{crate_dir}/src: 检测到 crate 内部模块依赖环 `{rendered}`。\
-                                     Fix: 将双向共享的类型/常量下沉到更低层的独立模块（如 error/config/state），恢复单向无环 DAG"
-                                ));
+    impl CycleDfs<'_> {
+        fn visit(&mut self, node: &str) {
+            self.color.insert(node.to_string(), Color::Visiting);
+            self.stack.push(node.to_string());
+            if let Some(neighbors) = self.adj.get(node) {
+                for next in neighbors {
+                    match self.color.get(next).copied().unwrap_or(Color::Unvisited) {
+                        Color::Visiting => {
+                            if let Some(pos) = self.stack.iter().position(|n| n == next) {
+                                let mut chain = self.stack[pos..].to_vec();
+                                chain.push(next.clone());
+                                let rendered = chain.join(" -> ");
+                                if self.reported.insert(rendered.clone()) {
+                                    self.violations.push(format!(
+                                        "crates/{}/src: 检测到 crate 内部模块依赖环 `{rendered}`。\
+                                         Fix: 将双向共享的类型/常量下沉到更低层的独立模块（如 error/config/state），恢复单向无环 DAG",
+                                        self.crate_dir
+                                    ));
+                                }
                             }
                         }
+                        Color::Unvisited => self.visit(next),
+                        Color::Visited => {}
                     }
-                    Color::Unvisited => {
-                        dfs(crate_dir, next, adj, color, stack, reported, violations);
-                    }
-                    Color::Visited => {}
                 }
             }
+            self.stack.pop();
+            self.color.insert(node.to_string(), Color::Visited);
         }
-        stack.pop();
-        color.insert(node.to_string(), Color::Visited);
     }
+
+    let mut dfs = CycleDfs {
+        crate_dir,
+        adj,
+        color: adj.keys().map(|k| (k.clone(), Color::Unvisited)).collect(),
+        stack: Vec::new(),
+        reported: BTreeSet::new(),
+        violations: Vec::new(),
+    };
 
     let nodes: Vec<String> = adj.keys().cloned().collect();
     for node in nodes {
-        if color.get(&node).copied().unwrap_or(Color::Unvisited) == Color::Unvisited {
-            dfs(
-                crate_dir,
-                &node,
-                adj,
-                &mut color,
-                &mut stack,
-                &mut reported,
-                &mut violations,
-            );
+        if dfs.color.get(&node).copied().unwrap_or(Color::Unvisited) == Color::Unvisited {
+            dfs.visit(&node);
         }
     }
-    violations
+    dfs.violations
 }
 
 /// Collect every non-test inline `pub mod foo { ... }` declaration inside a production file so
@@ -831,8 +850,8 @@ pub(crate) fn check_crate_module_dag_and_tiers(
         if !file.is_bin {
             for inline_mod in collect_inline_pub_mods(&file.ast) {
                 violations.push(format!(
-                    "{}: 禁止在生产代码中声明内联 `pub mod {inline_mod} {{ ... }}`（会绕过 INTRA_CRATE_MODULE_TIERS 层级登记）。\
-                     Fix: 将 `{inline_mod}` 拆分为独立文件并在 xtask/src/arch_hygiene/mod.rs::INTRA_CRATE_MODULE_TIERS 显式登记层级",
+                    "{}: 禁止在生产代码中声明内联 `pub mod {inline_mod} {{ ... }}`（会绕过文件级模块 DAG 与 Corin 角色分层检查）。\
+                     Fix: 将 `{inline_mod}` 拆分为独立文件模块（默认自动按 Corin 角色归类，无需手工登记）",
                     file.rel_posix
                 ));
             }
@@ -895,22 +914,9 @@ pub(crate) fn check_crate_module_dag_and_tiers(
     if enforce_tier_registration {
         let mut tier_by_mod: BTreeMap<String, u8> = BTreeMap::new();
         for src_mod in adj.keys() {
-            let file_label = file_for_module
-                .get(src_mod)
-                .map(String::as_str)
-                .unwrap_or(src_mod.as_str());
-            match resolve_module_tier(parsed_crate.spec.dir_name, src_mod, tiers) {
-                Some(t) => {
-                    tier_by_mod.insert(src_mod.clone(), t);
-                }
-                None => {
-                    violations.push(format!(
-                        "{file_label}: 未在 INTRA_CRATE_MODULE_TIERS 登记的新模块 `{}`::`{src_mod}`（fail closed）。\
-                         Fix: 在 xtask/src/arch_hygiene/mod.rs::INTRA_CRATE_MODULE_TIERS 中为该模块明确分配层级",
-                        parsed_crate.spec.dir_name
-                    ));
-                }
-            }
+            let role = resolve_module_tier(parsed_crate.spec.dir_name, src_mod, tiers)
+                .unwrap_or_else(|| default_corin_module_role(src_mod));
+            tier_by_mod.insert(src_mod.clone(), role);
         }
 
         for (src_mod, targets) in &adj {
@@ -927,8 +933,8 @@ pub(crate) fn check_crate_module_dag_and_tiers(
                 };
                 if target_tier > src_tier {
                     violations.push(format!(
-                        "{file_label}: 内部模块逆向跨层依赖 `{src_mod}` (tier {src_tier}) -> `{target_mod}` (tier {target_tier})。\
-                         Fix: 将共享定义下沉到 <= tier {src_tier} 的模块，或通过参数/trait 反转依赖方向"
+                        "{file_label}: 内部模块逆向跨层依赖 `{src_mod}` (role {src_tier}) -> `{target_mod}` (role {target_tier})。\
+                         Fix: 将共享定义下沉到更低层（domain=0 / service::core=1 / service=2 / plugin=3），或通过参数/trait 反转依赖方向"
                     ));
                 }
             }
@@ -948,14 +954,14 @@ pub(crate) fn check_crate_module_dag_and_tiers(
                 };
                 if owner_tier >= src_tier {
                     violations.push(format!(
-                        "{file_label}: 禁止跨模块同层/逆向固有实现 `impl {ty_name}`（`{src_mod}` tier {src_tier} 为 `{owner_mod}` tier {owner_tier} 定义的类型添加固有方法，会形成隐蔽耦合）。\
-                         Fix: 将逻辑提取为自由函数并按严格向下层级调用，或将类型定义下沉到 < tier {src_tier} 的模块"
+                        "{file_label}: 禁止跨模块同层/逆向固有实现 `impl {ty_name}`（`{src_mod}` role {src_tier} 为 `{owner_mod}` role {owner_tier} 定义的类型添加固有方法，会形成隐蔽耦合）。\
+                         Fix: 将逻辑提取为自由函数，或保持固有方法定义在类型所属模块内"
                     ));
                 }
             }
         }
 
-        // Liveness check: reject stale non-subtree tier specs that match no live module.
+        // Liveness check: reject stale explicit role override specs that match no live module.
         for spec in tiers {
             if spec.crate_dir != parsed_crate.spec.dir_name {
                 continue;
@@ -968,8 +974,8 @@ pub(crate) fn check_crate_module_dag_and_tiers(
             });
             if !matched {
                 violations.push(format!(
-                    "INTRA_CRATE_MODULE_TIERS 存在过期条目 (`{}`, `{}`)，磁盘上无对应模块。\
-                     Fix: 删除该过期层级登记条目",
+                    "INTRA_CRATE_ROLE_OVERRIDES 存在过期条目 (`{}`, `{}`)，磁盘上无对应模块。\
+                     Fix: 删除该过期角色覆盖条目",
                     spec.crate_dir, spec.module_prefix
                 ));
             }
@@ -984,7 +990,7 @@ pub(crate) fn check_intra_crate_module_dags(parsed: &[ParsedCrateSources]) -> Ve
     for crate_src in parsed {
         violations.extend(check_crate_module_dag_and_tiers(
             crate_src,
-            INTRA_CRATE_MODULE_TIERS,
+            INTRA_CRATE_ROLE_OVERRIDES,
             true,
         ));
     }
