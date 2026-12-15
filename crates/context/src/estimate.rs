@@ -2,7 +2,8 @@
 
 use elfin_ir::{
     context_request_fingerprint, message_content_byte_size, messages_prefix_fingerprint,
-    ContentBlock, Message, ToolDefinition, ToolResultMessage, UsageCheckpoint, UserContent,
+    AssistantMessage, ContentBlock, Message, ToolDefinition, ToolResultMessage, UsageCheckpoint,
+    UserContent,
 };
 
 /// Fixed conservative token cost per attached image (instead of dividing raw base64 bytes by 4,
@@ -278,54 +279,59 @@ pub(crate) fn message_len_and_tokens_with_options(
             }
             (bytes, tokens)
         }
-        Message::Assistant(asst) => {
-            let mut bytes = 0usize;
-            let mut tokens = MESSAGE_FRAMING_TOKENS;
-            for block in &asst.content {
-                match block {
-                    ContentBlock::Text { text, .. } => {
-                        bytes = bytes.saturating_add(text.len());
-                        tokens = tokens.saturating_add(estimate_text_tokens(text));
-                    }
-                    ContentBlock::Thinking { .. } if opts.strip_reasoning => {}
-                    ContentBlock::Thinking {
-                        thinking,
-                        signature,
-                        ..
-                    } => {
-                        let sig_len = signature.as_deref().map_or(0, str::len);
-                        bytes = bytes.saturating_add(thinking.len()).saturating_add(sig_len);
-                        tokens = tokens
-                            .saturating_add(estimate_text_tokens(thinking))
-                            .saturating_add(sig_len.div_ceil(4));
-                    }
-                    ContentBlock::RedactedThinking { .. } if opts.strip_reasoning => {}
-                    ContentBlock::RedactedThinking { data } => {
-                        bytes = bytes.saturating_add(data.len());
-                        tokens = tokens.saturating_add(data.len().div_ceil(4));
-                    }
-                    ContentBlock::ToolCall {
-                        name,
-                        raw_arguments,
-                        arguments,
-                        ..
-                    } => {
-                        let (args_len, args_tokens) = if !raw_arguments.is_empty() {
-                            (raw_arguments.len(), estimate_text_tokens(raw_arguments))
-                        } else {
-                            json_value_len_and_tokens(arguments)
-                        };
-                        bytes = bytes.saturating_add(name.len()).saturating_add(args_len);
-                        tokens = tokens
-                            .saturating_add(estimate_text_tokens(name))
-                            .saturating_add(args_tokens);
-                    }
-                }
-            }
-            (bytes, tokens)
-        }
+        Message::Assistant(asst) => assistant_len_and_tokens_with_options(asst, opts),
         Message::ToolResult(tr) => tool_result_len_and_tokens(tr, opts),
     }
+}
+
+pub(crate) fn assistant_len_and_tokens_with_options(
+    asst: &AssistantMessage,
+    opts: EstimateOptions,
+) -> (usize, usize) {
+    let mut bytes = 0usize;
+    let mut tokens = MESSAGE_FRAMING_TOKENS;
+    for block in &asst.content {
+        match block {
+            ContentBlock::Text { text, .. } => {
+                bytes = bytes.saturating_add(text.len());
+                tokens = tokens.saturating_add(estimate_text_tokens(text));
+            }
+            ContentBlock::Thinking { .. } if opts.strip_reasoning => {}
+            ContentBlock::Thinking {
+                thinking,
+                signature,
+                ..
+            } => {
+                let sig_len = signature.as_deref().map_or(0, str::len);
+                bytes = bytes.saturating_add(thinking.len()).saturating_add(sig_len);
+                tokens = tokens
+                    .saturating_add(estimate_text_tokens(thinking))
+                    .saturating_add(sig_len.div_ceil(4));
+            }
+            ContentBlock::RedactedThinking { .. } if opts.strip_reasoning => {}
+            ContentBlock::RedactedThinking { data } => {
+                bytes = bytes.saturating_add(data.len());
+                tokens = tokens.saturating_add(data.len().div_ceil(4));
+            }
+            ContentBlock::ToolCall {
+                name,
+                raw_arguments,
+                arguments,
+                ..
+            } => {
+                let (args_len, args_tokens) = if !raw_arguments.is_empty() {
+                    (raw_arguments.len(), estimate_text_tokens(raw_arguments))
+                } else {
+                    json_value_len_and_tokens(arguments)
+                };
+                bytes = bytes.saturating_add(name.len()).saturating_add(args_len);
+                tokens = tokens
+                    .saturating_add(estimate_text_tokens(name))
+                    .saturating_add(args_tokens);
+            }
+        }
+    }
+    (bytes, tokens)
 }
 
 pub(crate) fn tool_result_len_and_tokens(

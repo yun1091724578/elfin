@@ -3,11 +3,27 @@
 
 use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::estimate::{
-    estimate_text_tokens, estimate_user_content_tokens_with_options,
-    message_len_and_tokens_with_options, tool_result_len_and_tokens, user_content_bytes,
-    EstimateOptions, HistoryScan, MESSAGE_FRAMING_TOKENS,
+    assistant_len_and_tokens_with_options, estimate_text_tokens,
+    estimate_user_content_tokens_with_options, message_len_and_tokens_with_options,
+    tool_result_len_and_tokens, user_content_bytes, EstimateOptions, HistoryScan,
+    MESSAGE_FRAMING_TOKENS,
 };
-use elfin_ir::{CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent};
+use elfin_ir::{
+    AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
+};
+
+/// Default preview byte budget for folded `ToolResult` markers at compaction level 0/1.
+/// Shared by `build_working_and_scan` and `prune_old_tool_results` so frozen KV-Cache prefixes
+/// remain byte-identical across turns.
+pub(crate) const DEFAULT_PRUNE_PREVIEW_BYTES: usize = 320;
+/// Compact preview byte budget at high overflow escalation (`compaction_level >= 2`).
+pub(crate) const COMPACT_PRUNE_PREVIEW_BYTES: usize = 128;
+/// Minimum serialized argument byte size before an old `ToolCall` inside `..pruned_until` has
+/// oversized string fields (such as `write_file.content` or `apply_patch.patch`) compacted.
+const FOLDED_TOOL_CALL_ARGS_MIN_BYTES: usize = 2_048;
+/// Minimum individual JSON string field byte length eligible for old `ToolCall` field folding.
+const FOLDED_TOOL_CALL_FIELD_MIN_BYTES: usize = 512;
+const PRUNED_ARG_PREFIX: &str = "[pruned old arg (";
 
 pub(crate) fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
     Message::synthetic_user_text(
@@ -49,7 +65,12 @@ pub(crate) fn build_working_and_scan(
         .min(tail.len());
     for (idx, msg) in tail.iter().enumerate() {
         let out_msg = if idx < fold_count {
-            clone_with_fold(msg, min_fold_bytes, 160, emit_artifact_pointers)
+            clone_with_fold(
+                msg,
+                min_fold_bytes,
+                DEFAULT_PRUNE_PREVIEW_BYTES,
+                emit_artifact_pointers,
+            )
         } else {
             msg.clone()
         };
@@ -80,9 +101,31 @@ pub(crate) struct PruneOutcome {
     pub(crate) artifacts: Vec<FoldedArtifact>,
 }
 
+fn find_fold_cutoff_index(
+    messages: &[Message],
+    total_tool_results: usize,
+    keep_recent: usize,
+) -> Option<usize> {
+    if total_tool_results <= keep_recent {
+        return None;
+    }
+    let fold_count = total_tool_results - keep_recent;
+    let mut seen = 0usize;
+    for (idx, msg) in messages.iter().enumerate() {
+        if matches!(msg, Message::ToolResult(_)) {
+            seen += 1;
+            if seen == fold_count {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 /// Dry-run estimate of net tokens that [`prune_old_tool_results`] would reclaim without mutating
-/// `messages`. Used by Stage 1 hysteresis to avoid advancing `pruned_until` (and breaking
-/// provider KV-Cache) for tiny incremental savings on every turn.
+/// `messages` (including old `ToolResult` payloads, old unsigned `Thinking` blocks, and oversized
+/// old `ToolCall` arguments inside the foldable prefix). Used by Stage 1 hysteresis to avoid
+/// advancing `pruned_until` (and breaking provider KV-Cache) for tiny per-turn savings.
 pub(crate) fn estimate_prunable_token_savings(
     messages: &[Message],
     total_tool_results: usize,
@@ -92,40 +135,48 @@ pub(crate) fn estimate_prunable_token_savings(
     emit_artifact_pointers: bool,
     estimate_opts: EstimateOptions,
 ) -> usize {
-    if total_tool_results <= keep_recent {
+    let Some(cutoff_idx) = find_fold_cutoff_index(messages, total_tool_results, keep_recent) else {
         return 0;
-    }
-    let fold_count = total_tool_results - keep_recent;
-    let mut seen = 0usize;
+    };
     let mut saved_tokens = 0usize;
-    for msg in messages {
-        if seen == fold_count {
-            break;
-        }
-        if let Message::ToolResult(tr) = msg {
-            seen += 1;
-            if let Some((folded, _)) = try_fold_tool_result_content(
-                tr,
-                min_fold_bytes,
-                preview_bytes,
-                emit_artifact_pointers,
-                false,
-            ) {
-                let (_, before) = tool_result_len_and_tokens(tr, estimate_opts);
-                let context_block_tokens = tr
-                    .context_blocks
-                    .iter()
-                    .map(|b| estimate_text_tokens(b))
-                    .fold(0usize, usize::saturating_add);
-                let after = MESSAGE_FRAMING_TOKENS
-                    .saturating_add(estimate_text_tokens(&tr.tool_name))
-                    .saturating_add(estimate_user_content_tokens_with_options(
-                        &folded,
-                        estimate_opts,
-                    ))
-                    .saturating_add(context_block_tokens);
-                saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
+    for msg in &messages[..=cutoff_idx] {
+        match msg {
+            Message::ToolResult(tr) => {
+                if let Some((folded, _)) = try_fold_tool_result_content(
+                    tr,
+                    min_fold_bytes,
+                    preview_bytes,
+                    emit_artifact_pointers,
+                    false,
+                ) {
+                    let (_, before) = tool_result_len_and_tokens(tr, estimate_opts);
+                    let context_block_tokens = tr
+                        .context_blocks
+                        .iter()
+                        .map(|b| estimate_text_tokens(b))
+                        .fold(0usize, usize::saturating_add);
+                    let after = MESSAGE_FRAMING_TOKENS
+                        .saturating_add(estimate_text_tokens(&tr.tool_name))
+                        .saturating_add(estimate_user_content_tokens_with_options(
+                            &folded,
+                            estimate_opts,
+                        ))
+                        .saturating_add(context_block_tokens);
+                    saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
+                }
             }
+            Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
+                let (_, before) = message_len_and_tokens_with_options(msg, estimate_opts);
+                let mut cloned = asst.clone();
+                if fold_old_assistant_in_place(&mut cloned) {
+                    let (_, after) = message_len_and_tokens_with_options(
+                        &Message::Assistant(cloned),
+                        estimate_opts,
+                    );
+                    saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
+                }
+            }
+            _ => {}
         }
     }
     saved_tokens
@@ -140,42 +191,53 @@ pub(crate) fn prune_old_tool_results(
     emit_artifact_pointers: bool,
     estimate_opts: EstimateOptions,
 ) -> Option<PruneOutcome> {
-    let tr_count = totals.tool_results;
-    if tr_count <= keep_recent {
-        return None;
-    }
-    let fold_count = tr_count - keep_recent;
-    let mut seen = 0usize;
-    let mut last_folded = None;
+    let cutoff_idx = find_fold_cutoff_index(messages, totals.tool_results, keep_recent)?;
+    let mut last_folded: Option<usize> = None;
     let mut artifacts = Vec::new();
-    for (idx, msg) in messages.iter_mut().enumerate() {
-        if seen == fold_count {
-            break;
-        }
-        if let Message::ToolResult(tr) = msg {
-            seen += 1;
-            let (before_bytes, before_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
-            if let Some(maybe_art) = fold_tool_result_with_artifact(
-                tr,
-                min_fold_bytes,
-                preview_bytes,
-                emit_artifact_pointers,
-            ) {
-                if let Some(mut art) = maybe_art {
-                    art.message_idx = idx;
-                    artifacts.push(art);
+    for (idx, msg) in messages[..=cutoff_idx].iter_mut().enumerate() {
+        match msg {
+            Message::ToolResult(tr) => {
+                let (before_bytes, before_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
+                if let Some(maybe_art) = fold_tool_result_with_artifact(
+                    tr,
+                    min_fold_bytes,
+                    preview_bytes,
+                    emit_artifact_pointers,
+                ) {
+                    if let Some(mut art) = maybe_art {
+                        art.message_idx = idx;
+                        artifacts.push(art);
+                    }
+                    let (after_bytes, after_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
+                    totals.bytes = totals
+                        .bytes
+                        .saturating_sub(before_bytes)
+                        .saturating_add(after_bytes);
+                    totals.tokens = totals
+                        .tokens
+                        .saturating_sub(before_tokens)
+                        .saturating_add(after_tokens);
+                    last_folded = Some(idx);
                 }
-                let (after_bytes, after_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
-                totals.bytes = totals
-                    .bytes
-                    .saturating_sub(before_bytes)
-                    .saturating_add(after_bytes);
-                totals.tokens = totals
-                    .tokens
-                    .saturating_sub(before_tokens)
-                    .saturating_add(after_tokens);
-                last_folded = Some(idx);
             }
+            Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
+                let (before_bytes, before_tokens) =
+                    assistant_len_and_tokens_with_options(asst, estimate_opts);
+                if fold_old_assistant_in_place(asst) {
+                    let (after_bytes, after_tokens) =
+                        assistant_len_and_tokens_with_options(asst, estimate_opts);
+                    totals.bytes = totals
+                        .bytes
+                        .saturating_sub(before_bytes)
+                        .saturating_add(after_bytes);
+                    totals.tokens = totals
+                        .tokens
+                        .saturating_sub(before_tokens)
+                        .saturating_add(after_tokens);
+                    last_folded = Some(idx);
+                }
+            }
+            _ => {}
         }
     }
     last_folded.map(|last_folded_idx| PruneOutcome {
@@ -259,35 +321,177 @@ fn try_fold_tool_result_content(
     Some((vec![UserContent::text(marker)], captured))
 }
 
-/// Clone `msg`, folding eligible oversized `ToolResult` payloads on the fly so callers never
-/// allocate a throwaway copy of already-pruned multi-KB tool outputs.
+fn is_preserved_tool_call_key(key: &str) -> bool {
+    matches!(
+        key,
+        "path" | "file_path" | "target_file" | "cwd" | "artifact_id"
+    )
+}
+
+fn has_foldable_json_strings(val: &serde_json::Value, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            s.len() > FOLDED_TOOL_CALL_FIELD_MIN_BYTES && !s.starts_with(PRUNED_ARG_PREFIX)
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| has_foldable_json_strings(item, depth + 1)),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            !is_preserved_tool_call_key(k) && has_foldable_json_strings(v, depth + 1)
+        }),
+        _ => false,
+    }
+}
+
+fn assistant_has_foldable_payload(asst: &AssistantMessage) -> bool {
+    asst.content.iter().any(|block| match block {
+        ContentBlock::Thinking {
+            thinking,
+            signature: None,
+            ..
+        } => !thinking.is_empty(),
+        ContentBlock::ToolCall {
+            raw_arguments,
+            arguments,
+            ..
+        } => {
+            let exceeds = if !raw_arguments.is_empty() {
+                raw_arguments.len() > FOLDED_TOOL_CALL_ARGS_MIN_BYTES
+            } else {
+                serde_json::to_string(arguments)
+                    .is_ok_and(|s| s.len() > FOLDED_TOOL_CALL_ARGS_MIN_BYTES)
+            };
+            exceeds && has_foldable_json_strings(arguments, 0)
+        }
+        _ => false,
+    })
+}
+
+fn fold_large_json_strings(val: &mut serde_json::Value, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            if s.len() <= FOLDED_TOOL_CALL_FIELD_MIN_BYTES || s.starts_with(PRUNED_ARG_PREFIX) {
+                return false;
+            }
+            let orig_bytes = s.len();
+            let preview = utf8_head_tail(s.trim(), 80, 80).replace(['\r', '\n'], " ");
+            *s = format!("{PRUNED_ARG_PREFIX}{orig_bytes}B): {preview}]");
+            true
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= fold_large_json_strings(item, depth + 1);
+            }
+            changed
+        }
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for (k, v) in map.iter_mut() {
+                // Keep identifying path/artifact keys untouched; fold oversized content, patch,
+                // stdin, or giant inline shell script payloads (> 512B).
+                if is_preserved_tool_call_key(k) {
+                    continue;
+                }
+                changed |= fold_large_json_strings(v, depth + 1);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Deterministically fold old assistant payloads inside the frozen `..pruned_until` prefix:
+/// - Clears unsigned `Thinking` text (`signature: None`) so single-user long-horizon runs stop
+///   replaying 100k+ tokens of stale chain-of-thought (while providers like DeepSeek still emit
+///   compliant `"reasoning_content": ""` on tool-call turns and Anthropic signed `Thinking` /
+///   `RedactedThinking` blocks stay 100% untouched);
+/// - Compacts oversized string fields inside old `ToolCall` arguments (`> 2 KiB`, e.g. giant
+///   `write_file`/`apply_patch` bodies or inline scripts) while preserving identifying keys
+///   (`path`, `cwd`, `artifact_id`) and re-serializing deterministically with
+///   [`elfin_ir::canonical_json_string`].
+///
+/// 100% idempotent and deterministic so `build_working_and_scan` reproduces byte-identical
+/// KV-Cache prefixes on subsequent turns.
+fn fold_old_assistant_in_place(asst: &mut AssistantMessage) -> bool {
+    let mut modified = false;
+    for block in &mut asst.content {
+        match block {
+            ContentBlock::Thinking {
+                thinking,
+                signature: None,
+                ..
+            } if !thinking.is_empty() => {
+                thinking.clear();
+                modified = true;
+            }
+            ContentBlock::ToolCall {
+                arguments,
+                raw_arguments,
+                ..
+            } => {
+                let args_len = if !raw_arguments.is_empty() {
+                    raw_arguments.len()
+                } else {
+                    serde_json::to_string(arguments).map_or(0, |s| s.len())
+                };
+                if args_len > FOLDED_TOOL_CALL_ARGS_MIN_BYTES
+                    && fold_large_json_strings(arguments, 0)
+                {
+                    *raw_arguments = elfin_ir::canonical_json_string(arguments);
+                    modified = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    modified
+}
+
+/// Clone `msg`, folding eligible oversized `ToolResult` payloads and old unsigned `Thinking` /
+/// giant `ToolCall` payloads on the fly so callers never allocate throwaway multi-KB copies and
+/// frozen `..pruned_until` prefixes remain byte-identical across turns.
 pub(crate) fn clone_with_fold(
     msg: &Message,
     min_fold_bytes: usize,
     preview_bytes: usize,
     emit_artifact_pointers: bool,
 ) -> Message {
-    if let Message::ToolResult(tr) = msg {
-        if let Some((folded, _)) = try_fold_tool_result_content(
-            tr,
-            min_fold_bytes,
-            preview_bytes,
-            emit_artifact_pointers,
-            false,
-        ) {
-            return Message::ToolResult(
-                ToolResultMessage::new(
-                    tr.tool_call_id.clone(),
-                    tr.tool_name.clone(),
-                    folded,
-                    tr.is_error,
-                    tr.timestamp,
-                )
-                .with_context_blocks(tr.context_blocks.clone()),
-            );
+    match msg {
+        Message::ToolResult(tr) => {
+            if let Some((folded, _)) = try_fold_tool_result_content(
+                tr,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+                false,
+            ) {
+                return Message::ToolResult(
+                    ToolResultMessage::new(
+                        tr.tool_call_id.clone(),
+                        tr.tool_name.clone(),
+                        folded,
+                        tr.is_error,
+                        tr.timestamp,
+                    )
+                    .with_context_blocks(tr.context_blocks.clone()),
+                );
+            }
+            msg.clone()
         }
+        Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
+            let mut cloned = asst.clone();
+            let _ = fold_old_assistant_in_place(&mut cloned);
+            Message::Assistant(cloned)
+        }
+        _ => msg.clone(),
     }
-    msg.clone()
 }
 
 /// Folds an oversized `ToolResult` payload into the exact `[pruned old tool_result ...]` marker.
@@ -313,6 +517,33 @@ pub(crate) fn fold_tool_result_with_artifact(
     }
 }
 
+fn is_tail_heavy_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "shell" | "proc_poll" | "proc_start" | "bash" | "exec" | "run_command"
+    ) || lower.ends_with("_shell")
+        || lower.ends_with("_exec")
+}
+
+fn format_prune_preview(tool_name: &str, text: &str, preview_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= preview_bytes {
+        return trimmed.replace(['\r', '\n'], " ");
+    }
+    // Execution outputs (`shell`, `proc_poll`) put boilerplate headers at the top and test
+    // verdicts / exit codes / tracebacks at the bottom -> weight 75% to tail, 25% to head.
+    // File/search tools carry headers/paths at top and final lines at bottom -> 50% / 50%.
+    let (head_bytes, tail_bytes) = if is_tail_heavy_tool(tool_name) {
+        let head = (preview_bytes / 4).max(24);
+        (head, preview_bytes.saturating_sub(head))
+    } else {
+        let head = (preview_bytes / 2).max(24);
+        (head, preview_bytes.saturating_sub(head))
+    };
+    utf8_head_tail(trimmed, head_bytes, tail_bytes).replace(['\r', '\n'], " ")
+}
+
 fn pruned_marker(
     tool_name: &str,
     is_error: bool,
@@ -322,7 +553,13 @@ fn pruned_marker(
     preview_bytes: usize,
     artifact_id: Option<&str>,
 ) -> String {
-    let preview = utf8_prefix(text.trim(), preview_bytes).replace('\n', " ");
+    let tool_cap = if is_tail_heavy_tool(tool_name) {
+        preview_bytes
+    } else {
+        preview_bytes.min(160)
+    };
+    let effective_preview = tool_cap.min((orig_bytes / 3).max(64));
+    let preview = format_prune_preview(tool_name, text, effective_preview);
     let img_note = if image_count > 0 {
         format!(", {image_count} image(s) omitted")
     } else {
@@ -331,10 +568,10 @@ fn pruned_marker(
     let status = if is_error { "error" } else { "ok" };
     match artifact_id {
         Some(id) => format!(
-            "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}) -> artifact: {id}; preview: {preview}...]"
+            "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}) -> artifact: {id}; preview: {preview}]"
         ),
         None => format!(
-            "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}): {preview}...]"
+            "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}): {preview}]"
         ),
     }
 }

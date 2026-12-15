@@ -5,15 +5,23 @@ use crate::artifacts::{persist_folded_artifacts_best_effort, strip_failed_artifa
 use crate::config::{effective_token_thresholds, ContextPolicyConfig};
 use crate::error::ContextResult;
 use crate::estimate::{
-    estimate_text_tokens, measure_messages_with_options, message_len_and_tokens_with_options,
-    message_timestamp, resolve_calibrated_tokens, tools_tokens, CalibrationInput, EstimateOptions,
-    HistoryScan,
+    estimate_text_tokens, measure_messages_with_options, resolve_calibrated_tokens, tools_tokens,
+    CalibrationInput, EstimateOptions,
+};
+use crate::hard_compact::{
+    finish_hard_compact, initial_overflow_step_budget, HardCompactEnv, HardCompactPlan,
 };
 use crate::prune::{
-    build_working_and_scan, clone_with_fold, deterministic_prefix_digest,
-    estimate_prunable_token_savings, find_safe_compaction_cut, format_checkpoint_message,
-    prune_old_tool_results, shrink_extreme_messages, FoldedArtifact,
+    build_working_and_scan, estimate_prunable_token_savings, find_safe_compaction_cut,
+    prune_old_tool_results, shrink_extreme_messages, FoldedArtifact, COMPACT_PRUNE_PREVIEW_BYTES,
+    DEFAULT_PRUNE_PREVIEW_BYTES,
 };
+
+/// Once Stage 1 `MicroPrune` has folded at least this many tool results since `base_offset` AND
+/// the post-prune context STILL exceeds `soft_tokens`, escalate to Stage 2 `HardCompact` so a
+/// long-horizon session synthesizes a 6-section `<context_summary>` instead of flying blind on
+/// dozens of lobotomized tool stubs while burning KV-cache below `hard_tokens`.
+const HARD_COMPACT_PRUNED_TR_ESCALATION: usize = 24;
 pub use crate::summarizer::{
     ContextSummarizer, ProviderContextSummarizer, SummarizeRequest, SummaryOutput,
     DEFAULT_INCREMENTAL_MERGE_PROMPT, DEFAULT_SUMMARY_PROMPT,
@@ -475,22 +483,6 @@ enum SyncProjected {
     ),
 }
 
-struct HardCompactPlan {
-    working: Vec<Message>,
-    auth_tail: Vec<Message>,
-    cut_idx: usize,
-    new_covered_until: usize,
-    new_pruned_until: usize,
-    frozen_fold_min_bytes: usize,
-    orig_bytes: usize,
-    tokens_before: usize,
-    overhead_tokens: usize,
-    hard_tokens: usize,
-    compaction_level: u32,
-    pending_artifacts: Vec<FoldedArtifact>,
-    estimate_opts: EstimateOptions,
-}
-
 enum SyncProjectionOutcome {
     Ready(SyncProjected),
     NeedsHardCompact(Box<HardCompactPlan>),
@@ -643,20 +635,25 @@ fn sync_project_stage0_and_1(
     } else {
         cfg.folded_result_min_bytes
     };
-    let preview_bytes = if compaction_level >= 2 { 64 } else { 160 };
+    let preview_bytes = if compaction_level >= 2 {
+        COMPACT_PRUNE_PREVIEW_BYTES
+    } else {
+        DEFAULT_PRUNE_PREVIEW_BYTES
+    };
     let mut new_pruned_until = existing_pruned_until;
     let mut did_prune = false;
     let mut pending_artifacts = Vec::new();
 
     // Hysteresis / batch-advance gate: once a pruned prefix is already established and we are
     // still safely below `hard_tokens`, defer advancing `pruned_until` until accumulated foldable
-    // tool outputs yield meaningful savings (>= 10% of `soft_tokens`, capped at 6k tokens). This
-    // prevents per-turn 1-message prefix rewrites that thrash provider KV-Cache near `soft_tokens`.
+    // payloads yield meaningful savings (>= 10% of `soft_tokens`, capped at 16k tokens). This
+    // prevents per-turn prefix rewrites that thrash provider KV-Cache near `soft_tokens`
+    // (especially on reasoning models producing 2k-3k thinking tokens per turn).
     let should_run_soft_prune = if compaction_level == 0
         && existing_pruned_until > base_offset
         && tokens_before <= hard_tokens
     {
-        let min_reclaim_tokens = (soft_tokens / 10).clamp(1, 6_000);
+        let min_reclaim_tokens = (soft_tokens / 10).clamp(1, 16_000);
         let reclaimable = estimate_prunable_token_savings(
             &working,
             tr_count,
@@ -671,14 +668,18 @@ fn sync_project_stage0_and_1(
         true
     };
 
-    let mut record_prune = |pruned: crate::prune::PruneOutcome| {
-        did_prune = true;
+    let apply_prune = |pruned: crate::prune::PruneOutcome,
+                       did_prune: &mut bool,
+                       pending_artifacts: &mut Vec<FoldedArtifact>,
+                       new_pruned_until: &mut usize| {
+        *did_prune = true;
         pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
             art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
             art
         }));
         let candidate_until = base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
-        new_pruned_until = new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+        *new_pruned_until =
+            (*new_pruned_until).max(candidate_until.min(authoritative_messages.len()));
     };
 
     if should_run_soft_prune {
@@ -691,47 +692,77 @@ fn sync_project_stage0_and_1(
             emit_artifact_pointers,
             estimate_opts,
         ) {
-            record_prune(pruned);
+            apply_prune(
+                pruned,
+                &mut did_prune,
+                &mut pending_artifacts,
+                &mut new_pruned_until,
+            );
         }
     }
 
-    let maybe_build_prune_cp = |target_pruned_until: usize| -> Option<CompactionCheckpoint> {
-        if compaction_level == 0 && target_pruned_until > existing_pruned_until {
-            Some(CompactionCheckpoint {
-                covered_until: base_offset,
-                pruned_until: target_pruned_until,
-                summary: valid_summary_cp.map_or_else(String::new, |cp| cp.summary.clone()),
-                created_at_ms: valid_summary_cp.map_or(0, |cp| cp.created_at_ms),
-                folded_min_bytes: Some(min_fold_bytes),
-            })
+    let make_prune_ready = |working: Vec<Message>,
+                            did_prune: bool,
+                            target_pruned_until: usize,
+                            tokens_after: usize,
+                            pending_artifacts: Vec<FoldedArtifact>| {
+        let cp =
+            (compaction_level == 0 && target_pruned_until > existing_pruned_until).then(|| {
+                CompactionCheckpoint {
+                    covered_until: base_offset,
+                    pruned_until: target_pruned_until,
+                    summary: valid_summary_cp.map_or_else(String::new, |cp| cp.summary.clone()),
+                    created_at_ms: valid_summary_cp.map_or(0, |cp| cp.created_at_ms),
+                    folded_min_bytes: Some(min_fold_bytes),
+                }
+            });
+        let stage = if did_prune {
+            CompactionStage::MicroPrune
         } else {
-            None
-        }
-    };
-
-    let est_after_prune = calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
-    if compaction_level == 0 && est_after_prune <= hard_tokens {
-        return SyncProjectionOutcome::Ready(SyncProjected::Owned(
+            CompactionStage::None
+        };
+        SyncProjectionOutcome::Ready(SyncProjected::Owned(
             working,
-            maybe_build_prune_cp(new_pruned_until),
+            cp,
             CompactionDecision {
-                stage: if did_prune {
-                    CompactionStage::MicroPrune
-                } else {
-                    CompactionStage::None
-                },
-                cut_at: did_prune.then_some(new_pruned_until),
+                stage,
+                cut_at: did_prune.then_some(target_pruned_until),
                 tokens_before,
-                tokens_after: est_after_prune,
+                tokens_after,
                 compaction_level,
                 summarizer_degraded: false,
             },
             pending_artifacts,
             existing_pruned_until,
-        ));
+        ))
+    };
+
+    let needs_working_memory_summary = |est_tokens: usize, pruned_until: usize| -> bool {
+        est_tokens > soft_tokens
+            && authoritative_messages[base_offset..pruned_until.min(authoritative_messages.len())]
+                .iter()
+                .filter(|m| matches!(m, Message::ToolResult(_)))
+                .count()
+                >= HARD_COMPACT_PRUNED_TR_ESCALATION
+    };
+
+    let est_after_prune = calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
+    let escalate_to_summary = needs_working_memory_summary(est_after_prune, new_pruned_until);
+    if compaction_level == 0 && est_after_prune <= hard_tokens && !escalate_to_summary {
+        return make_prune_ready(
+            working,
+            did_prune,
+            new_pruned_until,
+            est_after_prune,
+            pending_artifacts,
+        );
     }
 
-    if compaction_level == 0 && tr_count > 1 && keep_recent_tr > 1 {
+    // Only attempt aggressive `keep_recent = 1` micro-pruning when trying to stay under
+    // `hard_tokens` WITHOUT escalating to Stage 2 working-memory summary; when `>= 24` tool
+    // results have already been pruned, go straight to Stage 2 `HardCompact` so we preserve the
+    // full verbatim recent tail (`keep_recent_messages`) instead of wiping it to stubs.
+    if compaction_level == 0 && !escalate_to_summary && tr_count > 1 && keep_recent_tr > 1 {
         if let Some(pruned) = prune_old_tool_results(
             &mut working,
             &mut current,
@@ -741,29 +772,25 @@ fn sync_project_stage0_and_1(
             emit_artifact_pointers,
             estimate_opts,
         ) {
-            record_prune(pruned);
+            apply_prune(
+                pruned,
+                &mut did_prune,
+                &mut pending_artifacts,
+                &mut new_pruned_until,
+            );
         }
         let est_after_aggressive_prune =
             calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
-        if est_after_aggressive_prune <= hard_tokens {
-            return SyncProjectionOutcome::Ready(SyncProjected::Owned(
+        if est_after_aggressive_prune <= hard_tokens
+            && !needs_working_memory_summary(est_after_aggressive_prune, new_pruned_until)
+        {
+            return make_prune_ready(
                 working,
-                maybe_build_prune_cp(new_pruned_until),
-                CompactionDecision {
-                    stage: if did_prune {
-                        CompactionStage::MicroPrune
-                    } else {
-                        CompactionStage::None
-                    },
-                    cut_at: did_prune.then_some(new_pruned_until),
-                    tokens_before,
-                    tokens_after: est_after_aggressive_prune,
-                    compaction_level,
-                    summarizer_degraded: false,
-                },
+                did_prune,
+                new_pruned_until,
+                est_after_aggressive_prune,
                 pending_artifacts,
-                existing_pruned_until,
-            ));
+            );
         }
     }
 
@@ -775,7 +802,8 @@ fn sync_project_stage0_and_1(
         _ => 1,
     };
     let min_cut = if has_cp_prefix { 2 } else { 1 };
-    let allow_short_cut = compaction_level >= 1 || est_after_prune > hard_tokens;
+    let allow_short_cut =
+        compaction_level >= 1 || est_after_prune > hard_tokens || escalate_to_summary;
     if let Some(cut_idx) = find_safe_compaction_cut(&working, keep_tail, allow_short_cut, min_cut) {
         let new_covered_until = if has_cp_prefix {
             base_offset.saturating_add(cut_idx - 1)
@@ -847,221 +875,4 @@ fn sync_project_stage0_and_1(
         pending_artifacts,
         existing_pruned_until,
     ))
-}
-
-struct HardCompactEnv<'a> {
-    session_id: &'a str,
-    run_id: &'a str,
-    model_alias: Option<&'a str>,
-    model_max_output_tokens: Option<u32>,
-    model_reasoning: bool,
-    summarizer_model: Option<&'a str>,
-    ctx: &'a Ctx,
-    cancel: &'a CancelToken,
-    emit_artifact_pointers: bool,
-    preserve_checkpoint: bool,
-}
-
-async fn finish_hard_compact(
-    cfg: &ContextPolicyConfig,
-    summarizer: Option<&dyn ContextSummarizer>,
-    plan: HardCompactPlan,
-    env: HardCompactEnv<'_>,
-) -> ContextResult<(
-    Vec<Message>,
-    Option<CompactionCheckpoint>,
-    CompactionDecision,
-    Option<Usage>,
-)> {
-    let HardCompactPlan {
-        working,
-        auth_tail,
-        cut_idx,
-        new_covered_until,
-        new_pruned_until,
-        frozen_fold_min_bytes,
-        orig_bytes,
-        tokens_before,
-        overhead_tokens,
-        hard_tokens,
-        compaction_level,
-        mut pending_artifacts,
-        estimate_opts,
-    } = plan;
-    let prefix = &working[..cut_idx];
-    let (summary_text, summarizer_usage, summarizer_degraded) = match summarizer {
-        Some(_) if env.cancel.is_cancelled() => {
-            return Err(crate::error::ContextError::cancelled(
-                "compaction summarizer cancelled",
-            ));
-        }
-        Some(s) => {
-            match s
-                .summarize_with_usage(SummarizeRequest {
-                    session_id: env.session_id,
-                    run_id: env.run_id,
-                    model_alias: env.model_alias,
-                    model_max_output_tokens: env.model_max_output_tokens,
-                    model_reasoning: env.model_reasoning,
-                    summarizer_model: env.summarizer_model,
-                    messages: prefix,
-                    ctx: env.ctx,
-                    cancel: env.cancel,
-                })
-                .await
-            {
-                Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage, false),
-                Err(e) if e.kind == crate::error::ContextErrorKind::Cancelled => return Err(e),
-                _ => (deterministic_prefix_digest(prefix), None, true),
-            }
-        }
-        None => (deterministic_prefix_digest(prefix), None, false),
-    };
-    let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
-    // Preserve Stage 1's folding watermark across both normal compaction and overflow recovery so
-    // oversized tail tool results never rebound to raw text on `compaction_level >= 1`.
-    let mut effective_pruned_until = new_pruned_until.max(new_covered_until);
-    let tail_fold_min_bytes = if effective_pruned_until > new_covered_until {
-        frozen_fold_min_bytes
-    } else {
-        cfg.folded_result_min_bytes
-    };
-    let new_cp = CompactionCheckpoint {
-        covered_until: new_covered_until,
-        pruned_until: effective_pruned_until,
-        summary: summary_text,
-        created_at_ms: summary_ts,
-        folded_min_bytes: (effective_pruned_until > new_covered_until)
-            .then_some(tail_fold_min_bytes),
-    };
-    let fold_count = effective_pruned_until
-        .saturating_sub(new_covered_until)
-        .min(auth_tail.len());
-    let mut compacted = Vec::with_capacity(1 + auth_tail.len());
-    let cp_msg = format_checkpoint_message(&new_cp);
-    let (cp_bytes, cp_tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
-    compacted.push(cp_msg);
-    let mut tail_scan = HistoryScan::default();
-    for (idx, msg) in auth_tail.into_iter().enumerate() {
-        let out_msg = if idx < fold_count {
-            clone_with_fold(&msg, tail_fold_min_bytes, 160, env.emit_artifact_pointers)
-        } else {
-            msg
-        };
-        let (bytes, tokens) = message_len_and_tokens_with_options(&out_msg, estimate_opts);
-        tail_scan.bytes = tail_scan.bytes.saturating_add(bytes);
-        tail_scan.tokens = tail_scan.tokens.saturating_add(tokens);
-        if matches!(out_msg, Message::ToolResult(_)) {
-            tail_scan.tool_results += 1;
-        }
-        compacted.push(out_msg);
-    }
-    let mut compacted_bytes = cp_bytes.saturating_add(tail_scan.bytes);
-    let mut compacted_tokens = cp_tokens
-        .saturating_add(tail_scan.tokens)
-        .saturating_add(overhead_tokens);
-    let mut persist_cp = Some(new_cp);
-    if compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes {
-        let tail_keep_recent = if compaction_level >= 2 { 0 } else { 1 };
-        if let Some(pruned) = prune_old_tool_results(
-            &mut compacted[1..],
-            &mut tail_scan,
-            tail_keep_recent,
-            tail_fold_min_bytes,
-            160,
-            env.emit_artifact_pointers,
-            estimate_opts,
-        ) {
-            pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
-                art.message_idx = new_covered_until.saturating_add(art.message_idx);
-                art
-            }));
-            let candidate_until = new_covered_until.saturating_add(pruned.last_folded_idx + 1);
-            effective_pruned_until = effective_pruned_until.max(candidate_until);
-            if let Some(cp) = persist_cp.as_mut() {
-                cp.pruned_until = effective_pruned_until;
-                cp.folded_min_bytes = Some(tail_fold_min_bytes);
-                compacted[0] = format_checkpoint_message(cp);
-            }
-            let (cp_bytes_after, cp_tokens_after) =
-                message_len_and_tokens_with_options(&compacted[0], estimate_opts);
-            compacted_bytes = cp_bytes_after.saturating_add(tail_scan.bytes);
-            compacted_tokens = cp_tokens_after
-                .saturating_add(tail_scan.tokens)
-                .saturating_add(overhead_tokens);
-        }
-    }
-    let mut stage = CompactionStage::HardCompact;
-    let mut cut_at = Some(new_covered_until);
-    if compaction_level >= 1 && !env.preserve_checkpoint && compacted_bytes >= orig_bytes {
-        persist_cp = None;
-        let mut step_budget = initial_overflow_step_budget(compaction_level);
-        loop {
-            shrink_extreme_messages(&mut compacted[1..], step_budget);
-            let mut after_scan = measure_messages_with_options(&compacted, estimate_opts);
-            if after_scan.bytes >= orig_bytes {
-                shrink_extreme_messages(&mut compacted[..1], step_budget);
-                after_scan = measure_messages_with_options(&compacted, estimate_opts);
-            }
-            let after_tokens = after_scan.tokens.saturating_add(overhead_tokens);
-            let made_byte_progress = after_scan.bytes < orig_bytes;
-            let made_token_progress = after_tokens < tokens_before;
-            if (made_byte_progress && made_token_progress)
-                || (step_budget <= 128 && (made_byte_progress || made_token_progress))
-            {
-                stage = CompactionStage::OverflowShrink;
-                cut_at = None;
-                compacted_tokens = after_tokens;
-                break;
-            }
-            if step_budget <= 128 {
-                stage = CompactionStage::None;
-                cut_at = None;
-                compacted_tokens = after_tokens;
-                break;
-            }
-            step_budget = (step_budget / 2).max(128);
-        }
-    }
-    // Only spill artifacts for messages that remain folded inside the projected tail.
-    pending_artifacts.retain(|art| {
-        art.message_idx >= new_covered_until && art.message_idx < effective_pruned_until
-    });
-    let failed = persist_folded_artifacts_best_effort(
-        env.ctx,
-        env.cancel,
-        env.session_id,
-        pending_artifacts,
-    )
-    .await;
-    if !failed.ids.is_empty() {
-        strip_failed_artifact_pointers(&mut compacted, &failed.ids);
-        if let Some(earliest_failed) = failed.earliest_authoritative_idx {
-            if let Some(cp) = persist_cp.as_mut() {
-                cp.pruned_until = cp.pruned_until.min(earliest_failed).max(cp.covered_until);
-            }
-        }
-    }
-    Ok((
-        compacted,
-        persist_cp,
-        CompactionDecision {
-            stage,
-            cut_at,
-            tokens_before,
-            tokens_after: compacted_tokens,
-            compaction_level,
-            summarizer_degraded,
-        },
-        summarizer_usage,
-    ))
-}
-
-fn initial_overflow_step_budget(compaction_level: u32) -> usize {
-    match compaction_level {
-        1 => 1024,
-        2 => 512,
-        3 => 256,
-        _ => 128,
-    }
 }

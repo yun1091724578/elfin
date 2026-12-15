@@ -13,6 +13,7 @@ mod artifacts;
 pub mod config;
 pub mod error;
 pub mod estimate;
+mod hard_compact;
 pub mod plugin;
 pub mod policy;
 mod prune;
