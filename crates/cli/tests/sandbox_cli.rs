@@ -1405,3 +1405,84 @@ async fn wave4b_headless_degraded_sandbox_warning_and_json_run_started_sandbox_s
         serde_json::from_str(run_started_line.0).expect("valid AgentEventEnvelope");
     app_json.close().await;
 }
+
+#[tokio::test]
+async fn grouped_sandbox_subcommands_and_acl_cleanup_parse_and_execute() {
+    // 1. Grouped `elfin sandbox cleanup [dir]` and legacy `--sandbox-cleanup [dir]`.
+    assert_eq!(
+        parse(&["sandbox", "cleanup"]).expect("default dir"),
+        CliParseOutcome::CleanupSandboxAcls {
+            workspace: std::path::PathBuf::from("."),
+        }
+    );
+    assert_eq!(
+        parse(&["sandbox", "cleanup", "repo_dir"]).expect("explicit dir"),
+        CliParseOutcome::CleanupSandboxAcls {
+            workspace: std::path::PathBuf::from("repo_dir"),
+        }
+    );
+    assert_eq!(
+        parse(&["--sandbox-cleanup", "repo_dir"]).expect("legacy flag"),
+        CliParseOutcome::CleanupSandboxAcls {
+            workspace: std::path::PathBuf::from("repo_dir"),
+        }
+    );
+    assert!(parse(&["sandbox", "cleanup", "--json"]).is_err());
+    assert!(parse(&["--sandbox-cleanup", "a", "b"]).is_err());
+    assert!(parse(&["--no-sandbox", "--sandbox-cleanup"]).is_err());
+    assert!(parse(&["--model", "x", "sandbox", "cleanup"]).is_err());
+    assert!(parse(&["--model", "x", "sandbox", "help"]).is_err());
+    // Normal multi-word prompts mentioning `sandbox status` after an earlier prompt word must still parse as prompts.
+    let CliParseOutcome::Run(multi_prompt) =
+        parse(&["check", "sandbox", "status"]).expect("normal multi-word prompt must parse")
+    else {
+        panic!("expected Run outcome for normal multi-word prompt");
+    };
+    assert_eq!(multi_prompt.prompts, vec!["check", "sandbox", "status"]);
+
+    // 2. Grouped `elfin sandbox` maps cleanly onto loopback / init / offline commands and help.
+    assert_eq!(
+        parse(&["sandbox", "enable-loopback", "ws"]).expect("loopback"),
+        CliParseOutcome::EnableSandboxLoopback {
+            workspace: std::path::PathBuf::from("ws"),
+        }
+    );
+    assert_eq!(
+        parse(&["sandbox", "init", "box_dir"]).expect("init"),
+        CliParseOutcome::InitSandbox("box_dir".to_string())
+    );
+    assert!(matches!(
+        parse(&["sandbox", "status", "box_dir"]).expect("status"),
+        CliParseOutcome::SandboxCommand(_)
+    ));
+    assert!(matches!(
+        parse(&["sandbox", "diff", "box_dir"]).expect("diff"),
+        CliParseOutcome::SandboxCommand(_)
+    ));
+    match parse(&["sandbox", "--help"]).expect("sandbox help") {
+        CliParseOutcome::Help(text) => {
+            assert!(text.contains("cleanup [DIR]"), "{text}");
+            assert!(text.contains("enable-loopback [DIR]"), "{text}");
+            assert!(text.contains("status <DIR>"), "{text}");
+        }
+        other => panic!("expected Help, got {other:?}"),
+    }
+    assert!(parse(&["sandbox", "not-a-subcmd"]).is_err());
+
+    let main_help = cli_help_text();
+    assert!(main_help.contains("elfin sandbox <SUBCOMMAND>"));
+    assert!(main_help.contains("--sandbox-cleanup"));
+
+    // 3. Executing `run_cleanup_acls` on an idle temp workspace succeeds cleanly.
+    let ws = std::env::temp_dir().join(format!(
+        "elfin_cli_sandbox_cleanup_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).expect("create temp workspace");
+    let msg = elfin_cli::sandbox::run_cleanup_acls(&ws)
+        .await
+        .expect("cleanup_workspace_acls must succeed on idle workspace");
+    assert!(msg.contains("Cleaned up"), "{msg}");
+    let _ = std::fs::remove_dir_all(&ws);
+}

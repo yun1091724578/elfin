@@ -15,7 +15,7 @@ const PROJECT_INSTRUCTION_BLOCKED_TAGS: &[&str] = &[
 ];
 
 fn workspace_has_git(root: &std::path::Path) -> bool {
-    root.ancestors().any(|dir| dir.join(".git").exists())
+    root.join(".git").exists()
 }
 
 fn format_clean_workspace_path(path: &std::path::Path) -> String {
@@ -188,6 +188,7 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
                 push_unique(elfin_tools::GIT_CHECK_GUIDANCE);
             }
             push_unique("Recheck affected behavior after changes. State what was actually verified and what remains uncertain. If a commit was requested, confirm the final diff, branch, HEAD and outstanding changes.");
+            push_unique("Once targeted checks pass and no new failures appear, stop iterating and report the result concisely instead of re-running passing suites.");
         }
     }
     push_unique("Be concise and factual; report blockers or verification failures directly.");
@@ -242,6 +243,17 @@ mod tests {
         assert!(
             prompt.contains("baseline_commit"),
             "Git workspace should include GIT_CHECK_GUIDANCE: {prompt}"
+        );
+
+        // A subdirectory inside a Git repo must match `verification.rs` / `shell_spec` and omit
+        // repo-root-only `GIT_CHECK_GUIDANCE` so prompt instructions never contradict tool schema.
+        let sub_dir = dir.join("crates").join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("create git subdir");
+        let sub_prompt =
+            build_dynamic_workspace_system_prompt(&sub_dir.to_string_lossy(), true, false);
+        assert!(
+            !sub_prompt.contains("baseline_commit"),
+            "Git subdirectory workspace should omit GIT_CHECK_GUIDANCE: {sub_prompt}"
         );
 
         let non_git_dir =

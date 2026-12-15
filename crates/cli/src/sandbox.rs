@@ -102,6 +102,23 @@ pub async fn run_enable_loopback(workspace: &Path) -> Result<String, String> {
     .map_err(|e| format!("failed to run loopback exemption setup: {e:?}"))?
 }
 
+/// Execute `elfin sandbox cleanup [dir]` / `--sandbox-cleanup [dir]` via Corin's blocking I/O pool.
+pub async fn run_cleanup_acls(workspace: &Path) -> Result<String, String> {
+    let ws = workspace.to_path_buf();
+    run_blocking_io(
+        CancelToken::new(),
+        move |_| match elfin_sandbox::cleanup_workspace_acls(&ws) {
+            Ok(()) => Ok(format!(
+                "Cleaned up Elfin in-place sandbox ACLs for `{}`.",
+                ws.display()
+            )),
+            Err(err) => Err(err.to_string()),
+        },
+    )
+    .await
+    .map_err(|e| format!("failed to run sandbox ACL cleanup: {e:?}"))?
+}
+
 fn format_enable_loopback_error(workspace: &Path, err: &SandboxError) -> String {
     if err.loopback_exemption_command().is_some()
         || err.is_unsupported_host()

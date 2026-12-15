@@ -20,6 +20,7 @@ pub const MAX_EXTRA_READ_ROOTS: usize = 16;
 #[derive(Debug, Clone)]
 pub struct WorkspaceSandbox {
     canonical_root: PathBuf,
+    is_git_root: bool,
     extra_read_roots: Vec<PathBuf>,
     sensitive_policy: SensitivePathPolicy,
 }
@@ -75,11 +76,19 @@ impl WorkspaceSandbox {
                 canonical_extras.push(canon);
             }
         }
+        let is_git_root = canonical.join(".git").exists();
         Ok(Self {
             canonical_root: canonical,
+            is_git_root,
             extra_read_roots: canonical_extras,
             sensitive_policy: SensitivePathPolicy::builtin(),
         })
+    }
+
+    /// Whether the canonical workspace root directly hosts a `.git` directory or worktree pointer
+    /// (cached once during blocking initialization so `tools@1::list` never blocks async workers).
+    pub fn is_git_root(&self) -> bool {
+        self.is_git_root
     }
 
     /// Attach additional caller-configured deny patterns (`extra_deny_paths`) onto this sandbox's

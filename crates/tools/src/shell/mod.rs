@@ -51,62 +51,96 @@ use tokio::time::Instant;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
+pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -> ToolSpec {
     let description = match resolve_shell_program(cfg) {
         "cmd" => "Run a single-line Windows cmd.exe command in workspace (use search_files/read_file/edit_file instead of Unix grep/ls/cat/sed/head).",
         "pwsh" | "powershell" => "Run a PowerShell command (single-line or multi-line) in workspace with timeout and cancellation.",
         "bash" => "Run a bash -c command in workspace with timeout and cancellation.",
         _ => "Run a sh -c command in workspace with timeout and cancellation.",
     };
+    // Advertise Git-specific fields only on cached Git repo roots or when `commit_base` is set.
+    let expose_git_verification = cfg.commit_base.is_some() || workspace_is_git_root;
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "command".to_string(),
+        json!({
+            "type": "string",
+            "description": "Shell command line, or executable name/path when argv is set."
+        }),
+    );
+    properties.insert(
+        "argv".to_string(),
+        json!({
+            "type": "array", "items": {"type": "string"},
+            "description": "Direct exec args (never repeat executable, e.g. command=python, argv=[\"-m\",\"pytest\"], [] for none). Prefer for verification and `git commit -F -` with stdin."
+        }),
+    );
+    properties.insert(
+        "tail_bytes".to_string(),
+        json!({
+            "type": "integer", "minimum": 1,
+            "description": "Return only the last N bytes per stream (capped by config)."
+        }),
+    );
+    if expose_git_verification {
+        properties.insert(
+            "compare_commit".to_string(),
+            json!({
+                "type": "string",
+                "description": "Run repeatable argv probe twice: disposable clone of full SHA, then live workspace. Exclusive with baseline_commit/delivery_base."
+            }),
+        );
+        properties.insert(
+            "baseline_commit".to_string(),
+            json!({
+                "type": "string",
+                "description": "With argv only: run in disposable local Git clone at full SHA (relative cwd; no uncommitted files)."
+            }),
+        );
+        properties.insert(
+            "delivery_base".to_string(),
+            json!({
+                "type": "string",
+                "description": "With argv only: append Git branch, HEAD vs full SHA, and status after run. Exclusive with baseline_commit."
+            }),
+        );
+    }
+    properties.insert(
+        "cwd".to_string(),
+        json!({
+            "type": "string",
+            "description": "Workspace working directory (default: root)."
+        }),
+    );
+    properties.insert(
+        "timeout_ms".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "description": "Timeout in ms (bounded by config)."
+        }),
+    );
+    properties.insert(
+        "env".to_string(),
+        json!({
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Per-call env overrides (protected loader/auth vars blocked)."
+        }),
+    );
+    properties.insert(
+        "stdin".to_string(),
+        json!({
+            "type": "string",
+            "description": "UTF-8 stdin payload (e.g. `python -`; max 256 KiB)."
+        }),
+    );
     ToolSpec::serial(ToolDefinition {
         name: "shell".to_string(),
         description: description.to_string(),
         parameters: json!({
             "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Shell command line, or executable name/path when argv is set."
-                },
-                "argv": {
-                    "type": "array", "items": {"type": "string"},
-                    "description": "Direct exec args (never repeat executable, e.g. command=python, argv=[\"-m\",\"pytest\"], [] for none). Prefer for verification and `git commit -F -` with stdin."
-                },
-                "tail_bytes": {
-                    "type": "integer", "minimum": 1,
-                    "description": "Return only the last N bytes per stream (capped by config)."
-                },
-                "compare_commit": {
-                    "type": "string",
-                    "description": "Run repeatable argv probe twice: disposable clone of full SHA, then live workspace. Exclusive with baseline_commit/delivery_base."
-                },
-                "baseline_commit": {
-                    "type":"string",
-                    "description":"With argv only: run in disposable local Git clone at full SHA (relative cwd; no uncommitted files)."
-                },
-                "delivery_base": {
-                    "type":"string",
-                    "description":"With argv only: append Git branch, HEAD vs full SHA, and status after run. Exclusive with baseline_commit."
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "Workspace working directory (default: root)."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Timeout in ms (bounded by config)."
-                },
-                "env": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Per-call env overrides (protected loader/auth vars blocked)."
-                },
-                "stdin": {
-                    "type": "string",
-                    "description": "UTF-8 stdin payload (e.g. `python -`; max 256 KiB)."
-                }
-            },
+            "properties": Value::Object(properties),
             "required": ["command"],
             "additionalProperties": false
         }),
@@ -1015,5 +1049,43 @@ mod tests {
                 "{label} command must strip all relative PATH entries"
             );
         }
+    }
+
+    #[test]
+    fn shell_spec_gates_git_verification_fields_on_git_workspace_or_commit_base() {
+        let base = std::env::temp_dir().join(format!("elfin_shell_spec_{}", std::process::id()));
+        let non_git = base.join("plain");
+        let git_ws = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&non_git).expect("plain dir");
+        std::fs::create_dir_all(git_ws.join(".git")).expect("git dir");
+
+        let plain_sbx = WorkspaceSandbox::new(&non_git).expect("plain sandbox");
+        assert!(!plain_sbx.is_git_root());
+        let plain_spec = shell_spec(&ToolsPluginConfig::default(), plain_sbx.is_git_root());
+        let plain_props = plain_spec.definition.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        for k in ["baseline_commit", "compare_commit", "delivery_base"] {
+            assert!(!plain_props.contains_key(k), "plain must omit {k}");
+        }
+        let git_sbx = WorkspaceSandbox::new(&git_ws).expect("git sandbox");
+        assert!(git_sbx.is_git_root());
+        let git_spec = shell_spec(&ToolsPluginConfig::default(), git_sbx.is_git_root());
+        let git_props = git_spec.definition.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        for k in ["baseline_commit", "compare_commit", "delivery_base"] {
+            assert!(git_props.contains_key(k), "git must expose {k}");
+        }
+        let cb_spec = shell_spec(
+            &ToolsPluginConfig {
+                commit_base: Some("a".repeat(40)),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(cb_spec.definition.parameters["properties"]["delivery_base"].is_object());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

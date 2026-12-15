@@ -307,6 +307,9 @@ pub enum CliParseOutcome {
     EnableSandboxLoopback {
         workspace: std::path::PathBuf,
     },
+    CleanupSandboxAcls {
+        workspace: std::path::PathBuf,
+    },
     InternalProxyBridge {
         unix_socket: std::path::PathBuf,
         program: std::ffi::OsString,
@@ -380,7 +383,8 @@ pub fn cli_help_text() -> String {
     concat!(
         "elfin — modular AI agent CLI/TUI powered by corin\n\n",
         "USAGE:\n",
-        "  elfin [OPTIONS] [PROMPT...]\n\n",
+        "  elfin [OPTIONS] [PROMPT...]\n",
+        "  elfin sandbox <SUBCOMMAND> [ARGS...]   (run `elfin sandbox --help` for cleanup / loopback / offline commands)\n\n",
         "UI OPTIONS:\n",
         "  --tui                      Force ANSI TUI mode\n",
         "  --cli, --plain             Force plain line-oriented CLI mode\n",
@@ -411,6 +415,7 @@ pub fn cli_help_text() -> String {
         "  --sandbox-credential <S>   Zero-trust credential broker route: <preset>@<ENV> or <id>=<https://origin>@<ENV>[:<hdr>[:<scheme>]]\n",
         "  --sandbox-allow-advisory-proxy  Allow advisory proxy mode on unelevated Windows without LoopbackExempt (reported as partial)\n",
         "  --sandbox-enable-loopback [dir] Register Windows AppContainer loopback exemption for [dir] (default: '.')\n",
+        "  --sandbox-cleanup [dir]    Remove leftover Windows AppContainer ACLs for [dir] (alias: `elfin sandbox cleanup`)\n",
         "  --sandbox-memory-mb <MB>   Override workspace sandbox memory limit in MiB (default: 6144)\n",
         "  --sandbox-max-procs <N>    Override workspace sandbox max processes (default: 128)\n",
         "  --mcp-repin <server>       Clear persisted MCP schema pins for <server> so next connect re-pins\n",
@@ -517,9 +522,37 @@ impl CliArgs {
                 server: trimmed.to_string(),
             });
         }
+        if it.peek().is_some_and(|f| f == "sandbox") {
+            return crate::sandbox_command::parse_grouped_subcommand(it.collect()).map(|action| {
+                match action {
+                    crate::sandbox_command::GroupedSandboxAction::Help(text) => {
+                        CliParseOutcome::Help(text)
+                    }
+                    crate::sandbox_command::GroupedSandboxAction::Init(root) => {
+                        CliParseOutcome::InitSandbox(root)
+                    }
+                    crate::sandbox_command::GroupedSandboxAction::EnableLoopback(workspace) => {
+                        CliParseOutcome::EnableSandboxLoopback { workspace }
+                    }
+                    crate::sandbox_command::GroupedSandboxAction::CleanupAcls(workspace) => {
+                        CliParseOutcome::CleanupSandboxAcls { workspace }
+                    }
+                    crate::sandbox_command::GroupedSandboxAction::Command(cmd) => {
+                        CliParseOutcome::SandboxCommand(cmd)
+                    }
+                }
+            });
+        }
         if it.peek().is_some_and(|f| f == "--sandbox-enable-loopback") {
             let workspace = crate::sandbox_command::parse_enable_loopback_workspace(it.collect())?;
             return Ok(CliParseOutcome::EnableSandboxLoopback { workspace });
+        }
+        if it.peek().is_some_and(|f| f == "--sandbox-cleanup") {
+            let workspace = crate::sandbox_command::parse_optional_workspace_flag(
+                it.collect(),
+                "--sandbox-cleanup",
+            )?;
+            return Ok(CliParseOutcome::CleanupSandboxAcls { workspace });
         }
         if it.peek().is_some_and(|f| f == "--internal-proxy-bridge") {
             let (unix_socket, program, args) =
@@ -654,7 +687,7 @@ impl CliArgs {
                     args.sandbox_credentials.push(raw);
                 }
                 "--sandbox-allow-advisory-proxy" => args.sandbox_allow_advisory_proxy = true,
-                "--sandbox-enable-loopback" | "--internal-proxy-bridge" => {
+                "--sandbox-enable-loopback" | "--sandbox-cleanup" | "--internal-proxy-bridge" => {
                     return Err(format!(
                         "{arg} is a standalone command and cannot be combined with other flags"
                     ));
@@ -767,6 +800,14 @@ impl CliArgs {
                 other => {
                     if other.starts_with('-') {
                         return Err(format!("unknown option `{other}`"));
+                    }
+                    if args.prompts.is_empty()
+                        && other == "sandbox"
+                        && it
+                            .peek()
+                            .is_some_and(|n| crate::sandbox_command::is_grouped_subcommand_name(n))
+                    {
+                        return Err("`sandbox <subcommand>` is a standalone command and cannot be combined with other flags (run `elfin sandbox <subcommand>` directly)".into());
                     }
                     args.prompts.push(other.to_string());
                 }

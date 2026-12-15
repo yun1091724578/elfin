@@ -177,11 +177,12 @@ impl ToolHandler for LedgerBlockingBuiltin {
 /// Async streaming `shell` built-in.
 struct ShellBuiltin {
     shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
+    workspace_is_git_root: bool,
 }
 
 impl ToolHandler for ShellBuiltin {
     fn spec(&self, cfg: &ToolsPluginConfig) -> ToolSpec {
-        shell_spec(cfg)
+        shell_spec(cfg, self.workspace_is_git_root)
     }
 
     fn is_enabled(&self, cfg: &ToolsPluginConfig) -> bool {
@@ -326,16 +327,30 @@ fn exec_read_image_outcome(
     ToolExecOutcome::Completed(exec_read_image(sandbox, cfg, args))
 }
 
+pub(crate) struct BuiltinRegistrationDeps<'a> {
+    pub(crate) cfg: &'a ToolsPluginConfig,
+    pub(crate) workspace_is_git_root: bool,
+    pub(crate) read_ledger: &'a Arc<ReadLedger>,
+    pub(crate) instructions: &'a Arc<crate::instructions::InstructionLedger>,
+    pub(crate) bg_procs: &'a Arc<BackgroundProcessRegistry>,
+    pub(crate) shell_sandbox: &'a Arc<RwLock<Option<ShellExecutionBoundary>>>,
+    pub(crate) plugin_ctx: &'a Arc<RwLock<Option<Ctx>>>,
+}
+
 /// Register every built-in `tools@1` handler into `registry` during `ToolsService::new`.
 pub(crate) fn register_all_builtins(
     registry: &mut ToolRegistry,
-    cfg: &ToolsPluginConfig,
-    read_ledger: &Arc<ReadLedger>,
-    instructions: &Arc<crate::instructions::InstructionLedger>,
-    bg_procs: &Arc<BackgroundProcessRegistry>,
-    shell_sandbox: &Arc<RwLock<Option<ShellExecutionBoundary>>>,
-    plugin_ctx: &Arc<RwLock<Option<Ctx>>>,
+    deps: BuiltinRegistrationDeps<'_>,
 ) {
+    let BuiltinRegistrationDeps {
+        cfg,
+        workspace_is_git_root,
+        read_ledger,
+        instructions,
+        bg_procs,
+        shell_sandbox,
+        plugin_ctx,
+    } = deps;
     // Stateless read-only built-ins.
     registry.register_builtin(
         cfg,
@@ -385,6 +400,7 @@ pub(crate) fn register_all_builtins(
         cfg,
         Arc::new(ShellBuiltin {
             shell_sandbox: Arc::clone(shell_sandbox),
+            workspace_is_git_root,
         }),
     );
     for kind in [BgProcKind::Start, BgProcKind::Poll, BgProcKind::Kill] {

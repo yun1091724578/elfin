@@ -37,20 +37,125 @@ pub(crate) fn validate_proxy_flag_combination(
     Ok(())
 }
 
-/// Parse standalone `--sandbox-enable-loopback [dir]` arguments into a workspace path.
-pub(crate) fn parse_enable_loopback_workspace(args: Vec<String>) -> Result<PathBuf, String> {
+/// Parse standalone optional-workspace flag (`--sandbox-enable-loopback [dir]`, `--sandbox-cleanup [dir]`).
+pub(crate) fn parse_optional_workspace_flag(
+    args: Vec<String>,
+    label: &str,
+) -> Result<PathBuf, String> {
     match args.as_slice() {
         [_flag] => Ok(PathBuf::from(".")),
         [_flag, dir] => {
             let trimmed = dir.trim();
             if trimmed.is_empty() || trimmed.starts_with('-') {
-                return Err(
-                    "--sandbox-enable-loopback expects an optional workspace directory (cannot be combined with other flags)".into(),
-                );
+                return Err(format!(
+                    "{label} expects an optional workspace directory (cannot be combined with other flags)"
+                ));
             }
             Ok(PathBuf::from(dir))
         }
-        _ => Err("--sandbox-enable-loopback accepts at most one workspace directory".into()),
+        _ => Err(format!("{label} accepts at most one workspace directory")),
+    }
+}
+
+/// Parse standalone `--sandbox-enable-loopback [dir]` arguments into a workspace path.
+pub(crate) fn parse_enable_loopback_workspace(args: Vec<String>) -> Result<PathBuf, String> {
+    parse_optional_workspace_flag(args, "--sandbox-enable-loopback")
+}
+
+/// Action returned by the grouped `elfin sandbox <subcommand>` parser.
+pub(crate) enum GroupedSandboxAction {
+    Help(String),
+    Init(String),
+    EnableLoopback(PathBuf),
+    CleanupAcls(PathBuf),
+    Command(SandboxCommand),
+}
+
+pub(crate) fn is_grouped_subcommand_name(arg: &str) -> bool {
+    matches!(
+        arg,
+        "cleanup"
+            | "enable-loopback"
+            | "init"
+            | "create"
+            | "status"
+            | "plan"
+            | "diff"
+            | "apply"
+            | "accept"
+            | "rollback"
+            | "import"
+            | "fetch"
+            | "help"
+            | "--help"
+            | "-h"
+    )
+}
+
+/// Focused help text for `elfin sandbox <subcommand>`.
+pub fn sandbox_help_text() -> String {
+    concat!(
+        "elfin sandbox — OS sandbox maintenance and offline snapshot commands\n\n",
+        "USAGE:\n",
+        "  elfin sandbox <SUBCOMMAND> [ARGS...]\n\n",
+        "IN-PLACE WORKSPACE SANDBOX MAINTENANCE:\n",
+        "  cleanup [DIR]                         Remove leftover Windows AppContainer ACLs for [DIR] (default: '.')\n",
+        "  enable-loopback [DIR]                 Register Windows AppContainer loopback exemption for [DIR] (default: '.')\n\n",
+        "OFFLINE SNAPSHOT WORKSPACE COMMANDS:\n",
+        "  init <NEW_DIR>                        Create a dedicated offline workspace and install the tools worker\n",
+        "  create <DIR> <PROJECT> <FILE...>      Provision an offline workspace and import selected files\n",
+        "  status <DIR>                          Inspect worker, pending changes, conflicts and recovery token\n",
+        "  plan <DIR> [FILE...]                  Review selected changes (default all changed tracked files)\n",
+        "  diff <DIR> [FILE]                     List tracked changes or show the replacement hunk and token\n",
+        "  apply <DIR> [FILE] <TOKEN>            Apply a reviewed batch (or single FILE) after rechecking\n",
+        "  accept <DIR> <TOKEN>                  Keep an applied batch as the new baseline, ending rollback\n",
+        "  rollback <DIR> [FILE] <TOKEN>         Undo a batch / recover publication (or restore single FILE baseline)\n",
+        "  import <DIR> <PROJECT> <FILE...>      Snapshot explicit relative paths, using / separators\n",
+        "  fetch <DIR> <HTTPS_URL> <SHA256> <FILE> Import one pinned artifact, never overwrite\n",
+    )
+    .to_string()
+}
+
+/// Parse grouped `elfin sandbox <subcommand> [args...]` without duplicating legacy flag validation.
+pub(crate) fn parse_grouped_subcommand(args: Vec<String>) -> Result<GroupedSandboxAction, String> {
+    let [_group, rest @ ..] = args.as_slice() else {
+        return Ok(GroupedSandboxAction::Help(sandbox_help_text()));
+    };
+    let Some((sub, tail)) = rest.split_first() else {
+        return Ok(GroupedSandboxAction::Help(sandbox_help_text()));
+    };
+    match sub.as_str() {
+        "-h" | "--help" | "help" => Ok(GroupedSandboxAction::Help(sandbox_help_text())),
+        "cleanup" => {
+            let mut forwarded = Vec::with_capacity(1 + tail.len());
+            forwarded.push("elfin sandbox cleanup".to_string());
+            forwarded.extend(tail.iter().cloned());
+            parse_optional_workspace_flag(forwarded, "elfin sandbox cleanup")
+                .map(GroupedSandboxAction::CleanupAcls)
+        }
+        "enable-loopback" => {
+            let mut forwarded = Vec::with_capacity(1 + tail.len());
+            forwarded.push("elfin sandbox enable-loopback".to_string());
+            forwarded.extend(tail.iter().cloned());
+            parse_optional_workspace_flag(forwarded, "elfin sandbox enable-loopback")
+                .map(GroupedSandboxAction::EnableLoopback)
+        }
+        "init" => match tail {
+            [root] if !root.trim().is_empty() && !root.starts_with('-') => {
+                Ok(GroupedSandboxAction::Init(root.clone()))
+            }
+            _ => Err("elfin sandbox init requires exactly one new directory".into()),
+        },
+        "create" | "status" | "plan" | "diff" | "apply" | "accept" | "rollback" | "import"
+        | "fetch" => {
+            let mut forwarded = Vec::with_capacity(1 + tail.len());
+            forwarded.push(format!("--sandbox-{sub}"));
+            forwarded.extend(tail.iter().cloned());
+            parse(forwarded).map(GroupedSandboxAction::Command)
+        }
+        other => Err(format!(
+            "unknown sandbox subcommand `{other}` (run `elfin sandbox --help`)"
+        )),
     }
 }
 

@@ -246,6 +246,21 @@ async fn async_main() -> ExitCode {
                 }
             };
         }
+        Ok(CliParseOutcome::CleanupSandboxAcls { workspace }) => {
+            return match elfin_cli::sandbox::run_cleanup_acls(&workspace).await {
+                Ok(msg) => {
+                    println!("{}", sanitize_terminal_text(&msg));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Sandbox ACL cleanup failed: {}",
+                        sanitize_terminal_text(&err)
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Ok(CliParseOutcome::InternalProxyBridge { .. }) => {
             debug_assert!(
                 false,

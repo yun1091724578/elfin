@@ -151,7 +151,7 @@ SWE 报告记录 `approval_mode`。内置评测使用 `allow_all`，不能据此
 
 ## 核心模块
 
-- **`elfin-ir`**：零异步运行时、零 HTTP、零 Corin 依赖的轻量核心契约 crate（仅依赖 `serde` / `serde_json` / `thiserror`，提供 `AgentEventEnvelope`、`RunRequest`、`RunResult`、`ToolSpec`、`ToolResultDetails`、`PermissionMode`、`WireModelSummary`、`ErrorPayload` 映射与凭据脱敏原语）。
+- **`elfin-ir`**：零异步运行时、零 HTTP、零 Corin 依赖的轻量核心契约 crate（仅依赖 `serde` / `serde_json` / `thiserror` / `zeroize` / `base64`，提供 `AgentEventEnvelope`、`RunRequest`、`RunResult`、`ToolSpec`、`ToolResultDetails`、`PermissionMode`、`WireModelSummary`、`ErrorPayload` 映射、`CanonicalJson`、XML 消毒与凭据脱敏原语）。
 - **`elfin-contracts`**：Tier-0 跨服务强类型契约 crate，以 `#[corin::service(envelope = "object")]` 声明 `approval@1`、`permission@1`、`context@1`、`session@1`、`provider@1`、`tools@1` 与 `engine@1` 的服务 trait 与强类型 `<Trait>Client`，使各服务实现完全解耦。CLI 与 eval 的 Engine 生产路径统一经由 `EngineContractClient` 调用，保留鉴权、拦截、追踪与协作取消。
 - **`permission@1`（`elfin-permission`）**：Tier-1 权限治理插件，统一承载 `Auto` / `AcceptEdits` / `BypassPermissions` 三模式策略核、硬拒绝底线、L1 模型语义风险分类器、单次决策令牌、会话规则存储与可选 JSONL 审计日志，并配合宿主 L1 `MethodAllowList` 与 L2 `PermissionCallInterceptor` 强制执行。
 - **`context@1`（`elfin-context`）**：Tier-1 上下文管理插件，提供 KV-Cache 友好 `CompactionCheckpoint` 投影、带迟滞批推进的确定性 `microCompact` 折叠、可回溯 Artifact 外部化、头尾结构化摘要（经 `provider@1::complete`）、有界溢出升级与多语种 token 估算（`prepare` / `on_overflow` / `estimate`），并支持 `Config` 热更新。
@@ -163,7 +163,7 @@ SWE 报告记录 `approval_mode`。内置评测使用 `allow_all`，不能据此
 - **`cli@1`（`elfin-cli`）**：独立 `elfin` 入口插件（基于 `crossterm` 实现跨平台 raw-mode 终端输入），支持 TTY 自适应 ANSI TUI、纯文本 CLI、无头 `--json` NDJSON 流、强类型工具结果展示与无状态交互式审批。
 - **`elfin-eval`**：黄金评测集、T3 高并发压测与 soak、一阶 RSI 闭环、二阶性能/KV 优化与零 Docker DeepSWE Meta-RSI 闭环。
 
-详细架构决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md)、[`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md)、[`docs/adr/0004-context-plugin-extraction.md`](docs/adr/0004-context-plugin-extraction.md) 与 [`docs/adr/0005-permission-plugin.md`](docs/adr/0005-permission-plugin.md)。
+详细架构决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md)、[`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md)、[`docs/adr/0004-context-plugin-extraction.md`](docs/adr/0004-context-plugin-extraction.md)、[`docs/adr/0005-permission-plugin.md`](docs/adr/0005-permission-plugin.md) 与 [`docs/adr/0006-sandbox-architecture.md`](docs/adr/0006-sandbox-architecture.md)。
 
 ## 验证和交付
 
@@ -204,7 +204,7 @@ Shell 元数据的 `truncated` 表明输出流发生裁剪或未完整读取。�
 - **受管并发**：异步任务全部经 `Ctx::spawn_scoped` 绑定到所属 fiber 生命周期，生产源码裸 `spawn` 受 `xtask arch` 白名单守卫。
 - **流式终态**：Provider 流以唯一 `Done` 或 `Error`（含 `partial`）领域事件结算；`Error` 后还必须以结构化传输 `Err` 关闭，不得将错误事件后的 EOF 当作成功。Engine 的 `RunFailed` / `RunCancelled` 仍是领域终态，传输错误单独通过流 `Err` 传播。
 - **同步原语纪律与锁序审计（`corin` ADR 0016）**：所有 T1 插件与宿主生产代码统一使用 `corin::core::sync::{Mutex, RwLock, Condvar}`（毒化不传播，调试构建与 `--release --features corin/lock-audit` 自动检测跨锁类反转与同锁类无序嵌套）；测试跨任务握手禁止边沿触发的 `notify_waiters()`，统一采用电平触发 `Latch`；两条规则均由 `xtask arch` 硬门禁守护。
-- **OS 沙箱与 T3 进程隔离边界**。启用工作区工具时默认开启原地工作区 OS 沙箱（`--sandbox-mode workspace`，可通过 `--no-sandbox` / `--sandbox-mode off` 显式关闭）；`RemoteToolsPlugin`（`--isolate-tools`）额外提供独立进程故障域与凭据隔离；离线快照沙箱通过 `--sandbox <dir>` 显式启用。
+- **OS 沙箱与 T3 进程隔离边界**。启用工作区工具时默认开启原地工作区 OS 沙箱（`--sandbox-mode workspace`，可通过 `--no-sandbox` / `--sandbox-mode off` 显式关闭）；Windows 端通过跨进程 OS 锁租约在最后会话退出时自动还原 NTFS ACL，崩溃残留可通过 `elfin sandbox cleanup [dir]` 幂等清理；维护与离线快照命令统一收口在 `elfin sandbox <subcommand>`（兼容既有 `--sandbox-*` 参数）；`RemoteToolsPlugin`（`--isolate-tools`）额外提供独立进程故障域与凭据隔离。
 
 ## 构建与门禁
 

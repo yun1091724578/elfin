@@ -1,7 +1,7 @@
 //! Corin Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
 
-use crate::builtins::register_all_builtins;
 pub(crate) use crate::builtins::{exec_read_artifact_with_ctx, read_artifact_spec};
+use crate::builtins::{register_all_builtins, BuiltinRegistrationDeps};
 use crate::coerce::coerce_arguments_against_schema;
 use crate::config::{validate_config, ToolsPluginConfig};
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
@@ -48,12 +48,15 @@ impl ToolsService {
         let instructions = Arc::new(crate::instructions::InstructionLedger::default());
         register_all_builtins(
             &mut registry,
-            &config,
-            &read_ledger,
-            &instructions,
-            &bg_procs,
-            &shell_sandbox,
-            &plugin_ctx,
+            BuiltinRegistrationDeps {
+                cfg: &config,
+                workspace_is_git_root: sandbox.is_git_root(),
+                read_ledger: &read_ledger,
+                instructions: &instructions,
+                bg_procs: &bg_procs,
+                shell_sandbox: &shell_sandbox,
+                plugin_ctx: &plugin_ctx,
+            },
         );
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
