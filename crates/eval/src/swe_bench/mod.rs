@@ -8,7 +8,9 @@
 //! - Zero `.spawn()` / `tokio::spawn()` / `tokio::task::spawn_blocking()` calls.
 
 mod external;
+pub mod governance;
 mod meta_loop;
+pub mod metrics;
 mod observation;
 mod pi;
 mod provenance;
@@ -21,9 +23,17 @@ mod tests;
 mod types;
 mod verify;
 
+pub use governance::{
+    aggregate_repeated_reports, compare_swe_report_files, compare_swe_reports,
+    format_swe_comparison_lines, format_swe_repeated_lines, format_swe_report_lines,
+    run_swe_eval_repeated, two_sided_sign_test_p_value, SweRepeatedReport, SweReportComparison,
+    SweTaskRepeatStats,
+};
 pub use meta_loop::run_swe_meta_rsi_live;
+pub use metrics::{looks_like_completion_claim, SweGovernanceSummary};
+pub use provenance::comparable as check_swe_reports_comparable;
 pub use runner::run_swe_eval;
-pub use smoke::{run_swe_smoke_cache, SweSmokeReport, SweSmokeTaskResult};
+pub use smoke::{format_swe_smoke_lines, run_swe_smoke_cache, SweSmokeReport, SweSmokeTaskResult};
 pub use types::{
     SweEvalConfig, SweEvalReport, SweMetaRsiReport, SweMetaRsiRoundSummary,
     SweReportAttributionSummary, SweSplit, SweStrategyProfile, SweTaskResult, SweTaskSpec,

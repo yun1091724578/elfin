@@ -166,6 +166,18 @@ def build_snapshot(
     for opt_key in ("tasks_delivered", "self_test_precision", "false_done_rate"):
         if raw.get(opt_key) is not None:
             summary[opt_key] = raw[opt_key]
+    gov = raw.get("governance")
+    if isinstance(gov, dict):
+        for gov_key in (
+            "self_test_precision",
+            "false_done_rate",
+            "discriminating_checks_passed",
+            "contract_regressions_observed",
+            "prod_stack_enabled",
+            "full_manifest",
+        ):
+            if gov.get(gov_key) is not None and gov_key not in summary:
+                summary[gov_key] = gov[gov_key]
 
     snapshot: dict[str, Any] = {
         "schema_version": 1,

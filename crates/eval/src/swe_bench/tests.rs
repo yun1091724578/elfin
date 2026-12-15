@@ -48,6 +48,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         llm_cache_hit_rate: 0.0,
         total_elapsed_ms: 0,
         attribution_summary: None,
+        governance: None,
         prod_stack: None,
         tasks: (0..2)
             .map(|idx| SweTaskResult {
@@ -573,4 +574,172 @@ fn reject_drift_in_configuration_or_test_identity() {
     assert!(check_swe_dev_improved(&a, &b).is_ok());
     b.tasks.pop();
     assert!(check_swe_dev_improved(&b, &b).is_err());
+}
+
+#[test]
+fn fixed_ruler_comparison_enforces_provenance_and_computes_exact_sign_test() {
+    // 1. Fail-closed provenance checks: missing inputs, full_manifest drift, p2p selection drift.
+    let base = mock_report(0.5, 0.8, true);
+    let mut no_prov = mock_report(1.0, 1.0, true);
+    no_prov.inputs = None;
+    assert!(compare_swe_reports(&base, &no_prov).is_err());
+
+    let mut manifest_drift = mock_report(1.0, 1.0, true);
+    manifest_drift.inputs.as_mut().unwrap().full_manifest = true;
+    assert!(compare_swe_reports(&base, &manifest_drift).is_err());
+
+    let mut node_drift = mock_report(1.0, 1.0, true);
+    node_drift.tasks[0]
+        .attribution
+        .as_mut()
+        .unwrap()
+        .f2p_selection = "drifted".into();
+    assert!(compare_swe_reports(&base, &node_drift).is_err());
+
+    // 2. Exact two-sided binomial sign-test matching audited 20-task replay (wins=4, losses=2 -> 0.6875).
+    assert!(
+        (two_sided_sign_test_p_value(4, 2) - 0.6875).abs() < 1e-12,
+        "4 wins / 2 losses must give exact p=0.6875, got {}",
+        two_sided_sign_test_p_value(4, 2)
+    );
+    assert!(
+        (two_sided_sign_test_p_value(7, 0) - (2.0 / 128.0)).abs() < 1e-12,
+        "7 wins / 0 losses must give exact p=0.015625"
+    );
+    assert_eq!(two_sided_sign_test_p_value(0, 0), 1.0);
+
+    // 3. Build a 20-task comparable pair with wins=4, losses=2, both_pass=10, both_fail=4 and
+    //    P2P sampled=716 / expected=44649 (1.60% coverage).
+    let mk_20 = |resolved_flags: &[bool; 20]| {
+        let mut rep = mock_report(0.0, 0.9875, false);
+        rep.tasks_total = 20;
+        rep.tasks_resolved = resolved_flags.iter().filter(|&&b| b).count();
+        rep.resolved_rate = rep.tasks_resolved as f64 / 20.0;
+        rep.tasks = (0..20)
+            .map(|i| {
+                let mut t = rep.tasks[0].clone();
+                t.task_id = format!("task-{i:02}");
+                t.resolved = resolved_flags[i];
+                t.f2p_total = 64;
+                t.f2p_passed = if resolved_flags[i] { 64 } else { 62 };
+                t.f2p_expected = Some(64);
+                t.p2p_total = if i == 0 { 116 } else { 31 };
+                t.p2p_passed = t.p2p_total;
+                t.p2p_expected = Some(if i == 0 { 25_649 } else { 1_000 });
+                t
+            })
+            .collect();
+        rep
+    };
+    let mut base_flags = [false; 20];
+    for flag in &mut base_flags[..12] {
+        *flag = true;
+    }
+    let mut cand_flags = [false; 20];
+    // 10 both_pass (0..10), 2 losses (10..12), 4 wins (12..16), 4 both_fail (16..20)
+    for flag in &mut cand_flags[..10] {
+        *flag = true;
+    }
+    for flag in &mut cand_flags[12..16] {
+        *flag = true;
+    }
+    let r_base = mk_20(&base_flags);
+    let r_cand = mk_20(&cand_flags);
+    let cmp = compare_swe_reports(&r_base, &r_cand).expect("comparable 20-task pair");
+    assert_eq!(cmp.wins, 4);
+    assert_eq!(cmp.losses, 2);
+    assert_eq!(cmp.both_pass, 10);
+    assert_eq!(cmp.both_fail, 4);
+    assert_eq!(cmp.resolved_delta, 2);
+    assert!((cmp.sign_test_p_value - 0.6875).abs() < 1e-12);
+    assert_eq!(cmp.verdict, "inconclusive_or_flat");
+    // 116 + 19*31 = 705; expected 25649 + 19000 = 44649
+    assert!((cmp.cand_p2p_coverage_rate.unwrap() - (705.0 / 44_649.0)).abs() < 1e-12);
+}
+
+#[test]
+fn governance_summary_computes_precision_false_done_coverage_and_repeat_variance() {
+    use super::observation::compute_governance_summary;
+
+    assert!(looks_like_completion_claim(
+        "All requested behaviors verified and committed on feature branch."
+    ));
+    assert!(!looks_like_completion_claim(
+        "Work incomplete; tests are still failing and changes were not committed."
+    ));
+    assert!(!looks_like_completion_claim(""));
+
+    let mut r1 = mock_report(0.5, 0.9, true);
+    r1.tasks[0].resolved = true;
+    r1.tasks[0].f2p_total = 10;
+    r1.tasks[0].f2p_expected = Some(10);
+    r1.tasks[0].p2p_total = 10;
+    r1.tasks[0].p2p_expected = Some(1000);
+    r1.tasks[0]
+        .attribution
+        .as_mut()
+        .unwrap()
+        .green_test_after_last_edit = Some(true);
+    r1.tasks[0]
+        .attribution
+        .as_mut()
+        .unwrap()
+        .discriminating_checks_passed = 1;
+
+    r1.tasks[1].resolved = false;
+    r1.tasks[1].f2p_total = 10;
+    r1.tasks[1].f2p_expected = Some(10);
+    r1.tasks[1].p2p_total = 10;
+    r1.tasks[1].p2p_expected = Some(1000);
+    r1.tasks[1]
+        .attribution
+        .as_mut()
+        .unwrap()
+        .green_test_after_last_edit = Some(true);
+    r1.tasks[1].final_assistant_excerpt =
+        Some("All requested tests verified and committed.".into());
+
+    let gov = compute_governance_summary(&r1.tasks, false, false);
+    assert!(!gov.prod_stack_enabled);
+    assert_eq!(gov.p2p_sampled_total, 20);
+    assert_eq!(gov.p2p_expected_total, Some(2000));
+    assert!((gov.p2p_coverage_rate.unwrap() - 0.01).abs() < 1e-12);
+    assert_eq!(gov.green_after_last_edit_tasks, 2);
+    assert_eq!(gov.green_after_last_edit_resolved, 1);
+    assert!((gov.self_test_precision.unwrap() - 0.5).abs() < 1e-12);
+    assert_eq!(gov.failed_tasks, 1);
+    assert_eq!(gov.failed_claiming_done_tasks, 1);
+    assert!((gov.false_done_rate.unwrap() - 1.0).abs() < 1e-12);
+    assert_eq!(gov.discriminating_checks_passed, 1);
+
+    let formatted = format_swe_report_lines(&r1).join("\n");
+    assert!(
+        formatted.contains("p2p_coverage=20/2000 (1.00%)"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("WARNING: sampled P2P coverage"),
+        "{formatted}"
+    );
+
+    // Repeated run aggregation across 3 passes: task 0 passes 3/3, task 1 passes 1/3.
+    let mut r2 = r1.clone();
+    r2.tasks[1].resolved = true;
+    r2.tasks_resolved = 2;
+    r2.resolved_rate = 1.0;
+    let r3 = r1.clone();
+
+    let agg = aggregate_repeated_reports(&[r1.clone(), r2, r3]).expect("aggregate 3 repeats");
+    assert_eq!(agg.repeats, 3);
+    assert_eq!(agg.pass_all_k_count, 1);
+    assert_eq!(agg.pass_any_k_count, 2);
+    assert!((agg.pass_at_1_mean - (2.0 / 3.0)).abs() < 1e-12);
+    assert!((agg.pass_at_1_min - 0.5).abs() < 1e-12);
+    assert!((agg.pass_at_1_max - 1.0).abs() < 1e-12);
+    assert!(agg.pass_at_1_stddev > 0.2);
+
+    // Drift in repeat #2 must fail closed.
+    let mut drifted = r1.clone();
+    drifted.inputs.as_mut().unwrap().verifier_id = "changed-ruler".into();
+    assert!(aggregate_repeated_reports(&[r1, drifted]).is_err());
 }

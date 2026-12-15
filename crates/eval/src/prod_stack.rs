@@ -373,7 +373,8 @@ MODES (default: offline golden suite + dispatch benchmark):\n\
   --long-horizon                     Run long-horizon KV-cache benchmark\n\
   --head-bench                       Run clean-HEAD context projection & KV benchmark\n\
   --soak                             Run T3 soak suite (--soak-requests, --soak-concurrency)\n\
-  --swe-eval                         Run SWE-bench evaluation (--swe-split, --swe-tasks, --concurrency)\n\
+  --swe-eval                         Run SWE-bench evaluation (--swe-split, --swe-tasks, --swe-repeat <N>, --concurrency)\n\
+  --swe-compare <BASE> <CAND>        Compare two SweEvalReport JSON files under the fail-closed provenance gate\n\
   --swe-smoke-cache                  Run DeepSWE cache smoke check\n\
   --swe-meta-rsi                     Run live SWE Meta-RSI loop\n\
   --rsi-demo | --rsi-live            Run offline or live RSI closed loop\n\

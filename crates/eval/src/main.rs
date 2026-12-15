@@ -4,11 +4,13 @@
 use corin::core::run_blocking_io;
 use corin::core::CancelToken;
 use elfin_eval::{
-    builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
-    run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
-    run_meta_rsi_head_live, run_meta_rsi_live, run_swe_eval, run_swe_meta_rsi_live,
-    run_swe_smoke_cache, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig,
-    ProdStackCliOptions, ProdStackOptions, SoakConfig, SweEvalConfig, SweSplit, SweStrategyProfile,
+    builtin_golden_suite, compare_reports, compare_swe_report_files, format_swe_comparison_lines,
+    format_swe_repeated_lines, format_swe_report_lines, format_swe_smoke_lines,
+    run_autonomous_rsi_closed_loop, run_head_benchmark, run_live_rsi_closed_loop,
+    run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_head_live, run_meta_rsi_live,
+    run_swe_eval, run_swe_eval_repeated, run_swe_meta_rsi_live, run_swe_smoke_cache,
+    run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, ProdStackCliOptions,
+    ProdStackOptions, SoakConfig, SweEvalConfig, SweSplit, SweStrategyProfile,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,6 +51,8 @@ struct EvalCliArgs {
     meta_rsi_live: bool,
     meta_rsi_head: bool,
     swe_eval: bool,
+    swe_compare: Option<(String, String)>,
+    swe_repeat: usize,
     min_resolved: Option<f64>,
     swe_smoke_cache: bool,
     swe_meta_rsi: bool,
@@ -144,6 +148,8 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
         meta_rsi_live: false,
         meta_rsi_head: false,
         swe_eval: false,
+        swe_compare: None,
+        swe_repeat: 1,
         min_resolved: None,
         swe_smoke_cache: false,
         swe_meta_rsi: false,
@@ -181,6 +187,14 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
             "--meta-rsi-live" => cfg.meta_rsi_live = true,
             "--meta-rsi-head" => cfg.meta_rsi_head = true,
             "--swe-eval" => cfg.swe_eval = true,
+            "--swe-compare" => {
+                let base = next_arg_value(&mut args, "--swe-compare")?;
+                let cand = next_arg_value(&mut args, "--swe-compare")?;
+                cfg.swe_compare = Some((base, cand));
+            }
+            "--swe-repeat" => {
+                cfg.swe_repeat = parse_usize_min(&mut args, "--swe-repeat", 1)?;
+            }
             "--swe-full-manifest" => cfg.swe_cfg.full_manifest = true,
             "--swe-require-commit" => cfg.swe_cfg.require_commit = true,
             "--swe-require-new-branch" => cfg.swe_cfg.require_new_branch = true,
@@ -314,6 +328,8 @@ async fn main() -> ExitCode {
         meta_rsi_live,
         meta_rsi_head,
         swe_eval,
+        swe_compare,
+        swe_repeat,
         min_resolved,
         swe_smoke_cache,
         swe_meta_rsi,
@@ -423,24 +439,8 @@ async fn main() -> ExitCode {
                         return code;
                     }
                 } else {
-                    println!(
-                        "elfin DeepSWE smoke-cache: {}/{} passed (elapsed={}ms)",
-                        rep.tasks_passed, rep.tasks_total, rep.total_elapsed_ms
-                    );
-                    for t in &rep.tasks {
-                        println!(
-                            "  [{}] {} ({}, {}) | p2p={}/{} f2p={}/{} | {}ms | {:?}",
-                            if t.ok { "OK" } else { "FAIL" },
-                            t.task_id,
-                            t.split,
-                            t.language,
-                            t.p2p_passed,
-                            t.p2p_total,
-                            t.f2p_passed,
-                            t.f2p_total,
-                            t.elapsed_ms,
-                            t.error
-                        );
+                    for line in format_swe_smoke_lines(&rep) {
+                        println!("{line}");
                     }
                 }
                 return if rep.tasks_passed == rep.tasks_total {
@@ -456,9 +456,53 @@ async fn main() -> ExitCode {
         }
     }
 
+    if let Some((base_path, cand_path)) = swe_compare {
+        return match compare_swe_report_files(base_path, cand_path).await {
+            Ok(cmp) => {
+                if json_out {
+                    if let Err(code) = print_pretty_json(&cmp, "SweReportComparison") {
+                        return code;
+                    }
+                } else {
+                    for line in format_swe_comparison_lines(&cmp) {
+                        println!("{line}");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("--swe-compare rejected (fail-closed): {reason}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     if swe_eval {
         swe_cfg.base_url = live_base_url;
         swe_cfg.model = live_model;
+        if swe_repeat > 1 {
+            return match run_swe_eval_repeated(swe_cfg, swe_repeat).await {
+                Ok(agg) => {
+                    if json_out {
+                        if let Err(code) = print_pretty_json(&agg, "SweRepeatedReport") {
+                            return code;
+                        }
+                    } else {
+                        for line in format_swe_repeated_lines(&agg) {
+                            println!("{line}");
+                        }
+                    }
+                    if min_resolved.is_some_and(|min_rate| agg.pass_at_1_mean < min_rate) {
+                        return ExitCode::from(1);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("elfin DeepSWE repeat error: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         match run_swe_eval(swe_cfg).await {
             Ok(rep) => {
                 if json_out {
@@ -466,46 +510,8 @@ async fn main() -> ExitCode {
                         return code;
                     }
                 } else {
-                    println!(
-                        "{} DeepSWE native sample ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
-                        rep.agent,
-                        rep.split,
-                        rep.model,
-                        rep.tasks_resolved,
-                        rep.tasks_total,
-                        rep.resolved_rate * 100.0,
-                        rep.mean_f2p_pass_rate * 100.0,
-                        rep.p2p_zero_regression,
-                        rep.llm_cache_hit_rate * 100.0,
-                        rep.total_elapsed_ms
-                    );
-                    println!(
-                        "Verified source={} completed_and_resolved={}",
-                        rep.patch_source, rep.tasks_completed_resolved
-                    );
-                    if let Some(n) = rep.tasks_delivered {
-                        println!("Verified and committed {n}/{}", rep.tasks_total);
-                    }
-                    for t in &rep.tasks {
-                        println!(
-                            "  [{}] {} ({}) | status={} cat={} | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} test_requests={} edit_errs={} patch={}B | {:?}",
-                            if t.verification=="unknown"||t.verification=="not_run" {"UNKNOWN"} else if t.resolved { "PASS" } else { "FAIL" },
-                            t.task_id,
-                            t.split,
-                            t.run_status,
-                            t.failure_category,
-                            t.f2p_passed,
-                            t.f2p_total,
-                            t.f2p_pass_rate * 100.0,
-                            t.p2p_passed,
-                            t.p2p_total,
-                            t.agent_turns,
-                            t.agent_tool_calls,
-                            t.test_command_requests,
-                            t.edit_failures,
-                            t.patch_bytes,
-                            t.top_failures
-                        );
+                    for line in format_swe_report_lines(&rep) {
+                        println!("{line}");
                     }
                 }
                 if let Some(min_rate) = min_resolved {
@@ -1058,5 +1064,21 @@ mod tests {
         assert!(prod.swe_cfg.prod_stack.enabled);
         assert_eq!(prod.prod_stack.allow_domains, vec!["crates.io"]);
         assert!(parse_eval_args(["--prod-sandbox-mode".into(), "off".into()]).is_err());
+
+        let cmp = parse_eval_args([
+            "--swe-compare".into(),
+            "base.json".into(),
+            "cand.json".into(),
+            "--swe-repeat".into(),
+            "3".into(),
+        ])
+        .expect("valid compare & repeat args");
+        assert_eq!(
+            cmp.swe_compare,
+            Some(("base.json".to_string(), "cand.json".to_string()))
+        );
+        assert_eq!(cmp.swe_repeat, 3);
+        assert!(parse_eval_args(["--swe-repeat".into(), "0".into()]).is_err());
+        assert!(parse_eval_args(["--swe-compare".into(), "only-one.json".into()]).is_err());
     }
 }

@@ -35,8 +35,9 @@ CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取
   - 启动参数 `--commit-base <起始提交完整哈希>` 仅在明确要求提交的任务中用于观察可写工作区 Git 状态，不会自动提交、阻止结束或改变审批权限。
   - 在 Git 仓库根目录使用直接执行时可额外指定互斥字段（均需完整起始提交哈希及过滤后的进程环境，禁止 Git 环境覆盖）：
     - `baseline_commit`：在独立临时克隆中检出指定提交再运行，用于对比改动前行为（不含未提交改动、不递归子模块，克隆计入超时）；
-    - `compare_commit`：先在指定提交副本执行、再在真实工作区执行（**命令会运行两次**，仅用于无副作用检查，共享超时额度）；
+    - `compare_commit`：先在指定提交副本执行、再在真实工作区执行（**命令会运行两次**，仅用于无副作用检查，共享超时额度），并在 `metadata.comparison.verdict` 输出结构化 `ContractVerdict`（`discriminating_pass` / `contract_preserved` / `regression` / `both_failed` / `inconclusive`），后续文件编辑自动使当前修订版本的基线判定过期；
     - `delivery_base`：在当前目录执行后读取分支、HEAD 是否变化及工作区是否干净，不执行暂存/提交/回滚。
+- **后台进程等待与收尾预算**：`proc_poll` 支持 `wait_for_exit: true`（默认 30s、上限 60s）阻塞等待后台测试/构建退出并在退出时保留头尾摘要，避免被进度输出提前唤醒或回退到 `shell` sleep；当配置墙钟上限且观测到慢工具耗时后，引擎按近期实测耗时提前发出 `final` 收尾提示，并在剩余墙钟仅够单次最终回复时注入 `finalize` 提示与 `tool_choice: none` 保障正常结束摘要。
 
 ## 4. 脚本模式与预算约束
 

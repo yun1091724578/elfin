@@ -128,3 +128,27 @@ pub async fn run_swe_smoke_cache(cfg: SweEvalConfig) -> Result<SweSmokeReport, S
         tasks: results,
     })
 }
+
+/// Format human-readable summary lines for [`SweSmokeReport`].
+pub fn format_swe_smoke_lines(rep: &SweSmokeReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "elfin DeepSWE smoke-cache: {}/{} passed (elapsed={}ms)",
+        rep.tasks_passed, rep.tasks_total, rep.total_elapsed_ms
+    )];
+    for t in &rep.tasks {
+        lines.push(format!(
+            "  [{}] {} ({}, {}) | p2p={}/{} f2p={}/{} | {}ms | {:?}",
+            if t.ok { "OK" } else { "FAIL" },
+            t.task_id,
+            t.split,
+            t.language,
+            t.p2p_passed,
+            t.p2p_total,
+            t.f2p_passed,
+            t.f2p_total,
+            t.elapsed_ms,
+            t.error
+        ));
+    }
+    lines
+}

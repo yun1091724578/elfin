@@ -507,6 +507,8 @@ async fn run_single_swe_task_inner(
             let mut tool_phase_started_ts: Option<u64> = None;
             let mut active_tool_calls = 0usize;
             let mut compacted_on_turn: Option<u32> = None;
+            let mut saw_successful_edit = false;
+            let mut green_after_last_edit = false;
 
             let mut req = RunRequest::user_text(format!("swe-{}", spec.task_id), prompt);
             req.budget = Some(TurnBudget {
@@ -597,6 +599,49 @@ async fn run_single_swe_task_inner(
                                 let needs_context =
                                     matches!(details, Some(ToolResultDetails::ContextRequired));
                                 attribution.context_required_calls += u32::from(needs_context);
+                                if !result.is_error
+                                    && matches!(
+                                        details,
+                                        Some(
+                                            ToolResultDetails::EditFile { .. }
+                                                | ToolResultDetails::WriteFile { .. }
+                                                | ToolResultDetails::DeleteFile { .. }
+                                                | ToolResultDetails::ApplyPatch { .. }
+                                        )
+                                    )
+                                {
+                                    saw_successful_edit = true;
+                                    green_after_last_edit = false;
+                                } else if saw_successful_edit
+                                    && result.check == Some(elfin_ir::CheckObservation::Reported)
+                                {
+                                    green_after_last_edit = true;
+                                }
+                                if let Some(verdict) = metadata
+                                    .as_ref()
+                                    .and_then(|m| m.get("comparison"))
+                                    .and_then(|c| c.get("verdict"))
+                                    .and_then(|v| {
+                                        serde_json::from_value::<elfin_ir::ContractVerdict>(
+                                            v.clone(),
+                                        )
+                                        .ok()
+                                    })
+                                {
+                                    match verdict {
+                                        elfin_ir::ContractVerdict::DiscriminatingPass => {
+                                            attribution.discriminating_checks_passed = attribution
+                                                .discriminating_checks_passed
+                                                .saturating_add(1);
+                                        }
+                                        elfin_ir::ContractVerdict::Regression => {
+                                            attribution.contract_regressions_observed = attribution
+                                                .contract_regressions_observed
+                                                .saturating_add(1);
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if let Some(ToolResultDetails::Shell {
                                     exit_code,
                                     timed_out,
@@ -744,16 +789,25 @@ async fn run_single_swe_task_inner(
             drop(prod_guard);
 
             match run_res {
-                Ok(r) => (
-                    r.turns,
-                    r.tool_calls,
-                    r.usage.input,
-                    r.usage.output,
-                    r.usage.cache_read,
-                    format_run_status(&r),
-                    extract_final_excerpt(r.final_message.as_ref(), 240),
-                    r.error.as_ref().map(|e| e.to_string()),
-                ),
+                Ok(r) => {
+                    let excerpt = extract_final_excerpt(r.final_message.as_ref(), 240);
+                    attribution.green_test_after_last_edit = Some(green_after_last_edit);
+                    attribution.claimed_completion = Some(
+                        excerpt
+                            .as_deref()
+                            .is_some_and(super::metrics::looks_like_completion_claim),
+                    );
+                    (
+                        r.turns,
+                        r.tool_calls,
+                        r.usage.input,
+                        r.usage.output,
+                        r.usage.cache_read,
+                        format_run_status(&r),
+                        excerpt,
+                        r.error.as_ref().map(|e| e.to_string()),
+                    )
+                }
                 Err(e) => (
                     0,
                     0,

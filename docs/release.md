@@ -28,7 +28,8 @@ cargo build --release --locked -p elfin-tools --bin elfin-tools-worker
 .\cargo.cmd run --locked --offline -p elfin-eval -- --head-bench
 
 # 在线 DeepSWE 评测（需 DEEPSEEK_API_KEY 或 OPENAI_API_KEY）
-.\cargo.cmd run --locked --offline -p elfin-eval -- --swe-eval --swe-split dev --concurrency 3
+.\cargo.cmd run --locked --offline -p elfin-eval -- --swe-eval --swe-split dev --swe-full-manifest --swe-require-new-branch --swe-repeat 3 --concurrency 3
+.\cargo.cmd run --locked --offline -p elfin-eval -- --swe-compare <base-report.json> <cand-report.json>
 .\cargo.cmd run --locked --offline -p elfin-eval -- --swe-meta-rsi
 ```
 

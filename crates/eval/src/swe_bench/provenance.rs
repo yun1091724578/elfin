@@ -74,7 +74,7 @@ pub(super) fn task_inputs(spec: &SweTaskSpec, root: &Path, env: &Path) -> Result
 
 /// Binary and agent revision may differ by design. Every other input, including
 /// actual collected test identities (not just their counts), must match.
-pub(super) fn comparable(a: &SweEvalReport, b: &SweEvalReport) -> Result<(), String> {
+pub fn comparable(a: &SweEvalReport, b: &SweEvalReport) -> Result<(), String> {
     let (Some(x), Some(y)) = (&a.inputs, &b.inputs) else {
         return Err("missing evaluation provenance".into());
     };

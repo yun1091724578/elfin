@@ -79,6 +79,14 @@ class BenchmarkSnapshotExportTests(unittest.TestCase):
             "mean_p2p_pass_rate": 1.0,
             "p2p_zero_regression": True,
             "prod_stack": None,
+            "governance": {
+                "prod_stack_enabled": False,
+                "full_manifest": False,
+                "self_test_precision": 0.5,
+                "false_done_rate": 1.0,
+                "discriminating_checks_passed": 2,
+                "contract_regressions_observed": 0,
+            },
             "tasks": [
                 {
                     "task_id": "t-delivered",
@@ -146,6 +154,10 @@ class BenchmarkSnapshotExportTests(unittest.TestCase):
         self.assertEqual(summary["p2p_coverage_rate"], 0.01)
         self.assertEqual(summary["tasks_completed_resolved"], 2)
         self.assertEqual(summary["tasks_delivered_approx"], 1)
+        self.assertEqual(summary["self_test_precision"], 0.5)
+        self.assertEqual(summary["false_done_rate"], 1.0)
+        self.assertEqual(summary["discriminating_checks_passed"], 2)
+        self.assertEqual(summary["prod_stack_enabled"], False)
         self.assertEqual(snap["tasks"][0]["delivery"]["branch"], "feat/fix-1")
 
 

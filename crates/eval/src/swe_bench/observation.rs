@@ -1,4 +1,5 @@
 //! Interpret recorded evidence without influencing engine execution or acceptance.
+use super::metrics::{looks_like_completion_claim, SweGovernanceSummary};
 use super::types::{
     compact_excerpt, SweEvalConfig, SweEvalReport, SweReportAttributionSummary, SweSplit,
     SweTaskResult,
@@ -359,6 +360,93 @@ pub(super) fn summarize_report_attribution(
     }
 }
 
+pub(crate) fn compute_governance_summary(
+    results: &[SweTaskResult],
+    full_manifest: bool,
+    prod_stack_enabled: bool,
+) -> SweGovernanceSummary {
+    let f2p_sampled_total: usize = results.iter().map(|r| r.f2p_total).sum();
+    let p2p_sampled_total: usize = results.iter().map(|r| r.p2p_total).sum();
+    let f2p_expected_total = (!results.is_empty()
+        && results.iter().all(|r| r.f2p_expected.is_some()))
+    .then(|| results.iter().filter_map(|r| r.f2p_expected).sum::<usize>());
+    let p2p_expected_total = (!results.is_empty()
+        && results.iter().all(|r| r.p2p_expected.is_some()))
+    .then(|| results.iter().filter_map(|r| r.p2p_expected).sum::<usize>());
+    let f2p_coverage_rate = f2p_expected_total.map(|exp| {
+        if exp == 0 {
+            0.0
+        } else {
+            f2p_sampled_total as f64 / exp as f64
+        }
+    });
+    let p2p_coverage_rate = p2p_expected_total.map(|exp| {
+        if exp == 0 {
+            0.0
+        } else {
+            p2p_sampled_total as f64 / exp as f64
+        }
+    });
+
+    let mut green_after_last_edit_tasks = 0usize;
+    let mut green_after_last_edit_resolved = 0usize;
+    let mut failed_tasks = 0usize;
+    let mut failed_claiming_done_tasks = 0usize;
+    let mut discriminating_checks_passed = 0u32;
+    let mut contract_regressions_observed = 0u32;
+
+    for r in results {
+        let attr = r.attribution.as_ref();
+        if attr.and_then(|a| a.green_test_after_last_edit) == Some(true) {
+            green_after_last_edit_tasks += 1;
+            if r.resolved {
+                green_after_last_edit_resolved += 1;
+            }
+        }
+        if !r.resolved {
+            failed_tasks += 1;
+            let claimed = attr.and_then(|a| a.claimed_completion).unwrap_or_else(|| {
+                r.final_assistant_excerpt
+                    .as_deref()
+                    .is_some_and(looks_like_completion_claim)
+            });
+            if claimed {
+                failed_claiming_done_tasks += 1;
+            }
+        }
+        if let Some(a) = attr {
+            discriminating_checks_passed =
+                discriminating_checks_passed.saturating_add(a.discriminating_checks_passed);
+            contract_regressions_observed =
+                contract_regressions_observed.saturating_add(a.contract_regressions_observed);
+        }
+    }
+
+    let self_test_precision = (green_after_last_edit_tasks > 0)
+        .then(|| green_after_last_edit_resolved as f64 / green_after_last_edit_tasks as f64);
+    let false_done_rate =
+        (failed_tasks > 0).then(|| failed_claiming_done_tasks as f64 / failed_tasks as f64);
+
+    SweGovernanceSummary {
+        prod_stack_enabled,
+        full_manifest,
+        f2p_sampled_total,
+        f2p_expected_total,
+        f2p_coverage_rate,
+        p2p_sampled_total,
+        p2p_expected_total,
+        p2p_coverage_rate,
+        green_after_last_edit_tasks,
+        green_after_last_edit_resolved,
+        self_test_precision,
+        failed_tasks,
+        failed_claiming_done_tasks,
+        false_done_rate,
+        discriminating_checks_passed,
+        contract_regressions_observed,
+    }
+}
+
 pub(super) fn report(
     cfg: SweEvalConfig,
     binary: String,
@@ -395,6 +483,11 @@ pub(super) fn report(
 
     let require_commit = cfg.needs_commit();
     let attribution_summary = Some(summarize_report_attribution(&results));
+    let governance = Some(compute_governance_summary(
+        &results,
+        cfg.full_manifest,
+        cfg.prod_stack.enabled,
+    ));
     SweEvalReport {
         inputs: Some(super::provenance::capture(&cfg, binary)),
         patch_source: if cfg.replay_dir.is_some() {
@@ -471,6 +564,7 @@ pub(super) fn report(
         llm_cache_hit_rate: llm_hit,
         total_elapsed_ms: elapsed_ms,
         attribution_summary,
+        governance,
         prod_stack: crate::prod_stack::summarize_prod_stack_reports(
             results.iter().filter_map(|t| t.prod_stack.as_ref()),
         ),

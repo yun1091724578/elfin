@@ -820,6 +820,19 @@ pub struct SweTaskAttribution {
     pub shell_timeouts: u32,
     #[serde(default)]
     pub context_required_calls: u32,
+    /// Whether a direct green test observation (`CheckObservation::Reported`) occurred after the
+    /// final successful workspace edit in this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green_test_after_last_edit: Option<bool>,
+    /// Whether the final assistant message claimed completion/verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_completion: Option<bool>,
+    /// Count of `ContractVerdict::DiscriminatingPass` comparisons observed during the task.
+    #[serde(default)]
+    pub discriminating_checks_passed: u32,
+    /// Count of `ContractVerdict::Regression` comparisons observed during the task.
+    #[serde(default)]
+    pub contract_regressions_observed: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -936,6 +949,8 @@ pub struct SweEvalReport {
     pub total_elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution_summary: Option<SweReportAttributionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<super::metrics::SweGovernanceSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prod_stack: Option<ProdStackReport>,
     pub tasks: Vec<SweTaskResult>,
