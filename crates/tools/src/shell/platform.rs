@@ -639,8 +639,9 @@ pub(crate) mod win_os {
     }
 
     pub(crate) fn decode_windows_non_utf8(bytes: &[u8]) -> Option<String> {
-        // SAFETY: Querying process console/ANSI codepages has no preconditions.
+        // SAFETY: Querying the process console output codepage has no preconditions.
         let console_cp = unsafe { GetConsoleOutputCP() };
+        // SAFETY: Querying the system ANSI codepage has no preconditions.
         let acp = unsafe { GetACP() };
         // Only accept strict multi-byte decoding (no unconditional lossy fallback over non-UTF-8
         // codepages, which would garble partially valid UTF-8 lines into mojibake). Even when the

@@ -21,3 +21,6 @@ elfin-provider.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 bytes.workspace = true
+
+[lints]
+workspace = true

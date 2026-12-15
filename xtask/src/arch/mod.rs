@@ -336,6 +336,13 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         repo_root,
         &parsed_src,
     ));
+    violations.extend(crate::arch_hygiene::check_workspace_lints_inheritance(
+        repo_root,
+    ));
+    violations.extend(crate::arch_hygiene::check_root_unwrap_deny_lint(
+        repo_root,
+        &parsed_src,
+    ));
     violations.extend(crate::arch_hygiene::check_readme_corin_version_sync(
         repo_root,
     ));

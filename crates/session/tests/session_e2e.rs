@@ -748,6 +748,7 @@ fn hold_os_lock(file: &std::fs::File) -> impl Drop + '_ {
                 d: 0,
                 e: core::ptr::null_mut(),
             };
+            // SAFETY: `self.0` holds a live OS file handle and `ov` is a valid zeroed OVERLAPPED struct.
             unsafe {
                 let _ = UnlockFileEx(self.0.as_raw_handle(), 0, 1, 0, &mut ov);
             }
@@ -760,6 +761,7 @@ fn hold_os_lock(file: &std::fs::File) -> impl Drop + '_ {
         d: 0,
         e: core::ptr::null_mut(),
     };
+    // SAFETY: `file` is a valid open handle and `ov` is a valid zeroed OVERLAPPED struct.
     let ok = unsafe { LockFileEx(file.as_raw_handle(), 0x2 | 0x1, 0, 1, 0, &mut ov) };
     assert_ne!(ok, 0, "failed to acquire external test OS lock");
     Guard(file)
@@ -774,11 +776,13 @@ fn hold_os_lock(file: &std::fs::File) -> impl Drop + '_ {
     struct Guard<'a>(&'a std::fs::File);
     impl Drop for Guard<'_> {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is an open file descriptor owned for the lifetime of `Guard`.
             unsafe {
                 let _ = flock(self.0.as_raw_fd(), 8);
             }
         }
     }
+    // SAFETY: `file` is an open file descriptor valid for the duration of this call.
     let rc = unsafe { flock(file.as_raw_fd(), 2 | 4) };
     assert_eq!(rc, 0, "failed to acquire external test OS lock");
     Guard(file)

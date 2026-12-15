@@ -23,6 +23,7 @@
 use crate::arch::{collect_rs_files, module_parts_for_src_file, rel_posix};
 use std::path::{Path, PathBuf};
 mod async_io;
+mod docs_lints;
 mod governance;
 mod mental_model;
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub(crate) use async_io::{
     check_allowlist_hygiene, check_async_blocking_io, check_src_file_size_cap,
     check_test_file_size_cap,
 };
+pub(crate) use docs_lints::{check_root_unwrap_deny_lint, check_workspace_lints_inheritance};
 pub(crate) use governance::{
     check_contributing_governance_sync, check_readme_corin_version_sync,
     check_sync_primitive_discipline, check_test_level_triggered_handshakes,

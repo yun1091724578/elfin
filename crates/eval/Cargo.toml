@@ -31,3 +31,6 @@ async-trait.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 tempfile = { version = "3", default-features = false }
+
+[lints]
+workspace = true

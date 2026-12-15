@@ -769,6 +769,7 @@ fn get_acl_ace_count(dacl: *const ACL) -> u32 {
     if dacl.is_null() {
         return 0;
     }
+    // SAFETY: `ACL_SIZE_INFORMATION` is a plain Win32 C POD struct where all-zero bits are valid.
     let mut info: ACL_SIZE_INFORMATION = unsafe { zeroed() };
     // SAFETY: `dacl` is non-null and `info` is validly sized for `AclSizeInformation`.
     let ok = unsafe {

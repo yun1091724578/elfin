@@ -7,3 +7,6 @@ license.workspace = true
 description = "Tier-0 pure-std private permissions, crash-safe atomic filesystem writes, OS exclusive file locks, and Windows path helpers for elfin (zero external dependencies)"
 
 [dependencies]
+
+[lints]
+workspace = true

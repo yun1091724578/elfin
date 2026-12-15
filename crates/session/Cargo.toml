@@ -19,3 +19,6 @@ tokio.workspace = true
 elfin-engine.workspace = true
 elfin-provider.workspace = true
 elfin-tools.workspace = true
+
+[lints]
+workspace = true

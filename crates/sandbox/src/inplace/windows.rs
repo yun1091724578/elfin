@@ -509,16 +509,23 @@ impl ProcThreadAttributes {
         self.storage.as_mut_ptr().cast()
     }
 
+    /// # Safety
+    /// Caller must ensure `data` outlives the subsequent `CreateProcessW` call using `self.ptr()`
+    /// and matches the Win32 layout expected for `key`.
     unsafe fn set<T>(&mut self, key: u32, data: &T) -> io::Result<()> {
-        ok_bool(UpdateProcThreadAttribute(
-            self.ptr(),
-            0,
-            key as usize,
-            std::ptr::from_ref(data).cast(),
-            size_of::<T>(),
-            null_mut(),
-            null(),
-        ))
+        // SAFETY: `self.ptr()` points to an initialized attribute list and the caller guarantees
+        // `data` remains valid and pinned until `CreateProcessW` returns.
+        unsafe {
+            ok_bool(UpdateProcThreadAttribute(
+                self.ptr(),
+                0,
+                key as usize,
+                std::ptr::from_ref(data).cast(),
+                size_of::<T>(),
+                null_mut(),
+                null(),
+            ))
+        }
     }
 }
 
