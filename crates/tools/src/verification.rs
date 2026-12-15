@@ -13,6 +13,8 @@ use corin::core::{run_blocking_io, CancelToken, StreamSink};
 use elfin_ir::{ToolExecutionOutput, UserContent};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 
 /// One verification contract for interactive, headless and evaluation hosts.
@@ -160,7 +162,7 @@ impl Check<'_> {
         let mut git_env = git_env;
         #[cfg(windows)]
         let _view = if argv.contains(&"status") {
-            if let Some(parent) = self.private_parent() {
+            if let Some(parent) = self.private_parent().await? {
                 let head = self.read_reference(ws, ".git/HEAD").await?;
                 let reference =
                     match crate::git_view::branch(&head).map_err(|e| fail(e.to_string()))? {
@@ -213,10 +215,15 @@ impl Check<'_> {
     }
 
     #[cfg(windows)]
-    fn private_parent(&self) -> Option<std::path::PathBuf> {
-        self.shell_sandbox
-            .and_then(|b| b.launcher.verification_parent())
-            .or_else(crate::git_view::worker_parent)
+    async fn private_parent(&self) -> Result<Option<std::path::PathBuf>, ToolExecOutcome> {
+        let launcher = self.shell_sandbox.map(|b| Arc::clone(&b.launcher));
+        run_blocking_io(self.cancel.clone(), move |_| {
+            launcher
+                .and_then(|l| l.verification_parent())
+                .or_else(crate::git_view::worker_parent)
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))
     }
 
     async fn baseline(
@@ -228,7 +235,7 @@ impl Check<'_> {
     ) -> Result<ToolExecOutcome, ToolExecOutcome> {
         let root = source.root().to_owned();
         #[cfg(windows)]
-        let parent = self.private_parent();
+        let parent = self.private_parent().await?;
         #[cfg(windows)]
         let source_clone = source.clone();
         #[cfg(windows)]

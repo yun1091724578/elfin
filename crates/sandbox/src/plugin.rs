@@ -2,7 +2,7 @@
 //! cooperative `Disposable::sync` teardown on its own Corin fiber (`mod_tier("sandbox", "plugin", 6)`).
 
 use crate::{EgressProxyPolicy, InPlaceSandboxConfig, ToolBoundary};
-use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin};
+use corin::core::{run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin};
 use elfin_ir::SandboxStatusReport;
 use std::sync::Arc;
 
@@ -119,8 +119,13 @@ impl Plugin for SandboxPlugin {
             };
             let boundary_for_dispose = Arc::clone(&boundary);
             ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    boundary_for_dispose.shutdown();
+                Disposable::new(move || {
+                    Box::pin(async move {
+                        let _ = run_blocking_io(CancelToken::new(), move |_| {
+                            boundary_for_dispose.shutdown();
+                        })
+                        .await;
+                    })
                 })
             });
             mounted.publish(&ctx, boundary)?;

@@ -184,6 +184,9 @@ pub(crate) fn build_host_sandbox_spec(args: &CliArgs) -> Result<HostSandboxSpec,
                 .with_allow_windows_advisory_proxy(args.sandbox_allow_advisory_proxy)
                 .with_proxy_bridge_binary(std::env::current_exe().ok());
             let policy = build_proxy_policy(args)?;
+            if !args.isolate_tools && args.mcp_servers.is_empty() {
+                return Ok(HostSandboxSpec::in_place_deferred(cfg, policy));
+            }
             return Ok(HostSandboxSpec::in_place(cfg, policy));
         }
     }

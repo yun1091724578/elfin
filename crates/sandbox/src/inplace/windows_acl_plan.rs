@@ -2,21 +2,89 @@
 //! manifest teardown orchestration layered cleanly above `windows_acl`, `acl_lease`, and `policy`.
 
 use super::acl_lease::{ordered_teardown_targets, AclManifestEntry, WorkspaceAclLeaseStore};
+use super::config::InPlaceSandboxConfig;
 use super::policy::{
     inspect_workspace_git, is_drive_or_fs_root, is_sensitive_or_home_secret, is_user_home_root,
     is_windows_system_root, workspace_identity_hex, SensitivePathScanner, SensitiveTarget,
     SensitiveTargetKind, WorkspaceGitKind,
 };
 use super::windows_acl::{self, AclMutation, DIR_INHERIT_FLAGS, TOOLCHAIN_RX_MASK};
+use corin_process::{SandboxCapabilities, SandboxPolicy};
 use elfin_fs::{strip_verbatim_prefix, user_home_dir};
-use elfin_ir::{SensitivePathMatchKind, SensitivePathPolicy};
+use elfin_ir::{
+    SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport,
+    SensitivePathMatchKind, SensitivePathPolicy,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Security::PSID;
 
-/// Upper bound on directory entries walked before skipping synchronous NTFS `OICI` ACL
-/// propagation on auto-discovered global toolchain directories.
-const MAX_AUTO_TOOLCHAIN_ACL_ENTRIES: usize = 1_500;
+/// Single-source-of-truth honest [`SandboxStatusReport`] builder shared by eager
+/// [`super::windows::WindowsInPlaceBackend`] and [`crate::DeferredInPlaceSandbox`].
+pub(crate) fn build_windows_status_report(
+    config: &InPlaceSandboxConfig,
+    loopback_exempt: bool,
+    scan_truncated: bool,
+) -> SandboxStatusReport {
+    let (mut enforcement, network_isolated, mut gaps) = match config.network_mode {
+        SandboxNetworkMode::Disabled => (SandboxEnforcementLevel::Full, true, Vec::new()),
+        SandboxNetworkMode::LoopbackProxy { .. } if loopback_exempt => (
+            SandboxEnforcementLevel::Full,
+            true,
+            vec!["windows_loopback_exemption_all_ports".to_string()],
+        ),
+        SandboxNetworkMode::LoopbackProxy { .. } => (
+            SandboxEnforcementLevel::Partial,
+            false,
+            vec![
+                "windows_loopback_exemption_unavailable".to_string(),
+                "network_proxy_advisory_only".to_string(),
+            ],
+        ),
+        SandboxNetworkMode::HostUnrestricted => (
+            SandboxEnforcementLevel::Partial,
+            false,
+            vec!["network_unrestricted".to_string()],
+        ),
+    };
+    if scan_truncated {
+        gaps.push("sensitive_scan_truncated".to_string());
+        enforcement = SandboxEnforcementLevel::Partial;
+    }
+    SandboxStatusReport {
+        mode: SandboxModeKind::InPlaceWorkspace,
+        backend: "windows-appcontainer".to_string(),
+        enforcement,
+        network_isolated,
+        sensitive_paths_masked: true,
+        memory_limit_bytes: config.memory_limit_bytes.map(|n| n as u64),
+        max_processes: config.active_process_limit,
+        gaps,
+    }
+}
+
+/// Single-source-of-truth [`SandboxCapabilities`] builder shared by eager
+/// [`super::windows::WindowsInPlaceBackend`] and [`crate::DeferredInPlaceSandbox`].
+pub(crate) fn build_windows_capabilities(
+    config: &InPlaceSandboxConfig,
+    loopback_exempt: bool,
+    policy: &SandboxPolicy,
+) -> SandboxCapabilities {
+    let network_isolated = match config.network_mode {
+        SandboxNetworkMode::Disabled => true,
+        SandboxNetworkMode::LoopbackProxy { .. } => loopback_exempt,
+        SandboxNetworkMode::HostUnrestricted => false,
+    };
+    SandboxCapabilities {
+        env_filtered: true,
+        process_tree_isolated: true,
+        resource_limits_applied: true,
+        no_new_privs: false,
+        ui_isolated: true,
+        network_isolated: network_isolated || !policy.deny_network,
+        fs_isolated: true,
+    }
+}
 
 /// Tracks newly added ACEs during setup and rolls them back in safe NTFS inheritance order
 /// (non-protected Allow ACEs first, then protected carve-outs parent-before-child) unless committed.
@@ -127,6 +195,15 @@ pub(crate) fn collect_pending_deny_targets(
             pending.push((target.lexical_path.clone(), is_dir, added));
         }
     }
+    // Protect deeper children before ancestors so `SetNamedSecurityInfoW` stops propagating
+    // inheritance into already-protected subtrees (e.g. `.git/config` before `.git`).
+    pending.sort_by(|a, b| {
+        b.0.components()
+            .count()
+            .cmp(&a.0.components().count())
+            .then_with(|| b.0.as_os_str().len().cmp(&a.0.as_os_str().len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     Ok(pending)
 }
 
@@ -159,13 +236,12 @@ pub(crate) fn apply_pending_deny_targets(
     Ok(())
 }
 
-/// Filter validated read-only toolchain / `extra_read_dirs` candidates that actually need an
-/// explicit RX ACE so WAL recording happens BEFORE any `SetNamedSecurityInfoW` call.
+/// Filter validated explicit read-only `extra_read_dirs` candidates that actually need an explicit
+/// RX ACE so WAL recording happens BEFORE any `SetNamedSecurityInfoW` call.
 pub(crate) fn select_toolchain_rx_targets(
     dirs: &[PathBuf],
     sid: PSID,
     policy: &SensitivePathPolicy,
-    enforce_entry_budget: bool,
 ) -> Vec<PathBuf> {
     let home = user_home_dir();
     let app_pkg_sid = windows_acl::create_all_app_packages_sid().ok();
@@ -179,19 +255,12 @@ pub(crate) fn select_toolchain_rx_targets(
         {
             continue;
         }
-        if enforce_entry_budget {
-            if let Some(ref pkg_buf) = app_pkg_sid {
-                if windows_acl::path_already_has_rx_for_sid(dir, pkg_buf.as_ptr() as _, true) {
-                    continue;
-                }
-            }
-            if windows_acl::path_already_has_rx_for_sid(dir, sid, false) {
+        if let Some(ref pkg_buf) = app_pkg_sid {
+            if windows_acl::path_already_has_rx_for_sid(dir, pkg_buf.as_ptr() as _, true) {
                 continue;
             }
-            if !dir_entries_within_budget(dir, MAX_AUTO_TOOLCHAIN_ACL_ENTRIES) {
-                continue;
-            }
-        } else if !windows_acl::path_needs_allow_ace(dir, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS)
+        }
+        if !windows_acl::path_needs_allow_ace(dir, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS)
             .unwrap_or(false)
         {
             continue;
@@ -213,28 +282,6 @@ pub(crate) fn apply_selected_toolchain_rx_aces(
             rollback.record(dir.clone());
         }
     }
-}
-
-fn dir_entries_within_budget(root: &Path, budget: usize) -> bool {
-    let mut stack = vec![root.to_path_buf()];
-    let mut count = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            count += 1;
-            if count > budget {
-                return false;
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() && !ft.is_symlink() {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
-    true
 }
 
 fn normalize_windows_path_for_prefix(path: &Path) -> String {

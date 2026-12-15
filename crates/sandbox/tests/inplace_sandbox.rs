@@ -1219,3 +1219,148 @@ fn unix_inplace_sandbox_blocks_secrets_outside_io_and_network() {
     assert!(!dyn_env.status.success());
     assert!(!dyn_env.stdout.contains("DYN=1"));
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_deferred_tool_boundary_skips_startup_acls_enforces_on_first_shell_and_restores_on_shutdown(
+) {
+    let _gate = windows_appcontainer_test_gate().lock().await;
+    let fixture = TestWorkspace::new("win_deferred");
+    let ws = &fixture.workspace;
+    let git_dir = ws.join(".git");
+    let env_file = ws.join(".env");
+
+    let base_ws = elfin_sandbox::audit_workspace_path_dacl(ws, ws).expect("baseline ws");
+    let base_git = elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("baseline .git");
+    let base_env = elfin_sandbox::audit_workspace_path_dacl(ws, &env_file).expect("baseline .env");
+
+    // 1. Idle open + shutdown MUST NOT touch a single workspace NTFS DACL.
+    let idle = ToolBoundary::open_in_place_deferred(InPlaceSandboxConfig::new(ws.clone()))
+        .await
+        .expect("open_in_place_deferred idle");
+    assert_eq!(idle.status_report().mode, SandboxModeKind::InPlaceWorkspace);
+    assert_eq!(idle.status_report().backend, "windows-appcontainer");
+    assert_eq!(
+        idle.status_report().enforcement,
+        SandboxEnforcementLevel::Full
+    );
+    assert!(
+        !elfin_sandbox::audit_workspace_path_dacl(ws, ws)
+            .expect("audit idle ws")
+            .has_appcontainer_ace,
+        "deferred open must not write workspace ACLs before first shell spawn"
+    );
+    assert!(
+        !elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir)
+            .expect("audit idle .git")
+            .has_appcontainer_ace,
+        "deferred open must not write .git ACLs before first shell spawn"
+    );
+    idle.shutdown();
+    drop(idle);
+
+    // 2. First shell spawn materializes real AppContainer isolation and blocks `.env` + `.git` writes.
+    let active = ToolBoundary::open_in_place_deferred(InPlaceSandboxConfig::new(ws.clone()))
+        .await
+        .expect("open_in_place_deferred active");
+    let shell_boundary = active.shell_sandbox().expect("shell_sandbox present");
+
+    let run_deferred = |cmdline: &str| {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir();
+        let out_path = tmp.join(format!("elfin_def_out_{}_{id}.tmp", std::process::id()));
+        let err_path = tmp.join(format!("elfin_def_err_{}_{id}.tmp", std::process::id()));
+        let out_file = open_private_create_new(&out_path).unwrap();
+        let err_file = open_private_create_new(&err_path).unwrap();
+        let mut cmd = build_cmd(ws, cmdline);
+        let mut child = shell_boundary
+            .spawn_shell(
+                &mut cmd,
+                ShellStdio {
+                    stdin: None,
+                    stdout: out_file,
+                    stderr: err_file,
+                },
+            )
+            .expect("spawn_shell via deferred boundary");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+        let _ = fs::remove_file(&out_path);
+        let _ = fs::remove_file(&err_path);
+        CapturedRun {
+            status,
+            stdout,
+            stderr,
+        }
+    };
+
+    let ok_example = run_deferred("type .env.example");
+    assert!(
+        ok_example.status.success() && ok_example.stdout.contains("replace_me_example"),
+        "expected .env.example readable inside deferred AppContainer; err={:?}",
+        ok_example.stderr
+    );
+    let blocked_env = run_deferred("type .env");
+    assert!(
+        !blocked_env.status.success() && !blocked_env.stdout.contains("super_secret_env_value"),
+        "expected .env kernel-blocked inside deferred AppContainer"
+    );
+    let blocked_git_write = run_deferred(r"echo evil > .git\deferred_write_test");
+    assert!(
+        !blocked_git_write.status.success() && !git_dir.join("deferred_write_test").exists(),
+        "expected .git write kernel-blocked inside deferred AppContainer"
+    );
+
+    // 3. Shutdown restores all baseline DACLs and fails closed on any subsequent launch.
+    active.shutdown();
+    for (label, path, base) in [
+        ("workspace", ws.as_path(), base_ws),
+        (".git", git_dir.as_path(), base_git),
+        (".env", env_file.as_path(), base_env),
+    ] {
+        let after = elfin_sandbox::audit_workspace_path_dacl(ws, path)
+            .unwrap_or_else(|e| panic!("audit {label} after deferred shutdown: {e}"));
+        assert!(
+            !after.has_appcontainer_ace,
+            "{label} leaked AppContainer ACE after deferred shutdown: {after:?}"
+        );
+        assert_eq!(after.dacl_protected, base.dacl_protected);
+        assert_eq!(after.explicit_ace_count, base.explicit_ace_count);
+    }
+
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir();
+    let out_path = tmp.join(format!(
+        "elfin_def_closed_out_{}_{id}.tmp",
+        std::process::id()
+    ));
+    let err_path = tmp.join(format!(
+        "elfin_def_closed_err_{}_{id}.tmp",
+        std::process::id()
+    ));
+    let post_shutdown_err = shell_boundary
+        .spawn_shell(
+            &mut build_cmd(ws, "echo should_fail"),
+            ShellStdio {
+                stdin: None,
+                stdout: open_private_create_new(&out_path).unwrap(),
+                stderr: open_private_create_new(&err_path).unwrap(),
+            },
+        )
+        .err()
+        .expect("spawn_shell after shutdown must fail closed");
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    assert_eq!(
+        post_shutdown_err.kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}

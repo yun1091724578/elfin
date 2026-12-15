@@ -9,8 +9,9 @@
 use super::acl_lease::{LeaseReleaseOutcome, WorkspaceAclLease, WorkspaceAclLeaseStore};
 use super::config::{build_windows_command_line, encode_windows_env_block, InPlaceSandboxConfig};
 use super::policy::{
-    apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd,
+    apply_host_injected_env, build_filtered_child_env, inspect_workspace_git, resolve_sandbox_cwd,
     validate_workspace_root, workspace_identity_hex, SensitivePathScanner, ToolchainDiscovery,
+    WorkspaceGitKind,
 };
 use super::windows_acl::{
     derive_appcontainer_sid, encode_wide, ensure_allow_ace, ensure_appcontainer_profile,
@@ -19,14 +20,15 @@ use super::windows_acl::{
 };
 use super::windows_acl_plan::{
     apply_manifest_teardown, apply_pending_deny_targets, apply_pending_git_carveout,
-    apply_selected_toolchain_rx_aces, check_pending_git_carveout, collect_pending_deny_targets,
-    select_toolchain_rx_targets, AclRollbackGuard,
+    apply_selected_toolchain_rx_aces, build_windows_capabilities, build_windows_status_report,
+    check_pending_git_carveout, collect_pending_deny_targets, select_toolchain_rx_targets,
+    AclRollbackGuard,
 };
 use crate::error::SandboxError;
 use corin_process::os_job::SuspendedChild;
 use corin_process::{JobLimits, ManagedChild, SandboxCapabilities, SandboxPolicy};
 use elfin_fs::{create_unique_private_dir_with_rng, strip_verbatim_prefix, user_home_dir};
-use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
+use elfin_ir::{SandboxNetworkMode, SandboxStatusReport};
 use elfin_tools::ShellStdio;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -66,6 +68,88 @@ use windows_sys::Win32::System::Threading::{
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const MAX_WELL_KNOWN_SID_SIZE: usize = 68;
 
+fn validate_ntfs_root(canonical_workspace: &Path) -> Result<(), SandboxError> {
+    validate_ntfs_fixed_volume(canonical_workspace).map_err(|err| {
+        if err.kind() == io::ErrorKind::Unsupported {
+            SandboxError::UnsupportedHost(err.to_string())
+        } else {
+            SandboxError::Io(err)
+        }
+    })
+}
+
+fn resolve_loopback_exemption(
+    config: &InPlaceSandboxConfig,
+    sid: PSID,
+    ensure_profile_on_miss: Option<(&Path, &str)>,
+) -> Result<bool, SandboxError> {
+    if !matches!(
+        config.network_mode,
+        SandboxNetworkMode::LoopbackProxy { .. }
+    ) {
+        return Ok(false);
+    }
+    let mut exempt = is_appcontainer_loopback_exempt(sid).unwrap_or(false);
+    if !exempt {
+        if let Some((canonical_workspace, profile_name)) = ensure_profile_on_miss {
+            let ws_id = workspace_identity_hex(canonical_workspace)?;
+            let lease_store = WorkspaceAclLeaseStore::default_store()?;
+            let _coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
+            let ensured = ensure_appcontainer_profile(profile_name)?;
+            if try_add_appcontainer_loopback_exemption(ensured.as_psid()).is_ok() {
+                exempt = is_appcontainer_loopback_exempt(ensured.as_psid()).unwrap_or(true);
+            }
+        } else if try_add_appcontainer_loopback_exemption(sid).is_ok() {
+            exempt = is_appcontainer_loopback_exempt(sid).unwrap_or(true);
+        }
+    }
+    if !exempt && !config.allow_windows_advisory_proxy {
+        let sid_str = sid_to_string(sid)?;
+        return Err(SandboxError::windows_loopback_required(
+            sid_str.clone(),
+            format!(
+                "Windows AppContainer loopback proxy requires one-time loopback exemption for SID {sid_str}; run elevated `CheckNetIsolation LoopbackExempt -a -p={sid_str}` or `--sandbox-enable-loopback`, or opt into advisory mode via `--sandbox-allow-advisory-proxy`"
+            ),
+        ));
+    }
+    Ok(exempt)
+}
+
+/// Fast, side-effect-free Windows AppContainer preflight result (zero NTFS ACL writes).
+#[derive(Debug, Clone)]
+pub(crate) struct WindowsPreflight {
+    pub(crate) canonical_workspace: PathBuf,
+    pub(crate) loopback_exempt: bool,
+}
+
+/// Validate Windows AppContainer preconditions (workspace safety, NTFS volume, non-symlink `.git`,
+/// deterministic AppContainer SID, and optional loopback exemption) WITHOUT mutating any workspace
+/// NTFS ACLs.
+pub(crate) fn preflight_windows(
+    config: &InPlaceSandboxConfig,
+) -> Result<WindowsPreflight, SandboxError> {
+    config.validate()?;
+    let canonical_workspace = validate_workspace_root(&config.workspace_root)?;
+    validate_ntfs_root(&canonical_workspace)?;
+    if inspect_workspace_git(&canonical_workspace) == WorkspaceGitKind::Symlink {
+        return Err(SandboxError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to protect or follow workspace `.git` symlink/reparse point",
+        )));
+    }
+    let profile_name = workspace_profile_name(&canonical_workspace)?;
+    let sid = derive_appcontainer_sid(&profile_name)?;
+    let loopback_exempt = resolve_loopback_exemption(
+        config,
+        sid.as_psid(),
+        Some((&canonical_workspace, &profile_name)),
+    )?;
+    Ok(WindowsPreflight {
+        canonical_workspace,
+        loopback_exempt,
+    })
+}
+
 /// Active Windows AppContainer in-place workspace sandbox backend.
 #[derive(Debug)]
 pub struct WindowsInPlaceBackend {
@@ -86,14 +170,7 @@ impl WindowsInPlaceBackend {
     pub fn open(config: InPlaceSandboxConfig) -> Result<Self, SandboxError> {
         config.validate()?;
         let canonical_workspace = validate_workspace_root(&config.workspace_root)?;
-
-        validate_ntfs_fixed_volume(&canonical_workspace).map_err(|err| {
-            if err.kind() == io::ErrorKind::Unsupported {
-                SandboxError::UnsupportedHost(err.to_string())
-            } else {
-                SandboxError::Io(err)
-            }
-        })?;
+        validate_ntfs_root(&canonical_workspace)?;
         let ws_id = workspace_identity_hex(&canonical_workspace)?;
         let lease_store = WorkspaceAclLeaseStore::default_store()?;
         // Serialize BOTH AppContainer profile creation (Win32 `CreateAppContainerProfile` returns
@@ -102,28 +179,7 @@ impl WindowsInPlaceBackend {
         let coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
         let profile_name = workspace_profile_name(&canonical_workspace)?;
         let sid = Arc::new(ensure_appcontainer_profile(&profile_name)?);
-
-        let loopback_exempt = if matches!(
-            config.network_mode,
-            SandboxNetworkMode::LoopbackProxy { .. }
-        ) {
-            let mut exempt = is_appcontainer_loopback_exempt(sid.as_psid()).unwrap_or(false);
-            if !exempt && try_add_appcontainer_loopback_exemption(sid.as_psid()).is_ok() {
-                exempt = is_appcontainer_loopback_exempt(sid.as_psid()).unwrap_or(true);
-            }
-            if !exempt && !config.allow_windows_advisory_proxy {
-                let sid_str = sid_to_string(sid.as_psid())?;
-                return Err(SandboxError::windows_loopback_required(
-                    sid_str.clone(),
-                    format!(
-                        "Windows AppContainer loopback proxy requires one-time loopback exemption for SID {sid_str}; run elevated `CheckNetIsolation LoopbackExempt -a -p={sid_str}` or `--sandbox-enable-loopback`, or opt into advisory mode via `--sandbox-allow-advisory-proxy`"
-                    ),
-                ));
-            }
-            exempt
-        } else {
-            false
-        };
+        let loopback_exempt = resolve_loopback_exemption(&config, sid.as_psid(), None)?;
 
         let acl_lease = lease_store.acquire_lease(&ws_id, &canonical_workspace, &coord_lock)?;
 
@@ -134,23 +190,16 @@ impl WindowsInPlaceBackend {
             check_pending_git_carveout(&canonical_workspace, sid.as_psid(), scanner.policy())?;
         let scan = scanner.scan(&canonical_workspace)?;
         let pending_denies = collect_pending_deny_targets(&scan.targets, sid.as_psid())?;
+        // Never mutate NTFS ACLs on auto-discovered host `PATH` installations (`windows_runtime`
+        // stages private read-only snapshots for Python/Git/worker on demand; Windows system dirs
+        // already grant `ALL APPLICATION PACKAGES` RX). Only explicit `--sandbox-read-dir` paths
+        // receive host RX grants.
         let discovered_toolchains = ToolchainDiscovery::discover_default(
             &canonical_workspace,
             &[],
             &config.extra_deny_paths,
             true,
         );
-        let ordinary: Vec<_> = discovered_toolchains
-            .iter()
-            .filter(|root| {
-                !super::windows_runtime::installation(root)
-                    && !super::windows_runtime::git_shim(root)
-                    && !root.ends_with("Programs/Python")
-            })
-            .cloned()
-            .collect();
-        let toolchain_targets =
-            select_toolchain_rx_targets(&ordinary, sid.as_psid(), scanner.policy(), true);
         let explicit_read_targets = if !config.extra_read_dirs.is_empty() {
             let home = user_home_dir();
             let explicit_reads = ToolchainDiscovery::sanitize_extra_read_dirs(
@@ -160,7 +209,7 @@ impl WindowsInPlaceBackend {
                 home.as_deref(),
                 true,
             );
-            select_toolchain_rx_targets(&explicit_reads, sid.as_psid(), scanner.policy(), false)
+            select_toolchain_rx_targets(&explicit_reads, sid.as_psid(), scanner.policy())
         } else {
             Vec::new()
         };
@@ -171,7 +220,6 @@ impl WindowsInPlaceBackend {
         let mut wal_entries: Vec<(PathBuf, bool)> = Vec::with_capacity(
             1 + usize::from(pending_git.is_some())
                 + pending_denies.len()
-                + toolchain_targets.len()
                 + explicit_read_targets.len(),
         );
         wal_entries.push((canonical_workspace.clone(), false));
@@ -181,13 +229,17 @@ impl WindowsInPlaceBackend {
         for (path, _, added_prot) in &pending_denies {
             wal_entries.push((path.clone(), *added_prot));
         }
-        for dir in toolchain_targets.iter().chain(explicit_read_targets.iter()) {
+        for dir in &explicit_read_targets {
             wal_entries.push((dir.clone(), false));
         }
         lease_store.merge_manifest(&ws_id, &canonical_workspace, &wal_entries, &coord_lock)?;
 
         // Phase 3 (NTFS mutation under `coord_lock` + safe-ordered rollback guard).
+        // Protect sensitive paths and `.git` BEFORE applying workspace-root `OICI` Allow so NTFS
+        // stops inheritance at protected children instead of rewriting `.git` twice.
         let mut rollback = AclRollbackGuard::new(sid.as_psid());
+        apply_pending_deny_targets(&pending_denies, sid.as_psid(), &mut rollback)?;
+        apply_pending_git_carveout(pending_git.as_ref(), sid.as_psid(), &mut rollback)?;
         if ensure_allow_ace(
             &canonical_workspace,
             sid.as_psid(),
@@ -196,9 +248,6 @@ impl WindowsInPlaceBackend {
         )? {
             rollback.record(canonical_workspace.clone());
         }
-        apply_pending_git_carveout(pending_git.as_ref(), sid.as_psid(), &mut rollback)?;
-        apply_pending_deny_targets(&pending_denies, sid.as_psid(), &mut rollback)?;
-        apply_selected_toolchain_rx_aces(&toolchain_targets, sid.as_psid(), &mut rollback);
         apply_selected_toolchain_rx_aces(&explicit_read_targets, sid.as_psid(), &mut rollback);
 
         // 4. Atomic CSPRNG private per-session temp directory granted RWX for AppContainerSid.
@@ -218,12 +267,7 @@ impl WindowsInPlaceBackend {
             acl_lease: Some(acl_lease),
             runtime_roots: discovered_toolchains
                 .into_iter()
-                .filter(|root| {
-                    !toolchain_targets
-                        .iter()
-                        .chain(&explicit_read_targets)
-                        .any(|p| root.starts_with(p))
-                })
+                .filter(|root| !explicit_read_targets.iter().any(|p| root.starts_with(p)))
                 .collect(),
             snapshots: std::sync::OnceLock::new(),
             worker: std::sync::OnceLock::new(),
@@ -295,58 +339,15 @@ impl WindowsInPlaceBackend {
     }
 
     pub fn status_report(&self) -> SandboxStatusReport {
-        let (mut enforcement, network_isolated, mut gaps) = match self.config.network_mode {
-            SandboxNetworkMode::Disabled => (SandboxEnforcementLevel::Full, true, Vec::new()),
-            SandboxNetworkMode::LoopbackProxy { .. } if self.loopback_exempt => (
-                SandboxEnforcementLevel::Full,
-                true,
-                vec!["windows_loopback_exemption_all_ports".to_string()],
-            ),
-            SandboxNetworkMode::LoopbackProxy { .. } => (
-                SandboxEnforcementLevel::Partial,
-                false,
-                vec![
-                    "windows_loopback_exemption_unavailable".to_string(),
-                    "network_proxy_advisory_only".to_string(),
-                ],
-            ),
-            SandboxNetworkMode::HostUnrestricted => (
-                SandboxEnforcementLevel::Partial,
-                false,
-                vec!["network_unrestricted".to_string()],
-            ),
-        };
-        if self.scan_truncated.load(Ordering::Relaxed) {
-            gaps.push("sensitive_scan_truncated".to_string());
-            enforcement = SandboxEnforcementLevel::Partial;
-        }
-        SandboxStatusReport {
-            mode: SandboxModeKind::InPlaceWorkspace,
-            backend: "windows-appcontainer".to_string(),
-            enforcement,
-            network_isolated,
-            sensitive_paths_masked: true,
-            memory_limit_bytes: self.config.memory_limit_bytes.map(|n| n as u64),
-            max_processes: self.config.active_process_limit,
-            gaps,
-        }
+        build_windows_status_report(
+            &self.config,
+            self.loopback_exempt,
+            self.scan_truncated.load(Ordering::Relaxed),
+        )
     }
 
     pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
-        let network_isolated = match self.config.network_mode {
-            SandboxNetworkMode::Disabled => true,
-            SandboxNetworkMode::LoopbackProxy { .. } => self.loopback_exempt,
-            SandboxNetworkMode::HostUnrestricted => false,
-        };
-        SandboxCapabilities {
-            env_filtered: true,
-            process_tree_isolated: true,
-            resource_limits_applied: true,
-            no_new_privs: false,
-            ui_isolated: true,
-            network_isolated: network_isolated || !policy.deny_network,
-            fs_isolated: true,
-        }
+        build_windows_capabilities(&self.config, self.loopback_exempt, policy)
     }
 
     /// Re-scan workspace sensitive files, apply any newly needed explicit Deny ACEs, and launch
@@ -403,8 +404,8 @@ impl WindowsInPlaceBackend {
                     lease.merge_manifest_with_coord(&wal, c)?;
                 }
                 let mut dyn_guard = AclRollbackGuard::new(sid);
-                apply_pending_git_carveout(pending_git.as_ref(), sid, &mut dyn_guard)?;
                 apply_pending_deny_targets(&pending_denies, sid, &mut dyn_guard)?;
+                apply_pending_git_carveout(pending_git.as_ref(), sid, &mut dyn_guard)?;
                 dyn_guard.commit();
                 Ok(())
             };

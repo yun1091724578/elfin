@@ -347,6 +347,36 @@ impl ShellSandboxLauncher for InPlaceWorkspaceSandbox {
 }
 
 #[cfg(windows)]
+pub(crate) struct InPlacePreflight {
+    pub(crate) canonical_workspace: std::path::PathBuf,
+    pub(crate) loopback_exempt: bool,
+    pub(crate) status_report: SandboxStatusReport,
+}
+
+#[cfg(windows)]
+pub(crate) fn preflight_in_place(
+    config: &InPlaceSandboxConfig,
+) -> Result<InPlacePreflight, SandboxError> {
+    let pf = windows::preflight_windows(config)?;
+    let status_report =
+        windows_acl_plan::build_windows_status_report(config, pf.loopback_exempt, false);
+    Ok(InPlacePreflight {
+        canonical_workspace: pf.canonical_workspace,
+        loopback_exempt: pf.loopback_exempt,
+        status_report,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn preflight_capabilities(
+    config: &InPlaceSandboxConfig,
+    loopback_exempt: bool,
+    policy: &SandboxPolicy,
+) -> SandboxCapabilities {
+    windows_acl_plan::build_windows_capabilities(config, loopback_exempt, policy)
+}
+
+#[cfg(windows)]
 pub use windows_acl::PathDaclAudit;
 
 /// Inspect the real Windows NTFS DACL on `target` relative to `workspace`'s deterministic

@@ -46,6 +46,12 @@ pub enum HostSandboxSpec {
         config: Box<InPlaceSandboxConfig>,
         proxy_policy: Option<Box<EgressProxyPolicy>>,
     },
+    /// In-place workspace OS sandbox with fast synchronous preflight and deferred NTFS ACL
+    /// materialization on first child process launch (fail-closed barrier).
+    InPlaceDeferred {
+        config: Box<InPlaceSandboxConfig>,
+        proxy_policy: Option<Box<EgressProxyPolicy>>,
+    },
     /// Pre-initialized offline snapshot sandbox rooted at `root`.
     Offline { root: String },
     /// Explicit unconfined boundary (no OS-level process sandbox).
@@ -57,6 +63,18 @@ impl HostSandboxSpec {
     /// Construct an [`Self::InPlace`] sandbox specification.
     pub fn in_place(config: InPlaceSandboxConfig, proxy_policy: Option<EgressProxyPolicy>) -> Self {
         Self::InPlace {
+            config: Box::new(config),
+            proxy_policy: proxy_policy.map(Box::new),
+        }
+    }
+
+    /// Construct a deferred [`Self::InPlaceDeferred`] sandbox specification (fast preflight at
+    /// startup; fail-closed OS ACL materialization on first shell/process launch).
+    pub fn in_place_deferred(
+        config: InPlaceSandboxConfig,
+        proxy_policy: Option<EgressProxyPolicy>,
+    ) -> Self {
+        Self::InPlaceDeferred {
             config: Box::new(config),
             proxy_policy: proxy_policy.map(Box::new),
         }
@@ -362,6 +380,35 @@ async fn open_host_boundary(
                 }
                 None => {
                     let boundary = ToolBoundary::open_in_place(config).await?;
+                    Ok((Arc::new(boundary), None))
+                }
+            }
+        }
+        HostSandboxSpec::InPlaceDeferred {
+            config,
+            proxy_policy,
+        } => {
+            let mut config = *config;
+            if let Some(ws) = canonical_workspace {
+                config.workspace_root = ws.to_path_buf();
+            }
+            if config.proxy_bridge_binary.is_none() {
+                config.proxy_bridge_binary = std::env::current_exe().ok();
+            }
+            match proxy_policy {
+                Some(policy) => {
+                    let policy = *policy;
+                    let summary = format_proxy_summary(&policy);
+                    let boundary = ToolBoundary::open_in_place_deferred_with_proxy(
+                        config,
+                        policy,
+                        app.root_fiber(),
+                    )
+                    .await?;
+                    Ok((Arc::new(boundary), Some(summary)))
+                }
+                None => {
+                    let boundary = ToolBoundary::open_in_place_deferred(config).await?;
                     Ok((Arc::new(boundary), None))
                 }
             }
