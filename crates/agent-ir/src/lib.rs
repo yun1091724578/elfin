@@ -11,6 +11,7 @@
 //! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `corin-*`
 //! dependencies — enforced by `cargo xtask arch`.
 
+pub mod canonical;
 pub mod catalog;
 pub mod context;
 pub mod engine;
@@ -20,10 +21,12 @@ pub mod path_policy;
 pub mod permission;
 pub mod redact;
 pub mod sandbox_types;
+pub mod sanitize;
 pub mod secret;
 pub mod tool_result;
 pub mod types;
 
+pub use canonical::{canonical_json_string, to_canonical_json_vec, CanonicalJson};
 pub use catalog::{
     all_known_models, all_provider_presets, catalog, default_max_tokens_for_model,
     lookup_known_model, lookup_provider_by_host, lookup_provider_by_model, lookup_provider_preset,
@@ -58,9 +61,8 @@ pub use net::{
     is_valid_hostname_label, normalize_allow_domain,
 };
 pub use path_policy::{
-    canonical_json_string, escape_xml_tags, has_ntfs_ads_colon, is_absolute_or_home_like_path,
-    is_windows_reserved_device_name, normalize_lexical_path, path_glob_match,
-    to_canonical_json_vec, wildcard_match, CanonicalJson, SensitivePathMatch,
+    has_ntfs_ads_colon, is_absolute_or_home_like_path, is_windows_reserved_device_name,
+    normalize_lexical_path, path_glob_match, wildcard_match, SensitivePathMatch,
     SensitivePathMatchKind, SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS,
     HOME_SECRET_FILES, HOME_SECRET_SUBDIRS, SAFE_ENV_TEMPLATE_FILENAMES,
 };
@@ -77,6 +79,7 @@ pub use redact::{
 pub use sandbox_types::{
     SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport,
 };
+pub use sanitize::escape_xml_tags;
 pub use secret::{serialize_wire_opt, SecretString};
 pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
