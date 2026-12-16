@@ -331,7 +331,7 @@ pub(crate) fn check_readme_doc_links_str(
         // 2. Reject Markdown table cells citing gitignored `eval-out/` paths as verifiable reports.
         if trimmed.starts_with('|') && line.contains("`eval-out/") {
             violations.push(format!(
-                "README.md:{line_no}: 评测表格直接引用了 gitignore 目录 `eval-out/`，外部读者无法核验。Fix: 导出脱敏快照到 `docs/benchmarks/` 并链接到该文件"
+                "README.md:{line_no}: 评测表格直接引用了 gitignore 目录 `eval-out/`，外部读者无法核验。Fix: 用 `eval-harness/export_benchmark_snapshot.py` 导出脱敏快照并提交到 `docs/` 后再引用"
             ));
         }
     }

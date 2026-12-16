@@ -49,7 +49,7 @@ rustup component add llvm-tools --toolchain 1.98.1-x86_64-pc-windows-gnu
 .\cargo.cmd run --locked --offline -p elfin-eval -- --swe-meta-rsi
 ```
 
-外部对照支持 `--swe-external-agent <icode|dsh|codex>` 与 `--swe-pi-cli`。源码仓库的 `eval-harness/README.md` 说明评测指标、原补丁复验与实测探针，`docs/benchmarks/README.md` 收录历史快照。
+外部对照支持 `--swe-external-agent <icode|dsh|codex>` 与 `--swe-pi-cli`。源码仓库的 `eval-harness/README.md` 说明评测指标、原补丁复验与实测探针。
 
 ## 3. Windows 候选包与升级
 

@@ -1,8 +1,8 @@
 """Export a scrubbed, deterministic, commit-safe benchmark snapshot from raw `eval-out/` JSON.
 
 Raw `eval-out/` directories stay gitignored because they contain large event traces and local
-workspace paths. This tool distills a raw DeepSWE report into a concise, diffable SSOT JSON under
-`docs/benchmarks/` so reviewers can compare published snapshots in Git.
+workspace paths. This tool distills a raw DeepSWE report into a concise, diffable JSON at the
+`--out` path you choose, so reviewers can compare snapshots outside Git.
 """
 
 from __future__ import annotations
