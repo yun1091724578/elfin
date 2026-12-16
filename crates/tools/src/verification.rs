@@ -66,6 +66,31 @@ fn hardened_git_env() -> BTreeMap<String, String> {
     ])
 }
 
+/// On Windows, an elevated host process creates directories owned by `BUILTIN\Administrators`
+/// (`S-1-5-32-544`), whereas an AppContainer child runs under the unelevated user SID. Scope
+/// Git's `safe.directory` check strictly to the exact validated checkout/workspace path(s).
+#[cfg(windows)]
+fn insert_git_safe_directories(env: &mut BTreeMap<String, String>, paths: &[&std::path::Path]) {
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        let plain = elfin_fs::strip_verbatim_prefix(path);
+        if let Some(text) = plain.to_str() {
+            entries.push(text.replace('\\', "/"));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    env.insert("GIT_CONFIG_COUNT".to_string(), entries.len().to_string());
+    for (idx, entry) in entries.into_iter().enumerate() {
+        env.insert(
+            format!("GIT_CONFIG_KEY_{idx}"),
+            "safe.directory".to_string(),
+        );
+        env.insert(format!("GIT_CONFIG_VALUE_{idx}"), entry);
+    }
+}
+
 fn fail(reason: impl Into<String>) -> ToolExecOutcome {
     ToolExecOutcome::Completed(ToolExecutionOutput::err_text(reason.into()))
 }
@@ -193,11 +218,14 @@ impl Check<'_> {
                             .to_owned(),
                     );
                 }
+                insert_git_safe_directories(&mut git_env, &[ws.root(), dir.path()]);
                 Some(dir)
             } else {
+                insert_git_safe_directories(&mut git_env, &[ws.root()]);
                 None
             }
         } else {
+            insert_git_safe_directories(&mut git_env, &[ws.root()]);
             None
         };
         match execute_shell_with_internal_env(
@@ -323,6 +351,28 @@ impl Check<'_> {
                     .git(&copy, &checkout_argv, ShellOutput::Display(None))
                     .await?;
             }
+            #[cfg(windows)]
+            let result = if private {
+                let mut baseline_env = BTreeMap::new();
+                insert_git_safe_directories(&mut baseline_env, &[copy.root()]);
+                execute_shell_with_internal_env(
+                    isolated.shell_ctx(&copy),
+                    args,
+                    &baseline_env,
+                    Some(self.remaining()?),
+                    ShellOutput::Display(sink),
+                )
+                .await
+            } else {
+                exec_shell_with_sink(
+                    isolated.shell_ctx(&copy),
+                    args,
+                    Some(self.remaining()?),
+                    sink,
+                )
+                .await
+            };
+            #[cfg(not(windows))]
             let result = exec_shell_with_sink(
                 isolated.shell_ctx(&copy),
                 args,
