@@ -58,6 +58,8 @@ pub fn resolve_ui_mode(
 pub struct CliPluginConfig {
     pub mode: UiMode,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<elfin_ir::ReasoningSetting>,
     pub session_id: String,
     pub show_thinking: bool,
     pub show_metrics: bool,
@@ -86,6 +88,7 @@ impl Default for CliPluginConfig {
         Self {
             mode: UiMode::Auto,
             model: None,
+            reasoning: None,
             session_id: DEFAULT_SESSION_ID.to_string(),
             show_thinking: false,
             show_metrics: true,
@@ -222,6 +225,8 @@ pub struct CliArgs {
     pub ca_cert_path: Option<String>,
     pub settings_path: Option<String>,
     pub model: String,
+    pub reasoning: Option<elfin_ir::ReasoningSetting>,
+    pub reasoning_explicit: bool,
     pub provider_explicit: bool,
     pub model_explicit: bool,
     pub system_prompt: String,
@@ -312,6 +317,8 @@ impl Default for CliArgs {
             ca_cert_path: None,
             settings_path: None,
             model: ProviderPreset::DeepSeek.default_model().to_string(),
+            reasoning: None,
+            reasoning_explicit: false,
             provider_explicit: false,
             model_explicit: false,
             system_prompt: "You are elfin, a concise AI coding agent. Use the mounted workspace tools to inspect files before answering questions about the repository.".to_string(),
@@ -529,6 +536,11 @@ impl CliArgs {
                 "--model" => {
                     args.model = next_non_empty_flag(&mut it, "--model")?;
                     args.model_explicit = true;
+                }
+                "--reasoning" | "--reasoning-effort" => {
+                    let raw = next_non_empty_flag(&mut it, &arg)?;
+                    args.reasoning = elfin_ir::ReasoningSetting::parse_cli(&raw)?;
+                    args.reasoning_explicit = true;
                 }
                 "--system" => {
                     args.system_prompt = next_flag_value(&mut it, "--system")?;
@@ -873,6 +885,7 @@ impl CliArgs {
         CliPluginConfig {
             mode: self.mode,
             model: Some(self.model.clone()),
+            reasoning: self.reasoning,
             session_id: self.session_id.clone(),
             show_thinking: self.show_thinking,
             show_metrics: self.show_metrics,
@@ -1057,24 +1070,21 @@ pub fn build_provider_config_value(
     };
 
     let mut models = Map::new();
-    if let Some(spec) = preset_spec {
-        for id in &spec.preload_models {
-            models.insert(id.clone(), build_model_entry(id));
-        }
+    for id in preset_spec
+        .into_iter()
+        .flat_map(|s| s.preload_models.iter())
+    {
+        models.insert(id.clone(), build_model_entry(id));
     }
-
-    if !models.contains_key(model) {
-        models.insert(model.to_string(), build_model_entry(model));
+    models
+        .entry(model.to_string())
+        .or_insert_with(|| build_model_entry(model));
+    for alias in extra_aliases.iter().filter(|a| !a.trim().is_empty()) {
+        models
+            .entry(alias.clone())
+            .or_insert_with(|| build_model_entry(alias));
     }
-    for alias in extra_aliases {
-        if !alias.trim().is_empty() && !models.contains_key(alias) {
-            models.insert(alias.clone(), build_model_entry(alias));
-        }
-    }
-
-    let mut providers = Map::new();
-    providers.insert(provider_name.to_string(), Value::Object(provider_entry));
-
+    let providers = Map::from_iter([(provider_name.to_string(), Value::Object(provider_entry))]);
     json!({
         "providers": providers,
         "models": models,

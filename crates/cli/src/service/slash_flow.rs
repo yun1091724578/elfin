@@ -107,7 +107,6 @@ pub(super) struct InteractiveState {
     pub(super) workspace_files_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>>,
     pub(super) active_settings: crate::settings::CliSettings,
     pub(super) runtime_api_key: Option<String>,
-    pub(super) reasoning_effort: Option<elfin_ir::ReasoningEffort>,
     pub(super) view: ConversationView,
     pub(super) interactive_cancel: CancelToken,
     pub(super) sigint_rx: Option<tokio::sync::watch::Receiver<u64>>,
@@ -285,23 +284,40 @@ impl CliService {
             }
             SlashCommand::Reasoning(None) => {
                 let label = state
-                    .reasoning_effort
-                    .map(|r| r.as_openai_str())
-                    .unwrap_or("off");
+                    .active_settings
+                    .reasoning
+                    .map(|r| r.as_str())
+                    .unwrap_or("default");
                 state
                     .renderer
                     .render_info(&format!("reasoning effort: {label}"));
             }
             SlashCommand::Reasoning(Some(raw)) => match parse_reasoning_level(&raw) {
                 Ok(next) => {
-                    state.reasoning_effort = next;
-                    let label = state
-                        .reasoning_effort
-                        .map(|r| r.as_openai_str())
-                        .unwrap_or("off");
+                    state.active_settings.reasoning = next;
+                    state.active_settings.sync_active_profile();
+                    let label = next.map(|r| r.as_str()).unwrap_or("default");
+                    let mut saved_note = "";
+                    if let Some(path) = self.config.settings_path.as_deref() {
+                        let p = path.to_string();
+                        let snapshot = state.active_settings.clone();
+                        match run_blocking_io(CancelToken::new(), move |_| {
+                            crate::settings::save_settings_sync(std::path::Path::new(&p), &snapshot)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => saved_note = " (saved)",
+                            Ok(Err(e)) => state
+                                .renderer
+                                .render_error(&format!("failed saving reasoning setting: {e}")),
+                            Err(e) => state
+                                .renderer
+                                .render_error(&format!("failed saving reasoning setting: {e:?}")),
+                        }
+                    }
                     state
                         .renderer
-                        .render_info(&format!("reasoning effort -> {label}"));
+                        .render_info(&format!("reasoning effort -> {label}{saved_note}"));
                 }
                 Err(e) => state.renderer.render_error(&e),
             },
@@ -778,6 +794,10 @@ impl CliService {
                 let mut req = RunRequest::user_text(&state.session_id, prompt);
                 req.input.push(UserContent::Image(img));
                 req.read_only_mode = state.header.read_only;
+                elfin_ir::ReasoningSetting::apply_to(
+                    state.active_settings.reasoning,
+                    &mut req.provider_options,
+                );
                 let _ = run_cancellable_by_sigint(
                     &state.interactive_cancel,
                     &mut state.sigint_rx,

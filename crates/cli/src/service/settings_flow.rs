@@ -109,6 +109,7 @@ impl CliService {
         if current_model != "default" {
             settings.model = Some(current_model.to_string());
         }
+        settings.reasoning = self.config.reasoning;
         settings
     }
 
@@ -334,8 +335,9 @@ impl CliService {
         let perm_desc = live_permission
             .map(|m| m.label())
             .unwrap_or("auto (default)");
+        let reasoning_desc = settings.reasoning.map(|r| r.as_str()).unwrap_or("default");
         format!(
-            "settings ({path}):\n  profile:  {profile_desc} ({} saved)\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n  access:   {}\n  perm:     {perm_desc}\n  ca_cert:  {ca_desc}\n  {sandbox_desc}\n\n\
+            "settings ({path}):\n  profile:  {profile_desc} ({} saved)\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n  reasoning: {reasoning_desc}\n  access:   {}\n  perm:     {perm_desc}\n  ca_cert:  {ca_desc}\n  {sandbox_desc}\n\n\
             Usage (changes apply immediately and save to settings.json):\n  \
             /settings                        Interactive menu (profiles, provider, model, api, perm)\n  \
             /settings setup                  Interactive wizard (base_url, api_key, model)\n  \

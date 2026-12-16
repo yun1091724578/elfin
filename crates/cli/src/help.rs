@@ -23,6 +23,8 @@ pub fn cli_help_text() -> String {
         "  --api-key-env <VAR>        Environment variable name holding the API key\n",
         "  --ca-cert <path>           Custom PEM CA bundle (also honors ELFIN_CA_CERT / SSL_CERT_FILE)\n",
         "  --model <id>               Model alias / ID\n",
+        "  --reasoning <level>        Reasoning effort: default | off | minimal | low | medium | high | xhigh | max\n",
+        "                             (alias: --reasoning-effort; `off` suppresses thinking, `default` uses model default)\n",
         "  --system <prompt>          System prompt\n\n",
         "WORKSPACE & PROCESS ISOLATION OPTIONS:\n",
         "  --workspace <dir>          Mount tools@1 confined to <dir> (default: current directory '.')\n",
@@ -101,6 +103,10 @@ pub fn cli_config_schema() -> String {
                 "enum": ["auto", "tui", "cli", "headless"]
             },
             "model": { "type": ["string", "null"] },
+            "reasoning": {
+                "type": ["string", "null"],
+                "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null]
+            },
             "session_id": { "type": "string" },
             "show_thinking": { "type": "boolean" },
             "show_metrics": { "type": "boolean" },

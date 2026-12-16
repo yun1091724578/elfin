@@ -27,6 +27,12 @@ pub struct ModelProfile {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(
+        default,
+        alias = "reasoning_effort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning: Option<elfin_ir::ReasoningSetting>,
 }
 
 /// Per-project access posture persisted inside host-owned `~/.elfin/settings.json` (never inside
@@ -58,6 +64,12 @@ pub struct CliSettings {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(
+        default,
+        alias = "reasoning_effort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning: Option<elfin_ir::ReasoningSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -84,6 +96,7 @@ impl CliSettings {
             api_key: self.api_key.clone(),
             api_key_env: self.api_key_env.clone(),
             model: self.model.clone(),
+            reasoning: self.reasoning,
         }
     }
 
@@ -152,6 +165,7 @@ impl CliSettings {
         self.api_key = profile.api_key;
         self.api_key_env = profile.api_key_env;
         self.model = profile.model;
+        self.reasoning = profile.reasoning;
         self.active_profile = Some(name.to_string());
         Ok(())
     }
@@ -406,6 +420,9 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
             if effective_settings.model.is_none() {
                 effective_settings.model = prof.model.clone();
             }
+            if effective_settings.reasoning.is_none() {
+                effective_settings.reasoning = prof.reasoning;
+            }
         }
     }
     let settings = &effective_settings;
@@ -457,6 +474,11 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
             }
         } else if provider_changed {
             args.model = args.provider.default_model().to_string();
+        }
+    }
+    if !args.reasoning_explicit {
+        if let Some(saved_reasoning) = settings.reasoning {
+            args.reasoning = Some(saved_reasoning);
         }
     }
     if args.api_key.is_none() && args.api_key_env.is_none() {
@@ -860,6 +882,7 @@ mod tests {
                 api_key: Some("sk-ant-999".to_string()),
                 api_key_env: None,
                 model: Some("claude-sonnet-4-5".to_string()),
+                reasoning: None,
             },
             true,
         );

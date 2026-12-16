@@ -261,7 +261,6 @@ impl CliService {
             workspace_files_rx,
             active_settings,
             runtime_api_key,
-            reasoning_effort: None,
             view: ConversationView::default(),
             interactive_cancel,
             sigint_rx,
@@ -276,6 +275,10 @@ impl CliService {
                     .render_info(&format!("resuming session `{}`", state.session_id));
                 let mut req = RunRequest::resume(&state.session_id);
                 req.read_only_mode = state.header.read_only;
+                elfin_ir::ReasoningSetting::apply_to(
+                    state.active_settings.reasoning,
+                    &mut req.provider_options,
+                );
                 let _ = run_cancellable_by_sigint(
                     &state.interactive_cancel,
                     &mut state.sigint_rx,
@@ -444,7 +447,10 @@ impl CliService {
         };
         let mut req = RunRequest::user_text(&state.session_id, user_prompt);
         req.read_only_mode = state.header.read_only;
-        req.provider_options.reasoning_effort = state.reasoning_effort;
+        elfin_ir::ReasoningSetting::apply_to(
+            state.active_settings.reasoning,
+            &mut req.provider_options,
+        );
         let (code, _) = run_cancellable_by_sigint(
             &state.interactive_cancel,
             &mut state.sigint_rx,

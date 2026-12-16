@@ -775,3 +775,209 @@ async fn ca_cert_flag_survives_live_settings_hot_reload() {
     );
     app.close().await;
 }
+
+#[tokio::test]
+async fn reasoning_cli_settings_headless_and_interactive_wire_parity() {
+    use elfin_cli::settings::{apply_settings_to_args, load_settings_sync, ModelProfile};
+    use elfin_ir::ReasoningSetting;
+    use elfin_provider::{HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport};
+    use std::collections::BTreeMap;
+
+    assert!(cli_help_text().contains("--reasoning <level>"));
+
+    // 1. CLI parsing: explicit effort, explicit off, explicit default, and alias.
+    let CliParseOutcome::Run(args_low) = CliArgs::parse_from([
+        "--reasoning".into(),
+        "low".into(),
+        "--no-tools".into(),
+        "--api-key".into(),
+        "test-key".into(),
+    ])
+    .expect("parse --reasoning low") else {
+        panic!("expected Run");
+    };
+    assert_eq!(args_low.reasoning, Some(ReasoningSetting::Low));
+    assert!(args_low.reasoning_explicit);
+
+    let CliParseOutcome::Run(mut args_default) = CliArgs::parse_from([
+        "--reasoning-effort".into(),
+        "default".into(),
+        "--no-tools".into(),
+    ])
+    .expect("parse --reasoning-effort default") else {
+        panic!("expected Run");
+    };
+    assert_eq!(args_default.reasoning, None);
+    assert!(args_default.reasoning_explicit);
+
+    // 2. settings.json alias (`reasoning_effort`) + profile fallback + CLI override precedence.
+    let mut settings: CliSettings = serde_json::from_str(
+        r#"{"provider":"deepseek","reasoning_effort":"high","active_profile":"p1","profiles":{"p1":{"provider":"deepseek","model":"deepseek-flash","reasoning":"xhigh"}}}"#,
+    )
+    .expect("deserialize reasoning_effort alias");
+    assert_eq!(settings.reasoning, Some(ReasoningSetting::High));
+    assert_eq!(
+        settings.profiles["p1"].reasoning,
+        Some(ReasoningSetting::XHigh)
+    );
+
+    let mut args_inherited = CliArgs::default();
+    apply_settings_to_args(&mut args_inherited, &settings).expect("apply settings");
+    assert_eq!(args_inherited.reasoning, Some(ReasoningSetting::High));
+
+    // Explicit `--reasoning default` must NOT be overwritten by saved `reasoning: high`.
+    apply_settings_to_args(&mut args_default, &settings).expect("apply settings");
+    assert_eq!(args_default.reasoning, None);
+
+    // Profile switch syncs top-level reasoning.
+    settings.upsert_profile(
+        "p2".into(),
+        ModelProfile {
+            provider: Some("deepseek".into()),
+            model: Some("deepseek-chat".into()),
+            reasoning: Some(ReasoningSetting::Off),
+            ..ModelProfile::default()
+        },
+        true,
+    );
+    assert_eq!(settings.reasoning, Some(ReasoningSetting::Off));
+
+    // 3. End-to-end headless DeepSeek wire verification (`low` and `off`).
+    let sse_ok = || {
+        let mut response_headers = BTreeMap::new();
+        response_headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        TapeEntry {
+            url: "https://api.deepseek.com/v1/chat/completions".to_string(),
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            status: 200,
+            response_headers,
+            chunks: vec![
+                b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n".to_vec(),
+                b"data: [DONE]\n\n".to_vec(),
+            ],
+            send_error: None,
+            stream_error: None,
+        }
+    };
+
+    async fn mount_test_cli(
+        args: &CliArgs,
+        io: Arc<dyn TerminalIo>,
+        replay: Arc<TapeReplayTransport>,
+    ) -> corin::core::App {
+        let app = corin::core::App::new();
+        let transport: Arc<dyn HttpTransport> = replay;
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(transport)),
+            build_provider_config(args),
+        )
+        .await
+        .expect("mount provider");
+        app.plugin(
+            Arc::new(elfin_engine::EnginePlugin::new()),
+            serde_json::json!({ "default_model": args.model, "approval_mode": "allow_all" }),
+        )
+        .await
+        .expect("mount engine");
+        let mut cli_cfg =
+            serde_json::to_value(args.to_plugin_config()).expect("serialize CliPluginConfig");
+        cli_cfg["mode"] = serde_json::json!("cli");
+        cli_cfg["color"] = serde_json::json!(false);
+        app.plugin(Arc::new(CliPlugin::with_io(io)), cli_cfg)
+            .await
+            .expect("mount cli");
+        app
+    }
+
+    let replay_low = Arc::new(TapeReplayTransport::new(vec![sse_ok()]));
+    let app_low = mount_test_cli(
+        &args_low,
+        Arc::new(CaptureIo::default()),
+        Arc::clone(&replay_low),
+    )
+    .await;
+    let cli_low = CliService::of(&app_low.root).expect("cli@1");
+    let summary_low = cli_low.run_scripted(&["hi".into()], false).await;
+    assert_eq!(summary_low.exit_code, 0, "err={:?}", summary_low.error);
+    let body_low: serde_json::Value =
+        serde_json::from_str(&replay_low.captured_requests()[0].2).expect("wire json");
+    assert_eq!(
+        body_low["reasoning_effort"], "low",
+        "DeepSeek preset must forward reasoning_effort=low: {body_low}"
+    );
+    assert_eq!(
+        body_low["thinking"],
+        serde_json::json!({"type": "enabled"}),
+        "DeepSeek preset must enable thinking when effort is set: {body_low}"
+    );
+    app_low.close().await;
+
+    let CliParseOutcome::Run(args_off) = CliArgs::parse_from([
+        "--reasoning".into(),
+        "off".into(),
+        "--no-tools".into(),
+        "--api-key".into(),
+        "test-key".into(),
+    ])
+    .expect("parse --reasoning off") else {
+        panic!("expected Run");
+    };
+    let replay_off = Arc::new(TapeReplayTransport::new(vec![sse_ok()]));
+    let app_off = mount_test_cli(
+        &args_off,
+        Arc::new(CaptureIo::default()),
+        Arc::clone(&replay_off),
+    )
+    .await;
+    let cli_off = CliService::of(&app_off.root).expect("cli@1");
+    let summary_off = cli_off.run_scripted(&["hi".into()], false).await;
+    assert_eq!(summary_off.exit_code, 0, "err={:?}", summary_off.error);
+    let body_off: serde_json::Value =
+        serde_json::from_str(&replay_off.captured_requests()[0].2).expect("wire json");
+    assert!(
+        body_off.get("reasoning_effort").is_none(),
+        "`--reasoning off` must omit reasoning_effort: {body_off}"
+    );
+    assert_eq!(
+        body_off["thinking"],
+        serde_json::json!({"type": "disabled"}),
+        "`--reasoning off` must emit thinking=disabled on DeepSeek: {body_off}"
+    );
+    app_off.close().await;
+
+    // 4. End-to-end interactive `/reasoning max` persists to settings.json and applies on next turn.
+    let tmp_settings = std::env::temp_dir().join(format!(
+        "elfin_reasoning_settings_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_settings);
+    let args_int = CliArgs {
+        workspace: None,
+        api_key: Some("test-key".into()),
+        settings_path: Some(tmp_settings.to_string_lossy().into_owned()),
+        color: false,
+        ..CliArgs::default()
+    };
+    let replay_int = Arc::new(TapeReplayTransport::new(vec![sse_ok()]));
+    let io_int = Arc::new(ScriptedIo::new(&["/reasoning max", "hello", "/exit"]));
+    let app_int = mount_test_cli(
+        &args_int,
+        Arc::clone(&io_int) as Arc<dyn TerminalIo>,
+        Arc::clone(&replay_int),
+    )
+    .await;
+    let cli_int = CliService::of(&app_int.root).expect("cli@1");
+    let code_int = cli_int.run_interactive(false).await;
+    assert_eq!(code_int, 0, "stderr={}", io_int.err.lock().expect("lock"));
+    let body_int: serde_json::Value =
+        serde_json::from_str(&replay_int.captured_requests()[0].2).expect("wire json");
+    assert_eq!(
+        body_int["reasoning_effort"], "max",
+        "interactive `/reasoning max` must apply on the next prompt: {body_int}"
+    );
+    let persisted = load_settings_sync(&tmp_settings).expect("load persisted settings");
+    assert_eq!(persisted.reasoning, Some(ReasoningSetting::Max));
+    let _ = std::fs::remove_file(&tmp_settings);
+    app_int.close().await;
+}

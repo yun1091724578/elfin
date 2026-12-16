@@ -527,7 +527,16 @@ impl CliService {
         }
     }
 
-    pub async fn run_once(&self, req: RunRequest, cancel: Option<CancelToken>) -> CliRunSummary {
+    pub async fn run_once(
+        &self,
+        mut req: RunRequest,
+        cancel: Option<CancelToken>,
+    ) -> CliRunSummary {
+        if req.provider_options.reasoning_effort.is_none()
+            && !req.provider_options.disable_reasoning
+        {
+            elfin_ir::ReasoningSetting::apply_to(self.config.reasoning, &mut req.provider_options);
+        }
         let renderer = self.build_renderer(true);
         self.run_with_renderer(&renderer, self.config.model.as_deref(), req, cancel)
             .await
@@ -644,11 +653,16 @@ impl CliService {
                     if renderer.mode() == ResolvedUiMode::Cli {
                         renderer.render_info(&format!("resuming session `{}`", session_id));
                     }
+                    let mut req = RunRequest::resume(&session_id);
+                    elfin_ir::ReasoningSetting::apply_to(
+                        self.config.reasoning,
+                        &mut req.provider_options,
+                    );
                     last = self
                         .run_with_renderer(
                             &renderer,
                             self.config.model.as_deref(),
-                            RunRequest::resume(&session_id),
+                            req,
                             Some(cancel.clone()),
                         )
                         .await;
@@ -684,11 +698,13 @@ impl CliService {
                 self.io.write_out_sanitized(&format!("user> {prompt}\n"));
                 self.io.flush();
             }
+            let mut req = RunRequest::user_text(&session_id, prompt);
+            elfin_ir::ReasoningSetting::apply_to(self.config.reasoning, &mut req.provider_options);
             last = self
                 .run_with_renderer(
                     &renderer,
                     self.config.model.as_deref(),
-                    RunRequest::user_text(&session_id, prompt),
+                    req,
                     Some(cancel.clone()),
                 )
                 .await;

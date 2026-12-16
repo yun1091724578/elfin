@@ -19,6 +19,7 @@ pub mod error;
 pub mod net;
 pub mod path_policy;
 pub mod permission;
+pub mod reasoning;
 pub mod redact;
 pub mod sandbox_types;
 pub mod sanitize;
@@ -74,6 +75,7 @@ pub use permission::{
     PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
     APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY,
 };
+pub use reasoning::ReasoningSetting;
 pub use redact::{
     redact_headers, redact_high_confidence_secrets, redact_known_secrets, redact_secrets_in_text,
     redact_url,

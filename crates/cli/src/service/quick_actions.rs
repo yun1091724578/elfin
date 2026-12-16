@@ -397,6 +397,7 @@ impl CliService {
             api_key,
             api_key_env: None,
             model: Some(model),
+            reasoning: None,
         };
         settings.upsert_profile(name.clone(), profile, true);
         Ok(Some(name))

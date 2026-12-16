@@ -223,6 +223,7 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
         if let Some(param) = thinking_enable_param {
             if param == "thinking" {
                 if model.reasoning
+                    || reasoning_active
                     || options.disable_reasoning
                     || options.thinking_enable_param.is_some()
                 {

@@ -98,7 +98,7 @@ slash_commands! {
     ("/compact", "/compact", "Compact current session history"),
     ("/shell", "/shell", "Toggle workspace shell tool"),
     ("/web", "/web [status|on|off|search|fetch]", "Inspect web status or toggle web search/fetch"),
-    ("/reasoning ", "/reasoning [off|low|med|high]", "Inspect or set reasoning effort"),
+    ("/reasoning ", "/reasoning [default|off|minimal|low|med|high|xhigh|max]", "Inspect or set reasoning effort"),
     ("/new", "/new [name]", "Start a fresh session (clears screen & resets context)"),
     ("/exit", "/exit, /quit", "Exit elfin"),
 }
@@ -288,18 +288,8 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     Some(SlashCommand::Unknown(trimmed.to_string()))
 }
 
-pub fn parse_reasoning_level(raw: &str) -> Result<Option<elfin_ir::ReasoningEffort>, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Ok(None),
-        "minimal" => Ok(Some(elfin_ir::ReasoningEffort::Minimal)),
-        "low" => Ok(Some(elfin_ir::ReasoningEffort::Low)),
-        "medium" | "med" => Ok(Some(elfin_ir::ReasoningEffort::Medium)),
-        "high" => Ok(Some(elfin_ir::ReasoningEffort::High)),
-        "xhigh" => Ok(Some(elfin_ir::ReasoningEffort::XHigh)),
-        other => Err(format!(
-            "unknown reasoning level `{other}` (expected off, minimal, low, medium, high, or xhigh)"
-        )),
-    }
+pub fn parse_reasoning_level(raw: &str) -> Result<Option<elfin_ir::ReasoningSetting>, String> {
+    elfin_ir::ReasoningSetting::parse_cli(raw)
 }
 
 const SETTINGS_USAGE: &str = "usage: /settings [show|setup|profile [name]|provider [name]|model [id]|api [wire]|base_url [url]|api_key [key]|permission_mode [mode]|clear_key]";
@@ -531,8 +521,16 @@ mod tests {
         );
         assert_eq!(
             parse_reasoning_level("low").expect("low"),
-            Some(elfin_ir::ReasoningEffort::Low)
+            Some(elfin_ir::ReasoningSetting::Low)
         );
-        assert_eq!(parse_reasoning_level("off").expect("off"), None);
+        assert_eq!(
+            parse_reasoning_level("max").expect("max"),
+            Some(elfin_ir::ReasoningSetting::Max)
+        );
+        assert_eq!(
+            parse_reasoning_level("off").expect("off"),
+            Some(elfin_ir::ReasoningSetting::Off)
+        );
+        assert_eq!(parse_reasoning_level("default").expect("default"), None);
     }
 }
