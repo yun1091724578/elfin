@@ -353,6 +353,48 @@ fn windows_appcontainer_test_gate() -> &'static tokio::sync::Mutex<()> {
 
 #[cfg(windows)]
 #[test]
+fn windows_rust_workspace_and_child_process() {
+    const CHILD: &str = "workspace-probe.exe";
+    let exe = std::env::current_exe().unwrap();
+    if exe.ends_with(CHILD) {
+        // Exercise the same std APIs used by the isolated worker and Cargo.
+        let cwd = std::env::current_dir().unwrap();
+        let canonical = cwd.canonicalize();
+        let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        let status = Command::new(&shell).args(["/d", "/c", "exit 0"]).status();
+        let output = Command::new(shell).args(["/d", "/c", "echo ok"]).output();
+        eprintln!("metadata={:?} read_dir={:?} canonical={canonical:?} status={status:?} output={output:?}",
+            cwd.metadata().map(|m| m.is_dir()), fs::read_dir(&cwd).map(|_| ()));
+        assert_eq!(strip_verbatim_prefix(&canonical.unwrap()), cwd);
+        assert!(status.unwrap().success());
+        assert!(output.unwrap().status.success());
+        return;
+    }
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
+    let fixture = TestWorkspace::new("rust_child");
+    let copy = fixture.workspace.join(CHILD);
+    fs::copy(exe, &copy).unwrap();
+    let sandbox = Arc::new(
+        InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(fixture.workspace.clone()))
+            .unwrap(),
+    );
+    let mut cmd = Command::new(copy);
+    cmd.current_dir(&fixture.workspace).args([
+        "--exact",
+        "windows_rust_workspace_and_child_process",
+        "--nocapture",
+    ]);
+    let run = run_via_shell_boundary(&sandbox, &mut cmd);
+    assert!(
+        run.status.success() && run.stdout.contains("1 passed"),
+        "{} {}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_appcontainer_blocks_secrets_outside_io_and_network_while_allowing_workspace_and_templates(
 ) {
     let _gate = windows_appcontainer_test_gate().blocking_lock();

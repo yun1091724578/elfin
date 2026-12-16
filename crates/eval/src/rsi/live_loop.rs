@@ -274,11 +274,7 @@ async fn mount_live_proposer_app(
             json!({
                 "workspace_root": ws.to_string_lossy(),
                 "enable_shell": true,
-                "shell_env_allowlist": [
-                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-                    "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC"
-                ]
+                "shell_env_allowlist": super::harness::PROPOSER_SHELL_ENV
             }),
         )
         .await

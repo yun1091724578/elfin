@@ -246,6 +246,28 @@ pub(crate) fn cleanup_rsi_workspace_sync(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+pub(super) const PROPOSER_SHELL_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_HOME",
+    "RUSTC",
+    // MSVC link.exe uses LIB to locate the Windows SDK and CRT import libraries.
+    #[cfg(all(windows, target_env = "msvc"))]
+    "LIB",
+];
+
 pub fn rustc_shell_command(output_name: &str) -> String {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let quoted_rustc = if rustc.contains(' ') {
