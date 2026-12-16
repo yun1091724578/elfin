@@ -487,7 +487,8 @@ fn exec_apply_patch_inner(
                         read_ledger,
                     ));
                 }
-                let ledger_key = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                let ledger_key =
+                    crate::sandbox::canonicalize(&target).unwrap_or_else(|_| target.clone());
                 let before = {
                     let (_, bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes) {
                         Ok(res) => res,

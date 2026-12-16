@@ -26,7 +26,7 @@ pub fn project_guidance(dir: &Path, max_bytes: usize) -> Option<(&'static str, S
     for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
         let path = dir.join(name);
         if !path.symlink_metadata().is_ok_and(|m| m.is_file())
-            || !path.canonicalize().is_ok_and(|p| p.parent() == Some(dir))
+            || !crate::sandbox::canonicalize(&path).is_ok_and(|p| p.parent() == Some(dir))
         {
             continue;
         }

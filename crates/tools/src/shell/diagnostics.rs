@@ -220,7 +220,7 @@ fn candidate_grant_dir(raw: &str, sandbox: &crate::sandbox::WorkspaceSandbox) ->
         }
         cur = cur.parent()?;
     }?;
-    let canon = std::fs::canonicalize(&existing).ok()?;
+    let canon = crate::sandbox::canonicalize(&existing).ok()?;
     let stripped = elfin_fs::strip_verbatim_prefix(&canon);
     // Never suggest granting a filesystem/drive root or sensitive directory.
     if !stripped

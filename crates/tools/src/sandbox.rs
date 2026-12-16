@@ -12,8 +12,25 @@
 //! isolation for untrusted workloads.
 
 use crate::error::{ToolsError, ToolsResult};
+
 use elfin_ir::{has_ntfs_ads_colon, is_windows_reserved_device_name, SensitivePathPolicy};
 use std::path::{Component, Path, PathBuf, Prefix};
+
+/// Preserve the normal OS canonical form. Only retry a denied Windows
+/// drive-name query, never a missing path, inaccessible handle or invalid name.
+pub(crate) fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = path.as_ref();
+    match std::fs::canonicalize(path) {
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(5) => {
+            crate::windows_path::verified_path(path).ok_or(error)
+        }
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+pub use crate::windows_path::bind_workspace_drives;
 
 pub const MAX_EXTRA_READ_ROOTS: usize = 16;
 
@@ -46,7 +63,7 @@ fn canonicalize_extra_roots(
                 "{label} entries must be non-empty paths without NUL bytes"
             )));
         }
-        let canon = std::fs::canonicalize(trimmed).map_err(|e| {
+        let canon = canonicalize(trimmed).map_err(|e| {
             ToolsError::Config(format!("failed to canonicalize {label} `{trimmed}`: {e}"))
         })?;
         if !canon.is_dir() {
@@ -80,7 +97,7 @@ impl WorkspaceSandbox {
         host_full_access: bool,
     ) -> ToolsResult<Self> {
         let raw = workspace_root.as_ref();
-        let canonical = std::fs::canonicalize(raw).map_err(|e| {
+        let canonical = canonicalize(raw).map_err(|e| {
             ToolsError::Config(format!(
                 "failed to canonicalize workspace root `{}`: {e}",
                 raw.display()
@@ -246,7 +263,7 @@ impl WorkspaceSandbox {
     /// sensitive paths.
     pub fn resolve_existing_for_read(&self, raw: &str) -> ToolsResult<PathBuf> {
         let candidate = self.prepare_candidate(raw, true)?;
-        let canonical = std::fs::canonicalize(&candidate)
+        let canonical = canonicalize(&candidate)
             .map_err(|e| ToolsError::Io(format!("cannot access `{raw}`: {e}")))?;
         if !self.is_readable_canonical(&canonical) {
             return Err(ToolsError::SandboxViolation(format!(
@@ -262,7 +279,7 @@ impl WorkspaceSandbox {
     /// configured `extra_write_roots` (or anywhere non-sensitive under `host_full_access`).
     pub fn resolve_existing(&self, raw: &str) -> ToolsResult<PathBuf> {
         let candidate = self.prepare_candidate(raw, false)?;
-        let canonical = std::fs::canonicalize(&candidate)
+        let canonical = canonicalize(&candidate)
             .map_err(|e| ToolsError::Io(format!("cannot access `{raw}`: {e}")))?;
         if !self.is_writable_canonical(&canonical) {
             return Err(ToolsError::SandboxViolation(format!(
@@ -290,7 +307,7 @@ impl WorkspaceSandbox {
         let mut cur = candidate.as_path();
         loop {
             if cur.exists() || cur.symlink_metadata().is_ok() {
-                let ancestor_canon = std::fs::canonicalize(cur).map_err(|e| {
+                let ancestor_canon = canonicalize(cur).map_err(|e| {
                     ToolsError::Io(format!("cannot access ancestor of `{raw}`: {e}"))
                 })?;
                 if !self.is_writable_canonical(&ancestor_canon) {
@@ -352,7 +369,7 @@ impl WorkspaceSandbox {
                 self.canonical_root.display()
             ))
         })?;
-        let parent_canon = std::fs::canonicalize(parent)
+        let parent_canon = canonicalize(parent)
             .map_err(|e| ToolsError::Io(format!("cannot access parent of `{raw}`: {e}")))?;
         if !self.is_writable_canonical(&parent_canon) {
             return Err(ToolsError::SandboxViolation(format!(

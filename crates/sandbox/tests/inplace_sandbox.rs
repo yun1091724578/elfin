@@ -359,15 +359,27 @@ fn windows_rust_workspace_and_child_process() {
     if exe.ends_with(CHILD) {
         // Exercise the same std APIs used by the isolated worker and Cargo.
         let cwd = std::env::current_dir().unwrap();
-        let canonical = cwd.canonicalize();
+        use std::io::Read as _;
+        let workspace = elfin_tools::WorkspaceSandbox::new(&cwd).unwrap();
+        let example = workspace.resolve_existing_for_read(".env.example").unwrap();
+        assert_eq!(strip_verbatim_prefix(&example), cwd.join(".env.example"));
+        assert!(workspace.resolve_existing_for_read(".env").is_err());
+        assert!(workspace
+            .resolve_existing_for_read("../outside/host_secret.txt")
+            .is_err());
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        assert!(input.is_empty());
         let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
         let status = Command::new(&shell).args(["/d", "/c", "exit 0"]).status();
-        let output = Command::new(shell).args(["/d", "/c", "echo ok"]).output();
-        eprintln!("metadata={:?} read_dir={:?} canonical={canonical:?} status={status:?} output={output:?}",
-            cwd.metadata().map(|m| m.is_dir()), fs::read_dir(&cwd).map(|_| ()));
-        assert_eq!(strip_verbatim_prefix(&canonical.unwrap()), cwd);
         assert!(status.unwrap().success());
-        assert!(output.unwrap().status.success());
+        let output = Command::new(shell)
+            .args(["/d", "/c", "echo ok"])
+            .stdin(ShellStdio::empty_input().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "ok");
         return;
     }
     let _gate = windows_appcontainer_test_gate().blocking_lock();

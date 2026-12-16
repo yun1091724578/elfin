@@ -306,7 +306,7 @@ impl ToolsService {
         dir: &Path,
         writable: bool,
     ) -> ToolsResult<(PathBuf, WorkspaceSandbox)> {
-        let canon = std::fs::canonicalize(dir).map_err(|e| {
+        let canon = crate::sandbox::canonicalize(dir).map_err(|e| {
             ToolsError::Config(format!("cannot canonicalize `{}`: {e}", dir.display()))
         })?;
         if !canon.is_dir() {

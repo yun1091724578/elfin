@@ -32,7 +32,7 @@ use elfin_fs::{create_unique_private_dir_with_rng, strip_verbatim_prefix};
 use elfin_ir::{SandboxNetworkMode, SandboxStatusReport};
 use elfin_tools::ShellStdio;
 use std::ffi::{c_void, OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
@@ -403,6 +403,16 @@ impl WindowsInPlaceBackend {
         )?;
         let exe = resolve_windows_executable(cmd.get_program(), &env_pairs)?;
         let exe = self.runtime().prepare_runtime(exe, cmd, &mut env_pairs);
+        {
+            let writes = self.extra_write_dirs.read();
+            elfin_tools::sandbox::bind_workspace_drives(
+                &mut env_pairs,
+                [&self.canonical_workspace, &self.private_tmp]
+                    .into_iter()
+                    .chain(&self.config.extra_read_dirs)
+                    .chain(writes.iter()),
+            );
+        }
         let suspended = create_appcontainer_process(AppContainerLaunchParams {
             sid: Arc::clone(&self.sid),
             network_mode: &self.config.network_mode,
@@ -556,11 +566,6 @@ fn duplicate_inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
     }
 }
 
-fn open_inheritable_nul_reader() -> io::Result<OwnedHandle> {
-    let nul = OpenOptions::new().read(true).open("NUL")?;
-    duplicate_inheritable(nul.as_raw_handle())
-}
-
 struct PreparedStdio {
     child_stdin: OwnedHandle,
     child_stdout: OwnedHandle,
@@ -575,7 +580,7 @@ fn prepare_stdio(stdio: Option<ShellStdio>) -> io::Result<PreparedStdio> {
         Some(shell_stdio) => {
             let child_stdin = match shell_stdio.stdin {
                 Some(ref f) => duplicate_inheritable(f.as_raw_handle())?,
-                None => open_inheritable_nul_reader()?,
+                None => duplicate_inheritable(ShellStdio::empty_input()?.as_raw_handle())?,
             };
             let child_stdout = duplicate_inheritable(shell_stdio.stdout.as_raw_handle())?;
             let child_stderr = duplicate_inheritable(shell_stdio.stderr.as_raw_handle())?;

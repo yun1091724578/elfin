@@ -3,7 +3,7 @@
 //! - Clears the inherited parent environment by default and forwards only safe allowlisted
 //!   variables (preventing API keys / tokens / secrets from leaking to child processes);
 //! - Redirects stdout/stderr to bounded temporary files (zero OS pipe-buffer deadlock, zero
-//!   background reader threads) and passes `Stdio::null()` for stdin;
+//!   background reader threads) and supplies EOF when stdin is absent;
 //! - Enforces both request-level and engine-propagated `timeout_ms` deadlines;
 //! - Kills the entire OS process tree (including detached grandchildren) on `CancelToken`, timeout,
 //!   or future `Drop` via Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows

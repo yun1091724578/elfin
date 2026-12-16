@@ -39,7 +39,7 @@ pub(crate) fn source(ws: &WorkspaceSandbox, relative: &str) -> io::Result<PathBu
             return Err(io::Error::other("denied or redirected metadata"));
         }
     }
-    if elfin_fs::strip_verbatim_prefix(&actual.canonicalize()?)
+    if elfin_fs::strip_verbatim_prefix(&crate::sandbox::canonicalize(&actual)?)
         != elfin_fs::strip_verbatim_prefix(&actual)
     {
         return Err(io::Error::other("unexpected Git metadata root"));

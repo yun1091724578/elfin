@@ -29,6 +29,17 @@ pub struct ShellStdio {
     pub stderr: File,
 }
 
+#[cfg(windows)]
+impl ShellStdio {
+    /// An empty, non-interactive input even when AppContainer cannot open NUL.
+    /// Drop the only writer before spawn so the child sees EOF immediately.
+    pub fn empty_input() -> io::Result<io::PipeReader> {
+        let (reader, writer) = io::pipe()?;
+        drop(writer);
+        Ok(reader)
+    }
+}
+
 /// Tier-1 extension trait for launching `shell` and `proc_start` child processes inside an OS
 /// sandbox boundary while preserving Corin's [`ProcessLauncher`] and [`ManagedChild`] contracts.
 pub trait ShellSandboxLauncher: ProcessLauncher + Send + Sync {
@@ -153,6 +164,9 @@ impl ShellSandboxLauncher for DefaultShellLauncher {
                 cmd.stdin(Stdio::from(file));
             }
             None => {
+                #[cfg(windows)]
+                cmd.stdin(ShellStdio::empty_input()?);
+                #[cfg(not(windows))]
                 cmd.stdin(Stdio::null());
             }
         }

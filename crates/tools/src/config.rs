@@ -239,7 +239,7 @@ impl ToolsPluginConfig {
                 ));
             }
         };
-        let canonical = std::fs::canonicalize(&raw).map_err(|e| {
+        let canonical = crate::sandbox::canonicalize(&raw).map_err(|e| {
             ToolsError::Config(format!(
                 "workspace_root `{}` is not an accessible directory: {e}",
                 raw.display()

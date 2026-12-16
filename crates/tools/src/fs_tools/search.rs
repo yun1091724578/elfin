@@ -532,7 +532,7 @@ fn walk_workspace_files_visit(
             continue;
         };
         if is_symlink_or_reparse(&ft) {
-            let Ok(canon_child) = std::fs::canonicalize(&child) else {
+            let Ok(canon_child) = crate::sandbox::canonicalize(&child) else {
                 continue;
             };
             if !sandbox.is_readable_canonical(&canon_child) {

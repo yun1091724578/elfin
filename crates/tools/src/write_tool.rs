@@ -130,7 +130,7 @@ fn exec_write_file_inner(
             )));
         }
         if let Ok(meta) = std::fs::metadata(&target) {
-            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            let canon = crate::sandbox::canonicalize(&target).unwrap_or_else(|_| target.clone());
             read_ledger.record(canon, &meta, parsed.content.as_bytes());
         }
         let line_count = parsed.content.lines().count();
@@ -345,7 +345,7 @@ pub(crate) fn exec_delete_file(
     let ledger_key = if is_symlink {
         target.clone()
     } else {
-        std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone())
+        crate::sandbox::canonicalize(&target).unwrap_or_else(|_| target.clone())
     };
     if let Err(e) = std::fs::remove_file(&target) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(

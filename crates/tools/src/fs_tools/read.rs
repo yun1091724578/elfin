@@ -970,7 +970,7 @@ fn collect_list_dir_entries(
         if !include_hidden && name.starts_with('.') {
             continue;
         }
-        let Ok(canon_child) = std::fs::canonicalize(&child) else {
+        let Ok(canon_child) = crate::sandbox::canonicalize(&child) else {
             continue;
         };
         if !sandbox.is_readable_canonical(&canon_child) {

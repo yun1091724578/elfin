@@ -194,7 +194,7 @@ fn exec_edit_file_inner(
             return Ok(ToolExecutionOutput::err_text(msg));
         }
         if let Ok(meta) = std::fs::metadata(&target) {
-            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            let canon = crate::sandbox::canonicalize(&target).unwrap_or_else(|_| target.clone());
             read_ledger.record(canon, &meta, new_text.as_bytes());
         }
         let line_count = new_text.lines().count();

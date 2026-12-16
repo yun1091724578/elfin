@@ -40,6 +40,8 @@ pub mod sandbox;
 pub mod service;
 mod shell;
 mod verification;
+#[cfg(windows)]
+mod windows_path;
 pub use shell::run_terminal_command;
 pub use shell::sandbox_seam::{
     DefaultShellLauncher, ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio,

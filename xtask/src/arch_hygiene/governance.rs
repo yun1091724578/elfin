@@ -28,6 +28,11 @@ pub(crate) const UNSAFE_DENY_CRATES: &[&str] = &["elfin-tools", "elfin-sandbox"]
 /// fails `xtask arch` immediately.
 pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[
     UnsafeAllowEntry {
+        file: "crates/tools/src/windows_path.rs",
+        count: 1,
+        reason: "Read-only Win32 final path and drive mapping queries for an open file handle",
+    },
+    UnsafeAllowEntry {
         file: "crates/tools/src/shell/platform.rs",
         count: 1,
         reason:
