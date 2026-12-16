@@ -135,38 +135,37 @@ fn stage_rust(rt: &Runtime<'_>) -> io::Result<Option<Snapshot>> {
     if !paths_equal(&src, &root) || !plain(&root, true) || rt.workspace.starts_with(&root) {
         return Ok(None);
     }
-    let Some(mut snap) = rt.create_snapshot_dir()? else {
-        return Ok(None);
-    };
-    let mut remaining = 896 * 1024 * 1024;
-    let mut copy_dir = |relative: &Path, accept: fn(&str) -> bool| -> io::Result<()> {
+    let collect_dir = |relative: &Path, accept: fn(&str) -> bool| -> io::Result<Vec<PathBuf>> {
         let dir = root.join(relative);
         if !plain(&dir, true) {
             return Err(io::Error::other("missing Rust runtime directory"));
         }
-        fs::create_dir_all(snap.root.join(relative))?;
+        let mut out = Vec::new();
         for entry in fs::read_dir(&dir)?.take(MAX_RUNTIME_ENTRIES) {
             let entry = entry?;
-            let name = entry.file_name();
-            if name.to_str().is_some_and(accept) {
-                copy_bounded(
-                    &entry.path(),
-                    &snap.root.join(relative).join(name),
-                    &root,
-                    rt.policy,
-                    &mut remaining,
-                    512 * 1024 * 1024,
-                )?;
+            if entry.file_name().to_str().is_some_and(accept) {
+                out.push(entry.path());
             }
         }
-        Ok(())
+        Ok(out)
     };
-    copy_dir(Path::new("bin"), binary)?;
-    copy_dir(&Path::new("lib/rustlib").join(target).join("lib"), sysroot)?;
-    let bin = snap.root.join("bin");
-    if !bin.join("cargo.exe").is_file() || !bin.join("rustc.exe").is_file() {
+    let bin_rel = Path::new("bin");
+    let lib_rel = Path::new("lib/rustlib").join(target).join("lib");
+    let bin_files = collect_dir(bin_rel, binary)?;
+    let lib_files = collect_dir(&lib_rel, sysroot)?;
+    let has_prog = |name: &str| {
+        bin_files
+            .iter()
+            .any(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    };
+    if !has_prog("cargo.exe") || !has_prog("rustc.exe") {
         return Ok(None);
     }
+    let mut all_files = Vec::with_capacity(bin_files.len() + lib_files.len());
+    all_files.extend(bin_files.iter().cloned());
+    all_files.extend(lib_files.iter().cloned());
+    let key = fingerprint_files("rust", &root, &all_files);
+
     let mut dirs = vec![root.join("bin")];
     if let Some(shims) = user_home_dir().map(|h| h.join(".cargo/bin")) {
         dirs.push(shims);
@@ -176,14 +175,41 @@ fn stage_rust(rt: &Runtime<'_>) -> io::Result<Option<Snapshot>> {
             dirs.push(cargo);
         }
     }
-    for dir in dirs {
-        for name in PROGRAMS {
-            if bin.join(name).is_file() {
-                snap.aliases.push((dir.join(name), bin.join(name)));
+    rt.cached_or_stage(
+        "rust",
+        key.as_deref(),
+        |snap_root| {
+            let bin = snap_root.join("bin");
+            let mut aliases = Vec::new();
+            for dir in &dirs {
+                for name in PROGRAMS {
+                    if bin.join(name).is_file() {
+                        aliases.push((dir.join(name), bin.join(name)));
+                    }
+                }
             }
-        }
-    }
-    rt.finalize_snapshot(snap)
+            aliases
+        },
+        |snap| {
+            let mut remaining = 896 * 1024 * 1024;
+            for (rel, files) in [(bin_rel, &bin_files), (lib_rel.as_path(), &lib_files)] {
+                fs::create_dir_all(snap.root.join(rel))?;
+                for src_file in files {
+                    if let Some(name) = src_file.file_name() {
+                        copy_bounded(
+                            src_file,
+                            &snap.root.join(rel).join(name),
+                            &root,
+                            rt.policy,
+                            &mut remaining,
+                            512 * 1024 * 1024,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn rust_aliases(

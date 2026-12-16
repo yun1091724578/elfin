@@ -190,11 +190,62 @@ pub(super) fn installation(root: &Path) -> bool {
 pub(super) struct Snapshot {
     root: PathBuf,
     aliases: Vec<(PathBuf, PathBuf)>,
+    persistent: bool,
 }
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if !self.persistent {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
+}
+
+pub(super) fn fingerprint_files(kind: &str, src_root: &Path, files: &[PathBuf]) -> Option<String> {
+    use std::time::UNIX_EPOCH;
+    let mut entries: Vec<(String, u64, u64, u32)> = Vec::with_capacity(files.len());
+    for file in files {
+        let meta = fs::symlink_metadata(file).ok()?;
+        if is_reparse_or_symlink(&meta) {
+            return None;
+        }
+        if meta.is_dir() {
+            continue;
+        }
+        let rel = file.strip_prefix(src_root).ok()?;
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        entries.push((
+            rel.to_string_lossy().to_ascii_lowercase(),
+            meta.len(),
+            secs,
+            nanos,
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut buf = Vec::with_capacity(128 + entries.len() * 48);
+    buf.extend_from_slice(b"elfin-rt-cache-v1\0");
+    buf.extend_from_slice(kind.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(
+        strip_verbatim_prefix(src_root)
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    buf.push(0);
+    for (rel, len, secs, nanos) in entries {
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&secs.to_le_bytes());
+        buf.extend_from_slice(&nanos.to_le_bytes());
+    }
+    let hex = elfin_fs::sha256_bytes_hex(&buf);
+    Some(hex[..24].to_string())
 }
 
 /// Independently lazy, per-target runtime snapshots so invoking `git` never copies Python stdlibs
@@ -252,43 +303,6 @@ fn bundled_links(file: &fs::File, from: &Path, root: &Path, policy: &SensitivePa
         })
         .count();
     n as usize == others + 1
-}
-
-fn stage_git(
-    cmd: &Path,
-    snap: &mut Snapshot,
-    policy: &SensitivePathPolicy,
-    remaining: &mut u64,
-) -> io::Result<()> {
-    let Some(prefix) = cmd.parent() else {
-        return Ok(());
-    };
-    for arch in ["ucrt64", "mingw64"] {
-        let root = prefix.join(arch);
-        let bin = root.join("bin");
-        if !plain(&root, true) || !plain(&bin, true) || !plain(&bin.join("git.exe"), false) {
-            continue;
-        }
-        let out = snap.root.join("git");
-        fs::create_dir(&out)?;
-        for name in [
-            "git.exe",
-            "libiconv-2.dll",
-            "libpcre2-8-0.dll",
-            "libintl-8.dll",
-            "libz-1.dll",
-            "zlib1.dll",
-        ] {
-            let item = bin.join(name);
-            if plain(&item, false) {
-                copy_module(&item, &out.join(name), &root, policy, remaining)?;
-            }
-        }
-        snap.aliases
-            .push((cmd.join("git.exe"), out.join("git.exe")));
-        break;
-    }
-    Ok(())
 }
 
 fn copy_module(
@@ -393,6 +407,7 @@ impl Runtime<'_> {
         Ok(Some(Snapshot {
             root: strip_verbatim_prefix(&root),
             aliases: Vec::new(),
+            persistent: false,
         }))
     }
 
@@ -407,6 +422,84 @@ impl Runtime<'_> {
         Ok(Some(snap))
     }
 
+    /// Reuse an immutable content-keyed read-only runtime snapshot across sessions, or assemble
+    /// into a fresh `elfin-rt-win-*` staging dir and publish atomically. Never mutates host
+    /// installation DACLs and never leaves half-assembled cache directories behind.
+    pub(super) fn cached_or_stage<F, A>(
+        &self,
+        kind: &str,
+        key: Option<&str>,
+        build_aliases: A,
+        assemble: F,
+    ) -> io::Result<Option<Snapshot>>
+    where
+        F: FnOnce(&mut Snapshot) -> io::Result<()>,
+        A: Fn(&Path) -> Vec<(PathBuf, PathBuf)>,
+    {
+        let base = self
+            .temp
+            .parent()
+            .ok_or_else(|| io::Error::other("missing private temp parent"))?;
+        if base.starts_with(self.workspace) {
+            return Ok(None);
+        }
+        let cache_dir = key.and_then(|k| {
+            let cache_root = base.join("elfin-rt-cache");
+            if !cache_root.exists() && elfin_fs::create_private_dir_all(&cache_root).is_err() {
+                return None;
+            }
+            plain(&cache_root, true)
+                .then(|| strip_verbatim_prefix(&cache_root.join(format!("{kind}-{k}"))))
+        });
+        if let Some(ref target) = cache_dir {
+            if plain(target, true) && plain(&target.join(".ready"), false) {
+                let aliases = build_aliases(target);
+                if !aliases.is_empty() {
+                    return self.finalize_snapshot(Snapshot {
+                        root: target.clone(),
+                        aliases,
+                        persistent: true,
+                    });
+                }
+            }
+        }
+        let Some(mut snap) = self.create_snapshot_dir()? else {
+            return Ok(None);
+        };
+        assemble(&mut snap)?;
+        let aliases = build_aliases(&snap.root);
+        if aliases.is_empty() {
+            return Ok(None);
+        }
+        if let Some(target) = cache_dir {
+            if fs::write(snap.root.join(".ready"), b"1").is_ok() {
+                match fs::rename(&snap.root, &target) {
+                    Ok(()) => {
+                        snap.root = target;
+                        snap.aliases = build_aliases(&snap.root);
+                        snap.persistent = true;
+                        return self.finalize_snapshot(snap);
+                    }
+                    Err(_) if plain(&target, true) && plain(&target.join(".ready"), false) => {
+                        drop(snap);
+                        let aliases = build_aliases(&target);
+                        if !aliases.is_empty() {
+                            return self.finalize_snapshot(Snapshot {
+                                root: target,
+                                aliases,
+                                persistent: true,
+                            });
+                        }
+                        return Ok(None);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        snap.aliases = aliases;
+        self.finalize_snapshot(snap)
+    }
+
     fn stage_git_only(&self) -> io::Result<Option<Snapshot>> {
         let Some(cmd) = self.roots.iter().find(|p| {
             git_shim(p)
@@ -417,15 +510,54 @@ impl Runtime<'_> {
         }) else {
             return Ok(None);
         };
-        let Some(mut snap) = self.create_snapshot_dir()? else {
+        let Some(prefix) = cmd.parent() else {
             return Ok(None);
         };
-        let mut remaining = MAX_BYTES;
-        stage_git(cmd, &mut snap, self.policy, &mut remaining)?;
-        if snap.aliases.is_empty() {
+        let Some((arch_root, items)) = ["ucrt64", "mingw64"].into_iter().find_map(|arch| {
+            let root = prefix.join(arch);
+            let bin = root.join("bin");
+            if !plain(&root, true) || !plain(&bin, true) || !plain(&bin.join("git.exe"), false) {
+                return None;
+            }
+            let items: Vec<PathBuf> = [
+                "git.exe",
+                "libiconv-2.dll",
+                "libpcre2-8-0.dll",
+                "libintl-8.dll",
+                "libz-1.dll",
+                "zlib1.dll",
+            ]
+            .into_iter()
+            .map(|name| bin.join(name))
+            .filter(|p| plain(p, false))
+            .collect();
+            Some((root, items))
+        }) else {
             return Ok(None);
-        }
-        self.finalize_snapshot(snap)
+        };
+        let key = fingerprint_files("git", &arch_root, &items);
+        self.cached_or_stage(
+            "git",
+            key.as_deref(),
+            |root| vec![(cmd.join("git.exe"), root.join("git/git.exe"))],
+            |snap| {
+                let mut remaining = MAX_BYTES;
+                let out = snap.root.join("git");
+                fs::create_dir(&out)?;
+                for item in &items {
+                    if let Some(name) = item.file_name() {
+                        copy_module(
+                            item,
+                            &out.join(name),
+                            &arch_root,
+                            self.policy,
+                            &mut remaining,
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     fn stage_python_root(&self, src: &Path) -> io::Result<Option<Snapshot>> {
@@ -437,24 +569,27 @@ impl Runtime<'_> {
         if files.len() > MAX_RUNTIME_ENTRIES {
             return Ok(None);
         }
-        let Some(mut snap) = self.create_snapshot_dir()? else {
-            return Ok(None);
-        };
-        let dest = snap.root.join("py");
-        fs::create_dir(&dest)?;
-        let mut remaining = MAX_BYTES;
-        for file in files {
-            let rel = file.strip_prefix(src).map_err(io::Error::other)?;
-            let target = dest.join(rel);
-            if file.is_dir() {
-                fs::create_dir(&target)?;
-                continue;
-            }
-            copy_module(&file, &target, src, self.policy, &mut remaining)?;
-        }
-        snap.aliases
-            .push((src.join("python.exe"), dest.join("python.exe")));
-        self.finalize_snapshot(snap)
+        let key = fingerprint_files("python", src, &files);
+        self.cached_or_stage(
+            "python",
+            key.as_deref(),
+            |root| vec![(src.join("python.exe"), root.join("py/python.exe"))],
+            |snap| {
+                let dest = snap.root.join("py");
+                fs::create_dir(&dest)?;
+                let mut remaining = MAX_BYTES;
+                for file in &files {
+                    let rel = file.strip_prefix(src).map_err(io::Error::other)?;
+                    let target = dest.join(rel);
+                    if file.is_dir() {
+                        fs::create_dir(&target)?;
+                        continue;
+                    }
+                    copy_module(file, &target, src, self.policy, &mut remaining)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn stage_worker_only(&self) -> io::Result<Option<Snapshot>> {
@@ -734,5 +869,28 @@ mod tests {
             assert!(!found.contains(&root.join(item)), "{item}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_cache_fingerprint_is_deterministic_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "elfin-rt-fp-{}",
+            windows_acl::random_hex_128().unwrap()
+        ));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let exe = dir.join("bin/tool.exe");
+        let dll = dir.join("bin/runtime.dll");
+        fs::write(&exe, b"binary-v1").unwrap();
+        fs::write(&dll, b"dll-v1").unwrap();
+        let files_a = vec![exe.clone(), dll.clone()];
+        let files_b = vec![dll.clone(), exe.clone()];
+        let fp1 = fingerprint_files("rust", &dir, &files_a).unwrap();
+        let fp2 = fingerprint_files("rust", &dir, &files_b).unwrap();
+        assert_eq!(fp1, fp2, "order-independent deterministic fingerprint");
+        assert_eq!(fp1.len(), 24);
+        fs::write(&exe, b"binary-v2-updated").unwrap();
+        let fp3 = fingerprint_files("rust", &dir, &files_a).unwrap();
+        assert_ne!(fp1, fp3, "content/size update must invalidate cache key");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
