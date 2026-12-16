@@ -493,3 +493,76 @@ async fn latency_aware_budget_wrapup_reproduces_sqlfmt_and_richlog_timelines() {
     );
     app2.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn finalize_window_executes_already_generated_tool_calls_before_completing() {
+    // Regression: when a turn enters `in_wall_time_finalize_window()` (e.g. 12s left of 900s)
+    // and the model finishes generating a fast final write/commit tool call, the engine must
+    // execute that already-generated tool call under remaining wall-time budget rather than
+    // silently discarding it.
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_calls_tape(&[("t1", "bg_wait", r#"{"step":1}"#)], "tool_calls", 100, 20),
+        openai_tool_calls_tape(&[("t2", "bg_wait", r#"{"step":2}"#)], "tool_calls", 120, 20),
+        openai_tool_calls_tape(
+            &[("t3", "write_final", r#"{"path":"convert.py"}"#)],
+            "tool_calls",
+            140,
+            200,
+        ),
+        openai_text_tape("wrote convert.py and finished", "stop", 160, 20),
+    ]));
+    let executed_final = Arc::new(AtomicUsize::new(0));
+    let executed_final_c = Arc::clone(&executed_final);
+    let idx = Arc::new(AtomicUsize::new(0));
+    let idx_c = Arc::clone(&idx);
+    let tools = Arc::new(MockToolsService {
+        specs: vec![
+            ToolSpec::read_only_parallel(tool_def("bg_wait")),
+            ToolSpec::serial(tool_def("write_final")),
+        ],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(move |req| {
+            let ef = Arc::clone(&executed_final_c);
+            let i = Arc::clone(&idx_c);
+            Box::pin(async move {
+                if req.name == "write_final" {
+                    ef.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(ToolExecutionOutput::ok_text("written convert.py"));
+                }
+                let n = i.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let secs = if n == 0 { 445 } else { 443 };
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                Ok(ToolExecutionOutput::ok_text("done"))
+            })
+        }),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::clone(&replay) as _)),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(MockToolsPlugin { svc: tools }), Config::Null)
+        .await
+        .unwrap();
+    let engine = mount_allow_all_engine(&app).await;
+
+    let mut req = RunRequest::user_text("finalize-write-sim", "write convert.py");
+    req.tool_timeout_ms = Some(500_000);
+    req.budget = Some(TurnBudget {
+        max_turns: None,
+        max_tool_calls: None,
+        max_wall_time_ms: Some(900_000),
+        max_cost_usd: None,
+    });
+    let res = engine.run(req, None).await.unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(
+        executed_final.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "already-generated final write_final tool call inside finalize window must execute"
+    );
+    app.close().await;
+}

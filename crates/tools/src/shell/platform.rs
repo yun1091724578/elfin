@@ -204,19 +204,25 @@ pub(crate) fn validate_shell_invocation(
         if args.iter().any(|a| a.contains('\0')) {
             return Err(format!("{tool_name} argv must not contain NUL bytes"));
         }
-        let lower = raw_command
-            .trim_end_matches([' ', '.'])
-            .to_ascii_lowercase();
+        // Tolerate a single balanced outer quote pair around an executable path
+        // (e.g. `"C:\...\python.exe"` carried over from Windows shell mode) while still
+        // rejecting embedded quotes, newlines, empty executables, and Windows batch scripts.
+        let unquoted = cmd_owned
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&cmd_owned);
+        let lower = unquoted.trim_end_matches([' ', '.']).to_ascii_lowercase();
         if raw_command != cmd_owned
-            || cmd_owned.contains(['\n', '\r', '"'])
+            || unquoted.trim().is_empty()
+            || unquoted.contains(['\n', '\r', '"'])
             || (cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")))
         {
             return Err(
-                "argv requires a single executable without quotes or newlines; Windows batch scripts require shell mode"
+                "argv requires a single executable without embedded quotes or newlines; Windows batch scripts require shell mode"
                     .to_string(),
             );
         }
-        return Ok((cmd_owned, "direct"));
+        return Ok((unquoted.to_string(), "direct"));
     }
     Ok((cmd_owned, shell_prog))
 }

@@ -477,3 +477,99 @@ async fn p1_windows_cmd_shell_routes_single_line_to_cmd_and_multiline_to_powersh
         Some(&json!("powershell"))
     );
 }
+
+#[tokio::test]
+async fn p1_argv_mode_strips_single_outer_quote_pair_and_rejects_embedded_or_batch() {
+    let ws = TempWorkspace::new("argv_outer_quotes");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    #[cfg(windows)]
+    let (quoted_exe, argv, expected_out) = (
+        format!(
+            "\"{}\"",
+            std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".into())
+        ),
+        json!(["/C", "echo", "quoted-ok"]),
+        "quoted-ok",
+    );
+    #[cfg(not(windows))]
+    let (quoted_exe, argv, expected_out) = (
+        "\"/bin/echo\"".to_string(),
+        json!(["quoted-ok"]),
+        "quoted-ok",
+    );
+
+    let ok = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "q1".into(),
+                name: "shell".into(),
+                arguments: json!({
+                    "command": quoted_exe,
+                    "argv": argv,
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok.is_error, "{}", text_of(&ok));
+    assert!(text_of(&ok).contains(expected_out), "{}", text_of(&ok));
+    assert_eq!(
+        ok.metadata.as_ref().and_then(|m| m.get("shell_program")),
+        Some(&json!("direct"))
+    );
+
+    for bad in ["\"\"", "\"   \"", "\"echo\" extra", "echo \"arg\""] {
+        let rej = svc
+            .execute(
+                ToolExecutionRequest {
+                    scope: None,
+                    tool_call_id: "q_bad".into(),
+                    name: "shell".into(),
+                    arguments: json!({ "command": bad, "argv": [] }),
+                    timeout_ms: None,
+                    session_id: None,
+                    run_id: None,
+                },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(
+            rej.is_error,
+            "malformed quoted argv command `{bad}` must still be rejected: {}",
+            text_of(&rej)
+        );
+    }
+
+    #[cfg(windows)]
+    for batch in ["\"script.bat\"", "\"script.cmd\"", "\"script.BAT \""] {
+        let rej = svc
+            .execute(
+                ToolExecutionRequest {
+                    scope: None,
+                    tool_call_id: "q_bat".into(),
+                    name: "shell".into(),
+                    arguments: json!({ "command": batch, "argv": [] }),
+                    timeout_ms: None,
+                    session_id: None,
+                    run_id: None,
+                },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(
+            rej.is_error,
+            "quoted Windows batch script `{batch}` must still be rejected in argv mode: {}",
+            text_of(&rej)
+        );
+    }
+}

@@ -319,7 +319,7 @@ impl BudgetGuard {
         self.warned_final = true;
         self.warned_finalize = true;
         Some(format!(
-            "<budget_notice level=\"finalize\">Critical wall-time reserve (~{rem_secs}s left; recent max tool ~{max_tool_s}s, turn ~{max_turn_s}s). Do not call any tools on this final turn — deliver your concise final status and summary immediately.</budget_notice>"
+            "<budget_notice level=\"finalize\">Critical wall-time reserve (~{rem_secs}s left; recent max tool ~{max_tool_s}s, turn ~{max_turn_s}s). Do not start slow or exploratory tool calls — finish only an essential fast write/commit if needed, or deliver your concise final status and summary immediately.</budget_notice>"
         ))
     }
 
