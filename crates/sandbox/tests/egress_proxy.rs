@@ -709,35 +709,43 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
     // 2. If unelevated & non-exempt, strict LoopbackProxy MUST fail closed with structured
     //    `SandboxError::WindowsLoopbackExemptionRequired` containing CheckNetIsolation guidance.
     if !exempt {
-        let strict_err = ToolBoundary::open_in_place_with_proxy(
+        match ToolBoundary::open_in_place_with_proxy(
             InPlaceSandboxConfig::new(ws.clone()),
             policy.clone(),
             app.root_fiber(),
         )
         .await
-        .err()
-        .expect("strict LoopbackProxy must fail closed when non-exempt");
-        assert!(
-            matches!(
-                &strict_err,
-                SandboxError::WindowsLoopbackExemptionRequired { sid, command, .. }
-                    if sid == &sid_str && command == &format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")
-            ),
-            "expected structured WindowsLoopbackExemptionRequired, got {strict_err:?}"
-        );
-        let strict_msg = strict_err.to_string();
-        assert!(
-            strict_msg.contains(&format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")),
-            "{strict_msg}"
-        );
-        assert!(
-            strict_msg.contains("--sandbox-enable-loopback"),
-            "{strict_msg}"
-        );
-        assert!(
-            strict_msg.contains("--sandbox-allow-advisory-proxy"),
-            "{strict_msg}"
-        );
+        {
+            Ok(boundary) => {
+                // Elevated runners can register this SID during open.
+                assert!(is_workspace_loopback_exempt(&ws).unwrap());
+                drop(boundary);
+            }
+            Err(strict_err) => {
+                assert!(
+                    matches!(
+                        &strict_err,
+                        SandboxError::WindowsLoopbackExemptionRequired { sid, command, .. }
+                            if sid == &sid_str && command == &format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")
+                    ),
+                    "expected structured WindowsLoopbackExemptionRequired, got {strict_err:?}"
+                );
+                let strict_msg = strict_err.to_string();
+                assert!(
+                    strict_msg
+                        .contains(&format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")),
+                    "{strict_msg}"
+                );
+                assert!(
+                    strict_msg.contains("--sandbox-enable-loopback"),
+                    "{strict_msg}"
+                );
+                assert!(
+                    strict_msg.contains("--sandbox-allow-advisory-proxy"),
+                    "{strict_msg}"
+                );
+            }
+        }
     }
 
     // 3. With allow_windows_advisory_proxy = true, ToolBoundary opens cleanly, reports honest
@@ -770,7 +778,7 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
     );
 
     let report = boundary.status_report();
-    if !exempt {
+    if !is_workspace_loopback_exempt(&ws).unwrap() {
         assert_eq!(report.enforcement, SandboxEnforcementLevel::Partial);
         assert!(!report.network_isolated);
         assert_eq!(

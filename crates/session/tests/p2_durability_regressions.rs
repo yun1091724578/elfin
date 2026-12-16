@@ -487,6 +487,35 @@ fn checkpoint_only_commit_preserves_conversation_activity() {
 }
 
 #[test]
+fn same_size_and_timestamp_replacement_rejects_cached_instance() {
+    let dir = TempDir::new("same-stamp");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy());
+    let store = JsonlSessionStore::open(&cfg).unwrap();
+    let delta = || SessionAppend {
+        instance: Some(12345),
+        ..Default::default()
+    };
+    let version = store.append("old", 0, delta()).unwrap();
+    let path = dir.path().join(encode_session_filename("old"));
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let replaced = raw.replacen("12345", "54321", 1);
+    assert_ne!(replaced, raw);
+    std::fs::write(&path, &replaced).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert!(matches!(
+        store.append("old", version, delta()),
+        Err(SessionStoreError::Busy(_))
+    ));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), replaced);
+}
+
+#[test]
 fn legacy_load_pins_instance_across_reopen_and_rejects_stale_append() {
     let dir = TempDir::new("legacy-instance");
     let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned());

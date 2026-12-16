@@ -3,6 +3,19 @@ use elfin_ir::{
     wildcard_match, SensitivePathMatchKind, SensitivePathPolicy,
 };
 
+#[test]
+fn normalization_consumes_nested_whitespace_and_preserves_sensitive_denials() {
+    let policy = SensitivePathPolicy::default();
+    for path in [".env", ".git/config", "repo/.netrc"] {
+        let raw = format!("{path}\r{}", "\\\\\n\\\\\0\r".repeat(128));
+        let norm = normalize_lexical_path(&raw);
+        assert_eq!(norm, path);
+        assert_eq!(normalize_lexical_path(&norm), norm);
+        assert!(policy.is_sensitive(&raw));
+    }
+    assert_eq!(normalize_lexical_path("a\t/b"), "a\t/b");
+}
+
 struct Rng(u64);
 
 impl Rng {

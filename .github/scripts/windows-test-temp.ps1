@@ -1,18 +1,16 @@
-# Hosted runners are elevated. Give just the runner user a normal workspace
-# ACL independent of Administrators membership. Elfin still grants and revokes
-# the per-workspace AppContainer SID and applies its own protected paths.
+# Use a short, private directory under the runner profile. An inherited explicit
+# medium integrity label prevents low-integrity AppContainer writes.
 $ErrorActionPreference = 'Stop'
-$base = Join-Path $env:RUNNER_TEMP ("elfin-" + [guid]::NewGuid().ToString("N"))
-$dir = New-Item -ItemType Directory -Path $base
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-icacls.exe $dir.FullName /grant "*${sid}:(OI)(CI)M"
-if ($LASTEXITCODE -ne 0) { throw "Cannot prepare runner user ACL" }
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    icacls.exe $dir.FullName /setintegritylevel "(OI)(CI)M"
-    if ($LASTEXITCODE -ne 0) { throw "Cannot prepare test directory integrity level" }
-}
-$temp = New-Item -ItemType Directory -Path (Join-Path $base 'Temp')
+$base = Join-Path $env:LOCALAPPDATA ("e-" + [guid]::NewGuid().ToString("N").Substring(0,12))
+$temp = New-Item -ItemType Directory -Path (Join-Path $base 'Temp') -Force
 icacls.exe $temp.FullName
 @("TEMP=$($temp.FullName)", "TMP=$($temp.FullName)", "LOCALAPPDATA=$base") |
     Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+
+# Prevent Git's Unix hard-link utility from shadowing the MSVC linker.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+$bin = "$vs\VC\Tools\MSVC$version\bin\Hostx64\x64"
+if (!(Test-Path "$bin\link.exe")) { throw "Missing MSVC linker" }
+$bin | Out-File -LiteralPath $env:GITHUB_PATH -Encoding utf8 -Append

@@ -18,8 +18,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
-        with:
-          toolchain: nightly
+      - run: rustup toolchain install nightly --profile minimal
       - run: cargo install cargo-fuzz --version 0.12.0 --locked
       - run: cargo +nightly fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=60

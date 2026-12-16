@@ -42,6 +42,27 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use vacuum::{try_vacuum_and_commit, VacuumRequest};
 
+// A replacement can preserve both length and timestamps. Check the generation
+// under the session lock before trusting a cache hit. Fall back to the full
+// reader for oversized, missing or malformed headers.
+fn header_matches(path: &Path, id: &str, expected: Option<u64>) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    if BufReader::new(file.take(4096))
+        .read_line(&mut line)
+        .is_err()
+        || !line.ends_with('\n')
+    {
+        return false;
+    }
+    matches!(serde_json::from_str::<codec::JournalLine>(&line),
+        Ok(codec::JournalLine::Header { instance, session_id, v })
+            if session_id == id && instance == expected && v == JSONL_SCHEMA_VERSION)
+}
+
 struct ExistingJournalState {
     version: u64,
     valid_prefix_bytes: usize,
@@ -303,7 +324,11 @@ impl JsonlSessionStore {
             }
             Some(meta) => {
                 let fp = FileFingerprint::from_meta(&meta);
-                if let Some(cached) = self.meta_cache.get_matching(session_id, &fp) {
+                if let Some(cached) = self
+                    .meta_cache
+                    .get_matching(session_id, &fp)
+                    .filter(|c| header_matches(&path, session_id, c.instance))
+                {
                     Some(ExistingJournalState {
                         version: cached.version,
                         valid_prefix_bytes: cached.valid_prefix_bytes,

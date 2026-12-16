@@ -1183,7 +1183,9 @@ fn unix_inplace_sandbox_blocks_secrets_outside_io_and_network() {
     let sandbox =
         match InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(fixture.workspace.clone())) {
             Ok(s) => Arc::new(s),
-            Err(err) if err.is_unsupported_host() => {
+            Err(err)
+                if err.is_unsupported_host() && std::env::var_os("GITHUB_ACTIONS").is_none() =>
+            {
                 // Host lacks bwrap/userns or sandbox-exec in restricted CI container.
                 return;
             }

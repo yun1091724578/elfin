@@ -202,6 +202,16 @@ fn normalize_lexical_path_once(raw: &str) -> String {
         }
     }
 
+    // Dropping a separator can expose another whitespace-only component.
+    // Consume the whole tail in one walk, leaving interior whitespace intact.
+    while let Some(last) = stack.last_mut() {
+        *last = last.trim_end();
+        if !last.is_empty() {
+            break;
+        }
+        stack.pop();
+    }
+
     if let Some(drv) = drive {
         if stack.is_empty() {
             if is_abs {
@@ -234,14 +244,15 @@ fn normalize_lexical_path_once(raw: &str) -> String {
 /// [`SensitivePathPolicy`] (or `.to_ascii_lowercase()`) for case-insensitive security matching.
 pub fn normalize_lexical_path(raw: &str) -> String {
     let mut cur = normalize_lexical_path_once(raw);
-    for _ in 0..8 {
+    // The first pass converts separators and drive roots. Later changes
+    // only remove newly exposed prefixes, whitespace or dot components.
+    loop {
         let next = normalize_lexical_path_once(&cur);
         if next == cur {
-            break;
+            return cur;
         }
         cur = next;
     }
-    cur
 }
 
 /// Returns `true` if `component` resolves to a Windows reserved DOS device name (`CON`, `PRN`,

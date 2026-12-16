@@ -24,10 +24,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let cfg = SessionPluginConfig {
-        data_dir: dir.to_string_lossy().into_owned(),
-        ..SessionPluginConfig::default()
-    };
+    let cfg = SessionPluginConfig::new(dir.to_string_lossy());
     if let Ok(store) = JsonlSessionStore::open(&cfg) {
         let _ = store.repair("fuzz");
         let _ = store.load("fuzz");
