@@ -4,21 +4,9 @@ use corin::core::{
 };
 use corin::ErrorPayload;
 use elfin_cli::{
-    editor::PromptOutcome, CliPlugin, CliService, PermissionMode, ProviderConfigUpdater,
-    ShellToggleFn, TerminalApprovalProvider, TerminalIo, CLI_SERVICE_KEY,
+    editor::PromptOutcome, CliPlugin, CliService, PermissionMode, ShellToggleFn,
+    TerminalApprovalProvider, TerminalIo, CLI_SERVICE_KEY,
 };
-
-fn provider_updater(fiber: Arc<corin::core::Fiber>) -> Option<ProviderConfigUpdater> {
-    let f: ProviderConfigUpdater = Arc::new(move |cfg| {
-        let fiber = Arc::clone(&fiber);
-        Box::pin(async move {
-            let raw = serde_json::to_value(&cfg)
-                .map_err(|e| format!("serialize provider config: {e}"))?;
-            fiber.update(raw).await.map_err(|e| e.to_string())
-        })
-    });
-    Some(f)
-}
 
 fn shell_toggle_for(fiber: Arc<corin::core::Fiber>) -> Option<ShellToggleFn> {
     let f: ShellToggleFn = Arc::new(move || {
@@ -470,11 +458,10 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
 
     let app = App::new();
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(transport));
+    let mut initial = mock_provider_cfg();
+    initial["ca_cert_path"] = json!("host-transport.pem");
     let provider_fiber = app
-        .plugin(
-            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-            mock_provider_cfg(),
-        )
+        .plugin(Arc::clone(&provider_plugin) as Arc<dyn Plugin>, initial)
         .await
         .unwrap();
     app.plugin(
@@ -486,7 +473,9 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(provider_fiber)),
+                .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(
+                    Arc::clone(&provider_fiber),
+                ))),
         ),
         json!({
             "mode": "tui",
@@ -503,6 +492,10 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     let cli = CliService::of(&app.root).unwrap();
     let code = cli.run_interactive(false).await;
     assert_eq!(code, 0);
+    assert_eq!(
+        provider_fiber.config()["ca_cert_path"],
+        "host-transport.pem"
+    );
 
     let out = io.out.lock().unwrap().clone();
     assert!(
@@ -1007,7 +1000,9 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
                 .with_runtime_api_key(Some("sk-cli-only".to_string()))
-                .with_provider_config_updater(provider_updater(provider_fiber)),
+                .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(
+                    provider_fiber,
+                ))),
         ),
         json!({
             "mode": "cli",
@@ -1083,7 +1078,9 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(provider_fiber)),
+                .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(
+                    provider_fiber,
+                ))),
         ),
         json!({
             "mode": "cli",
@@ -1241,7 +1238,9 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(provider_fiber)),
+                .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(
+                    provider_fiber,
+                ))),
         ),
         json!({
             "mode": "cli",
@@ -1322,7 +1321,9 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(provider_fiber))
+                .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(
+                    provider_fiber,
+                )))
                 .with_shell_toggle(shell_toggle_for(tools_fiber)),
         ),
         json!({

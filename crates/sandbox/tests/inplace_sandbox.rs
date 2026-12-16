@@ -1207,6 +1207,16 @@ fn unix_inplace_sandbox_blocks_secrets_outside_io_and_network() {
     );
     assert!(inside_write.status.success(), "{:?}", inside_write.stderr);
 
+    let outside_read = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            &format!("cat '{}'", fixture.outside_secret.display()),
+        ),
+    );
+    assert!(!outside_read.status.success());
+    assert!(!outside_read.stdout.contains("TOP_SECRET_OUTSIDE_WORKSPACE"));
+
     let outside_write = run_via_shell_boundary(
         &sandbox,
         &mut build_cmd(

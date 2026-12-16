@@ -2,23 +2,31 @@
 //! first-prompt previews, and concise recent-conversation recaps upon resuming/switching.
 
 use elfin_ir::{ContentBlock, Message, SessionListResponse, SessionSummary, UserContent};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
+// Keep the counter independent of clock changes and of the process seed.
+// Mixing a fresh timestamp into each counter can cancel adjacent increments.
+fn session_suffix() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static SEED: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| RandomState::new().hash_one(std::process::id()));
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{:016x}-{seq:x}", *SEED)
+}
 
-/// Generate a fresh, collision-resistant, human-readable session ID (`s-YYYYMMDD-HHMMSS-XXXX`)
-/// using pure-Rust UTC civil date math (zero external crates).
+/// Create a readable UTC timestamp followed by a unique session suffix.
 pub fn generate_fresh_session_id() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let total_secs = now.as_secs();
     let (year, month, day, hour, min, sec) = unix_secs_to_utc_ymdhms(total_secs);
-    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mix =
-        ((now.subsec_micros()) ^ (std::process::id().wrapping_mul(0x9E37_79B9)) ^ seq) & 0xFFFF;
-    format!("s-{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}-{mix:04x}")
+    format!(
+        "s-{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}-{}",
+        session_suffix()
+    )
 }
 
 /// Generate a clean fork session ID derived from `source_id`.
@@ -36,13 +44,7 @@ pub fn generate_fork_session_id(source_id: &str) -> String {
         .collect();
     let prefix = slug.trim_matches('-');
     let base = if prefix.is_empty() { "session" } else { prefix };
-    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    let micros = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_micros())
-        .unwrap_or(0);
-    let suffix = (micros ^ std::process::id() ^ seq) & 0xFFFF;
-    format!("{base}-fork-{suffix:04x}")
+    format!("{base}-fork-{}", session_suffix())
 }
 
 /// Convert Unix epoch seconds to `(year, month, day, hour, minute, second)` in UTC
@@ -266,6 +268,15 @@ mod tests {
 
         let fork = generate_fork_session_id("default");
         assert!(fork.starts_with("default-fork-"));
+    }
+
+    #[test]
+    fn rapid_session_and_fork_creation_does_not_reuse_ids() {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..4096 {
+            assert!(ids.insert(generate_fresh_session_id()));
+            assert!(ids.insert(generate_fork_session_id("source")));
+        }
     }
 
     #[test]

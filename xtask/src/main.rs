@@ -22,7 +22,7 @@ Commands:
   lock-check   Run only the Cargo.lock Windows-GNU hygiene guard
   fmt          cargo fmt --all -- --check
   doc          RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --locked
-  test         cargo test --workspace --locked (with CORIN_TEST_BLOCK_EXTERNAL_EGRESS=1)
+  test         cargo test --workspace --locked --no-fail-fast (with CORIN_TEST_BLOCK_EXTERNAL_EGRESS=1)
   eval         cargo run --locked --offline -p elfin-eval -- [args]
   clippy       cargo clippy --workspace --all-targets --locked -- -D warnings
   ci           fmt + arch + doc + test + clippy
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
         "lock-check" => lock_check(),
         "fmt" => run(&["fmt", "--all", "--", "--check"], false),
         "doc" => run_doc(),
-        "test" => run(&["test", "--workspace", "--locked"], true),
+        "test" => run(&["test", "--workspace", "--locked", "--no-fail-fast"], true),
         "eval" => {
             let mut eval_args: Vec<String> = vec![
                 "run".to_string(),
@@ -96,7 +96,7 @@ fn ci() -> i32 {
         || run(&["fmt", "--all", "--", "--check"], false),
         || arch_check(Vec::new()),
         run_doc,
-        || run(&["test", "--workspace", "--locked"], true),
+        || run(&["test", "--workspace", "--locked", "--no-fail-fast"], true),
         || {
             run(
                 &[

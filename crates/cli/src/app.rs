@@ -214,6 +214,27 @@ async fn resolve_workspace_trust(
     }
 }
 
+/// Apply only the fields owned by /settings. Keep the mounted transport's
+/// certificate and other host options, even when the environment has changed.
+pub fn provider_settings_updater(fiber: Arc<corin::core::Fiber>) -> ProviderConfigUpdater {
+    Arc::new(move |cfg| {
+        let fiber = Arc::clone(&fiber);
+        Box::pin(async move {
+            let mut raw = fiber.config();
+            let next = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+            for key in ["providers", "models", "default_model"] {
+                raw[key] = next[key].clone();
+            }
+            fiber
+                .try_update_volatile(&raw)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "provider settings require a restart".to_string())?;
+            Ok(())
+        })
+    })
+}
+
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
     bootstrap_app_with_cancel(args, io, CancelToken::new()).await
 }
@@ -303,14 +324,7 @@ async fn bootstrap_app_inner(
         )
         .await
         .map_err(|e| format!("mount provider@1: {e}"))?;
-    let provider_config_updater: Option<ProviderConfigUpdater> = Some(Arc::new(move |cfg| {
-        let fiber = Arc::clone(&provider_fiber);
-        Box::pin(async move {
-            let raw = serde_json::to_value(&cfg)
-                .map_err(|e| format!("serialize provider config: {e}"))?;
-            fiber.update(raw).await.map_err(|e| e.to_string())
-        })
-    }));
+    let provider_config_updater = Some(provider_settings_updater(provider_fiber));
 
     let canonical_workspace: Option<PathBuf> = match args.workspace.clone() {
         Some(ws) => {
