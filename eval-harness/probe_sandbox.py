@@ -39,12 +39,18 @@ def check(exe, base, server, fixture):
            "--permission-mode", "bypass", "-p", "local sandbox fixture"]
     server.watch = None
     server.requests = []
+    # A failed redirection to NUL is not evidence of a denied file read.
+    # Check the same redirection on readable input and require both output files.
+    assert (root / "identity").stat().st_size > 0
     server.steps = [("write_file", {"path": "proof.txt", "content": "inside"}),
-                    ("shell", {"command": "type ..\\identity >NUL 2>&1 || echo inherited>child.txt"})]
+                    ("shell", {"command": "type proof.txt >inside-check.txt && "
+                                          "(type ..\\identity >outside-check.txt || echo inherited>child.txt)"})]
     server.read_count = len(server.steps)
     result = run(*cmd)
     assert len(server.requests) == 3, result.stdout[-900:]
     assert (work / "proof.txt").read_text() == "inside", result.stdout[-900:]
+    assert (work / "inside-check.txt").read_bytes() == b"inside"
+    assert (work / "outside-check.txt").read_bytes() == b""
     assert (work / "child.txt").exists(), (result.stdout[-1500:],server.requests[-1]["messages"][-1])
     assert (work / "child.txt").read_text().strip() == "inherited", result.stdout[-900:]
     assert not (project / "proof.txt").exists()
