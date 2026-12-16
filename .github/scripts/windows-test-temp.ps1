@@ -19,14 +19,15 @@ Split-Path -Parent $bin | Out-File -LiteralPath $env:GITHUB_PATH -Encoding utf8 
 "LIB=$env:LIB" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
 
 # Windows Server runners omit the Windows 10/11 desktop ALL APPLICATION PACKAGES
-# (S-1-15-2-1) read/write ACE on \Device\Null, causing external Git and Cargo
-# subprocesses inside AppContainer to fail with ERROR_ACCESS_DENIED on NUL.
+# (S-1-15-2-1) ACEs on \Device\Null (RW) and \Device\MountPointManager (FX),
+# causing external Git and Cargo subprocesses inside AppContainer to fail with
+# ERROR_ACCESS_DENIED on NUL and GetFinalPathNameByHandleW(VOLUME_NAME_DOS).
 # Restore desktop parity on this ephemeral CI runner only (never in production).
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 
-public static class CiNullDeviceAcl {
+public static class CiDeviceAcl {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct TRUSTEE_W {
         public IntPtr pMultipleTrustee;
@@ -86,17 +87,17 @@ public static class CiNullDeviceAcl {
         try { return ToSddl(sd); } finally { LocalFree(sd); }
     }
 
-    public static string EnsureAllAppPackagesReadWrite() {
-        IntPtr hr = CreateFileW(@"\\.\NUL", 0x00020000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-        if (hr == new IntPtr(-1)) throw new Exception(@"CreateFileW(\\.\NUL, READ_CONTROL) failed: " + Marshal.GetLastWin32Error());
+    public static string EnsureAllAppPackagesAccess(string devicePath, uint mask) {
+        IntPtr hr = CreateFileW(devicePath, 0x00020000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (hr == new IntPtr(-1)) throw new Exception("CreateFileW(" + devicePath + ", READ_CONTROL) failed: " + Marshal.GetLastWin32Error());
         string before;
         try { before = ReadSddl(hr); } finally { CloseHandle(hr); }
         if (before.Contains(";;;AC)") || before.Contains(";;;S-1-15-2-1)")) {
             return "unchanged: " + before;
         }
 
-        IntPtr h = CreateFileW(@"\\.\NUL", 0x00060000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-        if (h == new IntPtr(-1)) throw new Exception(@"CreateFileW(\\.\NUL, WRITE_DAC) failed: " + Marshal.GetLastWin32Error());
+        IntPtr h = CreateFileW(devicePath, 0x00060000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) throw new Exception("CreateFileW(" + devicePath + ", WRITE_DAC) failed: " + Marshal.GetLastWin32Error());
         try {
             IntPtr o, g, dacl, sacl, sd;
             uint st = GetSecurityInfo(h, 1, 4, out o, out g, out dacl, out sacl, out sd);
@@ -107,11 +108,11 @@ public static class CiNullDeviceAcl {
                     throw new Exception("ConvertStringSidToSidW failed: " + Marshal.GetLastWin32Error());
                 try {
                     var ea = new EXPLICIT_ACCESS_W {
-                        grfAccessPermissions = 0x0012019f, // FILE_GENERIC_READ | FILE_GENERIC_WRITE
-                        grfAccessMode = 1,                 // GRANT_ACCESS
+                        grfAccessPermissions = mask,
+                        grfAccessMode = 1, // GRANT_ACCESS
                         grfInheritance = 0,
                         Trustee = new TRUSTEE_W {
-                            TrusteeForm = 0,               // TRUSTEE_IS_SID
+                            TrusteeForm = 0, // TRUSTEE_IS_SID
                             TrusteeType = 0,
                             ptstrName = sid
                         }
@@ -130,4 +131,5 @@ public static class CiNullDeviceAcl {
     }
 }
 "@
-Write-Host "NUL device DACL: $([CiNullDeviceAcl]::EnsureAllAppPackagesReadWrite())"
+Write-Host "NUL device DACL: $([CiDeviceAcl]::EnsureAllAppPackagesAccess('\\.\NUL', 0x0012019f))"
+Write-Host "MountPointManager DACL: $([CiDeviceAcl]::EnsureAllAppPackagesAccess('\\.\MountPointManager', 0x001200a0))"
