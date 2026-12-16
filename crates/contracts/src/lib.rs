@@ -10,12 +10,14 @@
 //! exclusively through governed, carrier-transparent Corin Clients.
 
 pub mod approval;
+pub mod config;
 pub mod context;
 pub mod engine;
 pub mod permission;
 pub mod provider;
 pub mod session;
 pub mod tools;
+pub mod web;
 
 pub use approval::{
     approval_cancelled_error, ApprovalContract, ApprovalContractClient, ApprovalContractService,
@@ -27,3 +29,4 @@ pub use permission::{PermissionContract, PermissionContractClient, PermissionCon
 pub use provider::{ProviderContract, ProviderContractClient, ProviderContractService};
 pub use session::{SessionContract, SessionContractClient, SessionContractService};
 pub use tools::{ToolsContract, ToolsContractClient, ToolsContractService};
+pub use web::{WebContract, WebContractClient, WebContractService};

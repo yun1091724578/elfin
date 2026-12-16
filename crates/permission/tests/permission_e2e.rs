@@ -11,7 +11,7 @@ use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec,
 };
 use elfin_permission::{
-    build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
+    interceptor::build_core_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
     PERMISSION_TOKEN_META_KEY,
 };
 use serde_json::json;
@@ -130,6 +130,7 @@ fn check_req(tool: &str, args: serde_json::Value, read_only: bool) -> Permission
         parallel_safe: read_only,
         annotations: ToolAnnotations::default(),
         consecutive_identical_calls: 0,
+        sandbox_escalation: None,
     }
 }
 
@@ -280,7 +281,7 @@ async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
 #[tokio::test]
 async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_use_tokens() {
     let app = App::new();
-    set_method_allow_list_for(&app, Some(build_default_method_allow_list()));
+    set_method_allow_list_for(&app, Some(build_core_method_allow_list()));
 
     let perm_plugin = Arc::new(PermissionPlugin::new());
     app.plugin(
@@ -1075,6 +1076,10 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
                 "L1 classifier must leave headroom for reasoning models, got {:?}",
                 req.options.max_tokens
             );
+            assert!(
+                req.options.disable_reasoning,
+                "L1 classifier must set disable_reasoning=true to avoid chain-of-thought tax on auxiliary verdicts"
+            );
             let prompt = format!("{:?}", req.context.messages);
             self.calls.lock().push(prompt);
             let reply = self.replies.lock().pop_front().unwrap_or_else(|| {
@@ -1202,7 +1207,7 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
     });
 
     let app = App::new();
-    set_method_allow_list_for(&app, Some(build_default_method_allow_list()));
+    set_method_allow_list_for(&app, Some(build_core_method_allow_list()));
     app.plugin(Arc::new(MockProviderPlugin(provider_svc)), json!({}))
         .await
         .expect("mount provider");
@@ -1351,6 +1356,153 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
     assert!(
         matches!(d_bypass_hard_deny, PermissionDecision::Deny { ref code, .. } if code == "permission.hard_deny"),
         "{d_bypass_hard_deny:?}"
+    );
+
+    app.close().await;
+}
+
+#[tokio::test]
+async fn unrelated_reload_preserves_selected_mode_and_removal_resets_explicit_mode() {
+    let app = corin::core::App::new();
+    let plugin = std::sync::Arc::new(elfin_permission::PermissionPlugin::new());
+    let fiber = app
+        .plugin(
+            plugin.clone(),
+            json!({"mode":"auto","doom_loop_threshold":4}),
+        )
+        .await
+        .unwrap();
+    let client = elfin_contracts::PermissionContractClient::new(&app.root);
+    client.set_mode(PermissionMode::AcceptEdits).await.unwrap();
+    fiber
+        .update(json!({"mode":"auto","doom_loop_threshold":5}))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_mode().await.unwrap(),
+        PermissionMode::AcceptEdits
+    );
+    assert_eq!(plugin.service().unwrap().config().doom_loop_threshold, 5);
+    fiber.update(json!({})).await.unwrap();
+    assert_eq!(client.get_mode().await.unwrap(), PermissionMode::Auto);
+    assert_eq!(
+        plugin.service().unwrap().config().doom_loop_threshold,
+        elfin_permission::PermissionPluginConfig::default().doom_loop_threshold
+    );
+    fiber.update(json!({"mode":"accept_edits"})).await.unwrap();
+    assert_eq!(
+        client.get_mode().await.unwrap(),
+        PermissionMode::AcceptEdits
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn auto_mode_web_search_fast_paths_benign_queries_and_escalates_suspicious_or_fetch() {
+    let app = App::new();
+    app.plugin(Arc::new(PermissionPlugin::new()), json!({ "mode": "auto" }))
+        .await
+        .expect("mount permission@1");
+    let client = PermissionContractClient::new(&app.root);
+
+    let builtin_open = ToolAnnotations {
+        source: Some("web".to_string()),
+        open_world: true,
+        destructive: false,
+        idempotent: true,
+    };
+    let make_req =
+        |tool: &str, args: serde_json::Value, ann: ToolAnnotations| PermissionCheckRequest {
+            session_id: "s-web".to_string(),
+            run_id: "r1".to_string(),
+            turn: 1,
+            tool_call_id: "tc1".to_string(),
+            tool_name: tool.to_string(),
+            arguments: args,
+            read_only: true,
+            parallel_safe: true,
+            annotations: ann,
+            consecutive_identical_calls: 0,
+            sandbox_escalation: None,
+        };
+
+    // 1. Benign short single-line built-in web_search fast-paths at L0 in Auto mode (even with no provider@1).
+    let ok = client
+        .evaluate(make_req(
+            "web_search",
+            json!({ "query": "Rust 1.98 release notes", "limit": 5 }),
+            builtin_open.clone(),
+        ))
+        .await
+        .expect("eval benign web_search");
+    assert!(
+        matches!(ok, PermissionDecision::Allow { rule_id: Some(ref r), .. } if r == "mode.auto.safe_web_search"),
+        "expected L0 safe_web_search allow, got {ok:?}"
+    );
+
+    // 2. Suspicious queries, web_fetch, and non-builtin open_world tools must NOT fast-path (fail closed without approval@1/provider@1).
+    for (tool, args, ann) in [
+        (
+            "web_fetch",
+            json!({ "url": "https://www.rust-lang.org/" }),
+            builtin_open.clone(),
+        ),
+        (
+            "web_search",
+            json!({ "query": "sk-proj-1234567890abcdef1234567890abcdef" }),
+            builtin_open.clone(),
+        ),
+        (
+            "web_search",
+            json!({ "query": "check C:\\Users\\alice\\.env secret" }),
+            builtin_open.clone(),
+        ),
+        (
+            "web_search",
+            json!({ "query": "line1\nline2" }),
+            builtin_open.clone(),
+        ),
+        (
+            "web_search",
+            json!({ "query": "deadbeef1234567890abcdef1234567890ab" }),
+            builtin_open.clone(),
+        ),
+        (
+            "web_search",
+            json!({ "query": "rust docs" }),
+            ToolAnnotations {
+                source: Some("mcp:ext".to_string()),
+                open_world: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let dec = client
+            .evaluate(make_req(tool, args.clone(), ann))
+            .await
+            .expect("eval escalated web call");
+        assert!(
+            matches!(dec, PermissionDecision::Deny { .. }),
+            "expected escalation/fail-closed for {tool} {args}, got {dec:?}"
+        );
+    }
+
+    // 3. In AcceptEdits mode, even a benign web_search must NOT L0-allow (requires approval@1).
+    client
+        .set_mode(PermissionMode::AcceptEdits)
+        .await
+        .expect("set AcceptEdits");
+    let dec_ae = client
+        .evaluate(make_req(
+            "web_search",
+            json!({ "query": "Rust 1.98 release notes" }),
+            builtin_open,
+        ))
+        .await
+        .expect("eval AcceptEdits web_search");
+    assert!(
+        matches!(dec_ae, PermissionDecision::Deny { .. }),
+        "AcceptEdits must not L0-allow web_search: {dec_ae:?}"
     );
 
     app.close().await;

@@ -571,6 +571,9 @@ pub struct SessionListResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest: Option<String>,
     pub session_ids: Vec<String>,
+    /// Recency-sorted session summaries (newest first). Backward-compatible default empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summaries: Vec<crate::SessionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

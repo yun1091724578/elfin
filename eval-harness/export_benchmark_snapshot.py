@@ -2,7 +2,7 @@
 
 Raw `eval-out/` directories stay gitignored because they contain large event traces and local
 workspace paths. This tool distills a raw DeepSWE report into a concise, diffable SSOT JSON under
-`docs/benchmarks/` so every metric cited in `README.md` can be audited directly from Git.
+`docs/benchmarks/` so reviewers can compare published snapshots in Git.
 """
 
 from __future__ import annotations

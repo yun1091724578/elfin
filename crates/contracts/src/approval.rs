@@ -2,6 +2,28 @@ use corin::core::{BoxFuture, CancelToken};
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{ApprovalRequest, ApprovalResponse, PermissionMode, PermissionRule};
 
+/// Native metadata tied to the same Fiber generation as approval@1.
+/// Legacy RPC names remain on v1 even when the implementation has no rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalRuleStorage {
+    Stateless,
+    Session,
+}
+
+impl ApprovalRuleStorage {
+    pub const KEY: &'static str = "approval.rule_storage@1";
+
+    pub fn provide<T: ApprovalContract + 'static>(
+        self,
+        ctx: &corin::core::Ctx,
+        service: std::sync::Arc<T>,
+    ) -> corin::core::Result<()> {
+        ApprovalContractService::provide(ctx, service)?;
+        ctx.provide(Self::KEY, corin::core::Dyn::new(self))?;
+        Ok(())
+    }
+}
+
 /// Decision returned by an [`ApprovalProvider`] for side-effecting tool calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -135,6 +157,7 @@ mod tests {
             current_mode: Some(PermissionMode::Auto),
             risk_reason: None,
             switchable_modes: vec![PermissionMode::AcceptEdits],
+            sandbox_escalation: None,
         }
     }
 

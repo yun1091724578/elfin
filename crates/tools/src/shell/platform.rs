@@ -18,6 +18,11 @@ const ORPHAN_TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
 pub(crate) const MAX_SHELL_STDIN_BYTES: usize = 256 * 1024;
 
+// Leave time to drain output and return a final frame before the RPC/worker deadline.
+pub(super) fn wait_budget_ms(request_ms: u64) -> u64 {
+    request_ms.saturating_sub((request_ms / 10).clamp(50, 1_500))
+}
+
 pub(crate) struct TempOutputFiles {
     pub(crate) stdout_path: PathBuf,
     pub(crate) stderr_path: PathBuf,
@@ -414,11 +419,30 @@ fn apply_shell_env(
     cfg: &ToolsPluginConfig,
     extra_env: &BTreeMap<String, String>,
 ) {
-    crate::config::apply_shell_filtered_env(
-        cmd,
-        cfg.shell_inherit_all_env,
-        &cfg.shell_env_allowlist,
-    );
+    if cfg.host_full_access && !cfg.shell_inherit_all_env {
+        let mut expanded = cfg.shell_env_allowlist.clone();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            if !expanded.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                expanded.push(key.to_string());
+            }
+        }
+        crate::config::apply_shell_filtered_env(cmd, false, &expanded);
+    } else {
+        crate::config::apply_shell_filtered_env(
+            cmd,
+            cfg.shell_inherit_all_env,
+            &cfg.shell_env_allowlist,
+        );
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

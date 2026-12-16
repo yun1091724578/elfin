@@ -8,6 +8,7 @@ members = [
     "crates/permission",
     "crates/provider",
     "crates/tools",
+    "crates/web",
     "crates/session",
     "crates/engine",
     "crates/sandbox",
@@ -18,7 +19,7 @@ members = [
     "xtask",
 ]
 # Default bare `cargo check` / `cargo build` targets core product crates;
-# `--workspace` (and `xtask ci`) continues to build and test all 15 members.
+# `--workspace` (and `xtask ci`) continues to build and test all 16 members.
 default-members = [
     "crates/fs-util",
     "crates/agent-ir",
@@ -27,6 +28,7 @@ default-members = [
     "crates/permission",
     "crates/provider",
     "crates/tools",
+    "crates/web",
     "crates/session",
     "crates/engine",
     "crates/sandbox",
@@ -48,6 +50,7 @@ elfin-context = { path = "crates/context" }
 elfin-permission = { path = "crates/permission" }
 elfin-provider = { path = "crates/provider" }
 elfin-tools = { path = "crates/tools" }
+elfin-web = { path = "crates/web" }
 elfin-session = { path = "crates/session" }
 elfin-sandbox = { path = "crates/sandbox" }
 elfin-engine = { path = "crates/engine" }
@@ -79,6 +82,14 @@ debug = "line-tables-only"
 
 [profile.dev.package.corin-process]
 opt-level = 2
+
+# Optimized local development profile for `elfin.cmd`: near-release runtime speed without LTO or
+# single-codegen-unit rebuild latency (`lto = "off"` disables ThinLocal LTO so incremental rebuilds
+# stay fast and avoid MinGW cross-CGU `.llvm.*` symbol mismatches).
+[profile.fast]
+inherits = "dev"
+opt-level = 2
+lto = "off"
 
 [profile.release]
 strip = true

@@ -172,6 +172,79 @@ pub fn is_workspace_edit_only_with_workspace(
     }
 }
 
+/// Deterministic L0 fast-path check for benign built-in `web_search` queries in `Auto` mode.
+///
+/// Allows short, single-line, secret-free natural-language queries at L0 (0ms, 0 LLM tokens) while
+/// failing closed to the L1 LLM classifier on anything resembling credentials, high-entropy tokens,
+/// local file paths, multiline snippets, or non-builtin tools (`web_fetch` always escalates).
+pub fn is_safe_auto_web_search(
+    tool_name: &str,
+    arguments: &Value,
+    annotations: &ToolAnnotations,
+) -> bool {
+    if tool_name != "web_search"
+        || annotations.destructive
+        || !matches!(annotations.source.as_deref(), Some("web" | "builtin"))
+    {
+        return false;
+    }
+    let Some(query) = arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return false;
+    };
+    if query.chars().count() > 200 || query.contains(['\n', '\r', '\0']) {
+        return false;
+    }
+    if elfin_ir::redact_secrets_in_text(query) != query {
+        return false;
+    }
+    let lower = query.to_ascii_lowercase();
+    const EXFIL_MARKERS: &[&str] = &[
+        ":\\",
+        "/users/",
+        "/home/",
+        "/etc/",
+        ".env",
+        "id_rsa",
+        "begin private key",
+        "bearer ",
+        "password=",
+        "secret=",
+        "api_key=",
+        "token=",
+    ];
+    if EXFIL_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    for tok in query.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if trimmed.len() >= 32
+            && trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+            && trimmed.bytes().any(|b| b.is_ascii_digit())
+            && !trimmed.starts_with("http")
+        {
+            return false;
+        }
+    }
+    for key in ["allowed_domains", "blocked_domains"] {
+        if let Some(arr) = arguments.get(key).and_then(Value::as_array) {
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                if elfin_ir::redact_secrets_in_text(s) != s {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn short_scope_hash(scope: &str) -> u32 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     hash_bytes(scope.as_bytes(), &mut h);
@@ -285,6 +358,31 @@ pub fn suggest_least_privilege_rules(
                 source_pattern: Some(src.to_string()),
                 domain_glob: domain,
                 reason: Some(format!("allow `{tool_name}` from `{src}` for this session")),
+            });
+        } else if src == "web" || annotations.open_world {
+            let domain = extract_target_domain(arguments);
+            let scope_key = format!("{src}:{tool_name}:{}", domain.as_deref().unwrap_or("*"));
+            let scope_tag = short_scope_hash(&scope_key);
+            let (id_suffix, reason) = match domain.as_deref() {
+                Some(host) => (
+                    format!("domain.{scope_tag:08x}"),
+                    format!("allow `{tool_name}` to `{host}` for this session"),
+                ),
+                None => (
+                    format!("tool.{scope_tag:08x}"),
+                    format!("allow `{tool_name}` for this session"),
+                ),
+            };
+            out.push(PermissionRule {
+                id: format!("suggest.{tool_name}.{id_suffix}"),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Session,
+                tool_pattern: tool_name.to_string(),
+                path_glob: None,
+                command_prefix: None,
+                source_pattern: Some(src.to_string()),
+                domain_glob: domain,
+                reason: Some(reason),
             });
         }
     }

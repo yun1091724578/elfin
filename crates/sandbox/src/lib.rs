@@ -315,6 +315,35 @@ impl ToolBoundary {
         }
     }
 
+    /// Dynamically register an additional writable directory for in-place sandboxes (no-op for
+    /// offline or unconfined boundaries).
+    pub fn ensure_extra_write_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+        match &self.backend {
+            BoundaryBackend::InPlace(sbx) => sbx.ensure_extra_write_dir(dir),
+            BoundaryBackend::DeferredInPlace(sbx) => sbx.ensure_extra_write_dir(dir),
+            BoundaryBackend::Offline { .. } | BoundaryBackend::Unconfined => Ok(false),
+        }
+    }
+
+    /// Force lazy OS setup before acknowledging a live access transition.
+    /// Call on the blocking pool. Ordinary startup stays lazy.
+    pub fn confirm_ready(&self) -> std::io::Result<()> {
+        if let BoundaryBackend::DeferredInPlace(sbx) = &self.backend {
+            sbx.ensure_ready()?;
+        }
+        Ok(())
+    }
+
+    /// Only local, deferred launchers can be rematerialized with new directory grants.
+    pub fn reset_session_dirs(&self, reads: &[String], writes: &[String]) -> std::io::Result<()> {
+        match &self.backend {
+            BoundaryBackend::DeferredInPlace(sbx) => sbx.reset_session_dirs(reads, writes),
+            _ => Err(std::io::Error::other(
+                "fixed sandbox requires a restart to change roots",
+            )),
+        }
+    }
+
     /// Snapshot runtime counters from the attached [`HostEgressProxy`], if active.
     pub fn proxy_stats(&self) -> Option<ProxyStatsSnapshot> {
         self.proxy.as_ref().map(|p| p.stats())
@@ -533,6 +562,8 @@ fn configure_inplace_remote(
     policy: corin_process::SandboxPolicy,
     allow_worker_or_dir: impl FnOnce(&Path),
 ) {
+    // Stage and handshake the isolated worker during mount, before the first run's budget.
+    config.eager_start = true;
     config.active_process_limit = sbx_cfg.active_process_limit;
     config.job_memory_limit_bytes = sbx_cfg.memory_limit_bytes;
     config.sandbox_deny_privilege_escalation = policy.deny_privilege_escalation;

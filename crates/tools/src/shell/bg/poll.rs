@@ -2,7 +2,7 @@
 
 use super::super::platform::{
     decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams, read_bounded_file_from,
-    read_delta_chunk_with_eof, temp_files_total_bytes,
+    read_delta_chunk_with_eof, temp_files_total_bytes, wait_budget_ms,
 };
 use super::state::{session_key, split_dual_stream_budget, BackgroundProcessRegistry};
 use crate::config::ToolsPluginConfig;
@@ -40,7 +40,7 @@ pub(crate) fn proc_poll_spec() -> ToolSpec {
                 },
                 "wait_for_exit": {
                     "type": "boolean",
-                    "description": "If true, block until the process exits or `wait_ms` elapses instead of waking on incremental progress output. Use for background tests/builds instead of spinning `proc_poll` or running `shell` sleep."
+                    "description": "If true, block until the process exits or `wait_ms` elapses instead of waking on incremental progress output. May return running earlier to fit the caller deadline. Continue with the same proc_id."
                 },
                 "max_output_bytes": {
                     "type": "integer",
@@ -69,6 +69,20 @@ struct ProcPollArgs {
     wait_for_exit: bool,
     #[serde(default, alias = "max_bytes")]
     max_output_bytes: Option<usize>,
+}
+
+impl ProcPollArgs {
+    fn wait_budget(&self, timeout_ms: Option<u64>) -> Duration {
+        let requested = if self.wait_for_exit {
+            self.wait_ms
+                .unwrap_or(DEFAULT_WAIT_FOR_EXIT_MS)
+                .min(MAX_WAIT_FOR_EXIT_MS)
+        } else {
+            self.wait_ms.unwrap_or(0).min(MAX_POLL_WAIT_MS)
+        };
+        let wait_ms = timeout_ms.map_or(requested, |ms| requested.min(wait_budget_ms(ms)));
+        Duration::from_millis(wait_ms)
+    }
 }
 
 struct PollSnapshot {
@@ -197,6 +211,7 @@ pub(crate) async fn exec_proc_poll(
     registry: &Arc<BackgroundProcessRegistry>,
     session_id: Option<&str>,
     args: Value,
+    timeout_ms: Option<u64>,
     cancel: &CancelToken,
 ) -> ToolExecOutcome {
     if !cfg.enable_shell {
@@ -213,20 +228,12 @@ pub(crate) async fn exec_proc_poll(
         }
     };
     let sess = session_key(session_id);
-    let wait_ms = if parsed.wait_for_exit {
-        parsed
-            .wait_ms
-            .unwrap_or(DEFAULT_WAIT_FOR_EXIT_MS)
-            .min(MAX_WAIT_FOR_EXIT_MS)
-    } else {
-        parsed.wait_ms.unwrap_or(0).min(MAX_POLL_WAIT_MS)
-    };
+    let deadline = Instant::now() + parsed.wait_budget(timeout_ms);
     let max_bytes = parsed
         .max_output_bytes
         .unwrap_or(cfg.max_shell_output_bytes)
         .clamp(1, cfg.max_shell_output_bytes);
     let max_disk_bytes = disk_safety_cap_bytes(cfg.max_shell_output_bytes);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
 
     loop {
         if cancel.is_cancelled() {
@@ -422,5 +429,31 @@ pub(crate) async fn exec_proc_poll(
             }
             _ = tokio::time::sleep(step) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_poll_modes_leave_time_to_return_without_extending_a_shorter_wait() {
+        let mut args = ProcPollArgs {
+            proc_id: "proc_1".into(),
+            wait_ms: Some(60_000),
+            wait_for_exit: true,
+            max_output_bytes: None,
+        };
+        assert_eq!(args.wait_budget(None).as_millis(), 60_000);
+        assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 58_500);
+        assert_eq!(args.wait_budget(Some(59_999)).as_millis(), 58_499);
+        args.wait_ms = None;
+        assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 30_000);
+        args.wait_for_exit = false;
+        assert_eq!(args.wait_budget(Some(60_000)), Duration::ZERO);
+        args.wait_ms = Some(15_000);
+        assert_eq!(args.wait_budget(None).as_millis(), 10_000);
+        assert_eq!(args.wait_budget(Some(1_000)).as_millis(), 900);
+        assert_eq!(args.wait_budget(Some(20)), Duration::ZERO);
     }
 }

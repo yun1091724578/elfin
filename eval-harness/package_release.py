@@ -12,13 +12,22 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = {"elfin.exe", "elfin-tools-worker.exe"}
+PACKAGE_FILES = (
+    "LICENSE-MIT", "LICENSE-APACHE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+    "docs/assets/elfin-logo-banner.jpg", "docs/cli-reference.md", "docs/release.md",
+    "docs/sandbox-guide.md", "docs/architecture.md",
+    "docs/adr/0002-agent-loop-evolution.md", "docs/adr/0003-tools-process-isolation.md",
+    "docs/adr/0004-context-plugin-extraction.md", "docs/adr/0005-permission-plugin.md",
+    "docs/adr/0006-sandbox-architecture.md", "docs/adr/0007-web-plugin.md",
+)
 
 
 def source_revision():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
-    if git("status", "--porcelain"):
+    # A developer's status.showUntrackedFiles setting must not hide missing source files.
+    if git("status", "--porcelain", "--untracked-files=normal"):
         raise SystemExit("Release packaging requires a clean checkout")
     return git("rev-parse", "HEAD")
 
@@ -77,7 +86,7 @@ def main():
     revision = source_revision()
     files = build(args.cargo)
     version = subprocess.check_output([files["elfin.exe"], "--version"], text=True).strip().split()[-1]
-    for name in ("LICENSE-MIT", "LICENSE-APACHE", "README.md"):
+    for name in PACKAGE_FILES:
         files[name] = ROOT / name
     manifest = {"version": version, "commit": revision,
                 "sha256": {name: sha(path) for name, path in files.items()}}

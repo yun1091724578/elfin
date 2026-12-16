@@ -538,6 +538,9 @@ async fn r3_p1_host_close_reaps_worker_and_detached_grandchildren() {
     );
 }
 
+#[path = "support/staged_worker.rs"]
+mod staged_worker;
+
 /// Build a deterministic scripted fake worker where each element of `stages` is emitted on stdout
 /// after waiting for one host stdin line (except stage 0, which is emitted immediately on startup).
 fn fake_staged_worker(
@@ -546,34 +549,13 @@ fn fake_staged_worker(
     stages: &[Vec<String>],
     sleep_secs: u32,
 ) -> (String, Vec<String>) {
-    let mut parts = Vec::new();
     for (idx, lines) in stages.iter().enumerate() {
         let name = format!("{prefix}_{idx}.jsonl");
         let mut body = lines.join("\n");
         body.push('\n');
         std::fs::write(ws.path().join(&name), body).unwrap();
-        if idx > 0 {
-            if cfg!(windows) {
-                parts.push("set /p _in=".to_string());
-            } else {
-                parts.push("read _in".to_string());
-            }
-        }
-        if cfg!(windows) {
-            parts.push(format!("type {name}"));
-        } else {
-            parts.push(format!("cat {name}"));
-        }
     }
-    if sleep_secs > 0 {
-        if cfg!(windows) {
-            parts.push(format!("ping -n {} 127.0.0.1 >nul", sleep_secs + 1));
-        } else {
-            parts.push(format!("sleep {sleep_secs}"));
-        }
-    }
-    let sep = if cfg!(windows) { " && " } else { "; " };
-    fake_shell_worker(&parts.join(sep))
+    staged_worker::command(prefix, stages.len(), false, sleep_secs)
 }
 
 #[tokio::test]
@@ -602,8 +584,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                     "workspace_root": ws.path_str(),
                     "worker_path": bin,
                     "worker_args": args,
-                    "eager_start": true,
-                    "handshake_timeout_ms": 2000
+                    "eager_start": true
                 }),
             )
             .await;
@@ -642,8 +623,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                 "workspace_root": ws.path_str(),
                 "worker_path": bin,
                 "worker_args": args,
-                "max_frame_bytes": 1024,
-                "handshake_timeout_ms": 2000
+                "max_frame_bytes": 1024
             }),
         )
         .await
@@ -689,7 +669,6 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                 "worker_args": args,
                 "enable_shell": true,
                 "eager_start": true,
-                "handshake_timeout_ms": 2000,
                 "heartbeat_interval_ms": 80,
                 "heartbeat_timeout_ms": 150
             }),
@@ -859,7 +838,6 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
                 "worker_args": args,
                 "enable_shell": true,
                 "eager_start": true,
-                "handshake_timeout_ms": 2000,
                 "heartbeat_interval_ms": 5000,
                 "heartbeat_timeout_ms": 5000
             }),
@@ -920,7 +898,6 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
                 "worker_args": args,
                 "enable_shell": true,
                 "eager_start": true,
-                "handshake_timeout_ms": 2000,
                 "heartbeat_interval_ms": 80,
                 "heartbeat_timeout_ms": 150
             }),
@@ -1150,8 +1127,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
                 "worker_path": bin,
                 "worker_args": args,
                 "enable_shell": true,
-                "eager_start": false,
-                "handshake_timeout_ms": 2000
+                "eager_start": false
             }),
         )
         .await

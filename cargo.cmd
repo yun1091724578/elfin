@@ -53,7 +53,32 @@ if defined CORIN_TOOLCHAIN (
 ) else (
   for /f "usebackq delims=" %%i in (`rustc.exe --print sysroot 2^>nul`) do set "CORIN_SYSROOT=%%i"
 )
-if exist "%CORIN_SYSROOT%\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\dlltool.exe" set "PATH=%CORIN_SYSROOT%\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained;%PATH%"
+set "CORIN_LLVM_BIN=%CORIN_SYSROOT%\lib\rustlib\x86_64-pc-windows-gnu\bin"
+if exist "%CORIN_LLVM_BIN%\self-contained\dlltool.exe" (
+  call :gnu_dlltool
+  if errorlevel 1 exit /b 1
+)
 cargo.exe %*
 set "CORIN_EXIT_CODE=%ERRORLEVEL%"
 endlocal & exit /b %CORIN_EXIT_CODE%
+
+:gnu_dlltool
+rem Rust's GNU dlltool requires an external assembler. The Rust llvm-tools
+rem component ships a multicall llvm-ar which also runs as dlltool.
+if not exist "%CORIN_LLVM_BIN%\llvm-ar.exe" (
+  where.exe as.exe >nul 2>&1
+  if errorlevel 1 (
+    echo Windows GNU needs Rust LLVM tools. Run rustup component add llvm-tools --toolchain 1.98.1-x86_64-pc-windows-gnu 1>&2
+    exit /b 1
+  )
+  set "PATH=%CORIN_LLVM_BIN%\self-contained;%PATH%"
+  exit /b 0
+)
+for %%T in ("%CORIN_SYSROOT%") do set "CORIN_DLLTOOL_DIR=%CORIN_CACHE_BASE%\llvm-tools\%%~nxT"
+if not exist "%CORIN_DLLTOOL_DIR%" mkdir "%CORIN_DLLTOOL_DIR%"
+if not exist "%CORIN_DLLTOOL_DIR%\dlltool.exe" (
+  copy /b "%CORIN_LLVM_BIN%\llvm-ar.exe" "%CORIN_DLLTOOL_DIR%\dlltool.exe" >nul
+  if errorlevel 1 exit /b 1
+)
+set "PATH=%CORIN_DLLTOOL_DIR%;%PATH%"
+exit /b 0

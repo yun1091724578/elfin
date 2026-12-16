@@ -45,6 +45,7 @@ struct WarmupState {
     phase: WarmupPhase,
     shutdown_requested: bool,
     pending_extra_read_dirs: Vec<PathBuf>,
+    pending_extra_write_dirs: Vec<PathBuf>,
 }
 
 struct OpeningGuard<'a> {
@@ -111,6 +112,7 @@ impl DeferredInPlaceSandbox {
                     phase: WarmupPhase::Idle,
                     shutdown_requested: false,
                     pending_extra_read_dirs: Vec::new(),
+                    pending_extra_write_dirs: Vec::new(),
                 }),
                 ready_cv: SyncCondvar::new(),
                 opener: Box::new(InPlaceWorkspaceSandbox::open),
@@ -127,6 +129,7 @@ impl DeferredInPlaceSandbox {
                     phase: WarmupPhase::Ready(sbx),
                     shutdown_requested: false,
                     pending_extra_read_dirs: Vec::new(),
+                    pending_extra_write_dirs: Vec::new(),
                 }),
                 ready_cv: SyncCondvar::new(),
                 opener: Box::new(InPlaceWorkspaceSandbox::open),
@@ -151,6 +154,7 @@ impl DeferredInPlaceSandbox {
                 phase: WarmupPhase::Idle,
                 shutdown_requested: false,
                 pending_extra_read_dirs: Vec::new(),
+                pending_extra_write_dirs: Vec::new(),
             }),
             ready_cv: SyncCondvar::new(),
             opener,
@@ -197,6 +201,12 @@ impl DeferredInPlaceSandbox {
                             cfg.extra_read_dirs.push(dir);
                         }
                     }
+                    let extra_writes = std::mem::take(&mut guard.pending_extra_write_dirs);
+                    for dir in extra_writes {
+                        if !cfg.extra_write_dirs.contains(&dir) {
+                            cfg.extra_write_dirs.push(dir);
+                        }
+                    }
                     drop(guard);
 
                     let mut opening_guard = OpeningGuard {
@@ -222,11 +232,15 @@ impl DeferredInPlaceSandbox {
                     match open_res {
                         Ok(sbx) => {
                             let late_dirs = std::mem::take(&mut guard.pending_extra_read_dirs);
+                            let late_writes = std::mem::take(&mut guard.pending_extra_write_dirs);
                             guard.phase = WarmupPhase::Ready(Arc::clone(&sbx));
                             self.ready_cv.notify_all();
                             drop(guard);
                             for dir in late_dirs {
                                 let _ = sbx.ensure_extra_read_dir(&dir);
+                            }
+                            for dir in late_writes {
+                                let _ = sbx.ensure_extra_write_dir(&dir);
                             }
                             return Ok(sbx);
                         }
@@ -263,12 +277,14 @@ impl DeferredInPlaceSandbox {
                 WarmupPhase::Idle | WarmupPhase::Failed(_) => {
                     guard.phase = WarmupPhase::Closed;
                     guard.pending_extra_read_dirs.clear();
+                    guard.pending_extra_write_dirs.clear();
                     self.ready_cv.notify_all();
                     return;
                 }
                 WarmupPhase::Ready(_) => {
                     let prev = std::mem::replace(&mut guard.phase, WarmupPhase::Closed);
                     guard.pending_extra_read_dirs.clear();
+                    guard.pending_extra_write_dirs.clear();
                     self.ready_cv.notify_all();
                     drop(guard);
                     drop(prev);
@@ -314,9 +330,62 @@ impl DeferredInPlaceSandbox {
         }
     }
 
+    /// Dynamically register an additional writable directory. When still `Idle`, queues the path
+    /// so it is applied atomically when the OS sandbox opens; when `Ready`, forwards directly.
+    pub fn ensure_extra_write_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+        let mut guard = self.state.lock();
+        loop {
+            match &guard.phase {
+                WarmupPhase::Idle => {
+                    let candidate = dir.to_path_buf();
+                    if !guard.pending_extra_write_dirs.contains(&candidate) {
+                        guard.pending_extra_write_dirs.push(candidate);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                WarmupPhase::Opening => {
+                    guard = self.ready_cv.wait(guard);
+                }
+                WarmupPhase::Ready(sbx) => {
+                    let sbx = Arc::clone(sbx);
+                    drop(guard);
+                    return sbx.ensure_extra_write_dir(dir);
+                }
+                WarmupPhase::Failed(msg) => {
+                    return Err(SandboxError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("in-place OS sandbox initialization failed (fail-closed): {msg}"),
+                    )));
+                }
+                WarmupPhase::Closed => return Ok(false),
+            }
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn allow_worker(&self, worker: &Path) -> io::Result<()> {
         self.ensure_ready()?.allow_worker(worker)
+    }
+
+    /// Discard per-session directory grants. Drop the materialized OS boundary before a
+    /// subsequent launch can reopen it, including pending grants made before first launch.
+    pub(crate) fn reset_session_dirs(&self, reads: &[String], writes: &[String]) -> io::Result<()> {
+        let mut guard = self.state.lock();
+        let idle = match &guard.phase {
+            WarmupPhase::Ready(sbx) => Arc::strong_count(sbx) == 1,
+            WarmupPhase::Opening | WarmupPhase::Closed => false,
+            _ => true,
+        };
+        if !idle || guard.shutdown_requested {
+            return Err(io::Error::other(
+                "cannot reset directory grants while sandbox is in use",
+            ));
+        }
+        guard.pending_extra_read_dirs = reads.iter().map(PathBuf::from).collect();
+        guard.pending_extra_write_dirs = writes.iter().map(PathBuf::from).collect();
+        guard.phase = WarmupPhase::Idle;
+        Ok(())
     }
 
     pub fn workspace_root(&self) -> &Path {

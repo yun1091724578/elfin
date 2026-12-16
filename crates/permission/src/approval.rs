@@ -9,8 +9,7 @@
 use corin::core::{BoxFuture, Config, Ctx, Plugin};
 use corin::{CallContext, ErrorPayload};
 use elfin_contracts::{
-    approval_cancelled_error, ApprovalContract, ApprovalContractService, ApprovalDecision,
-    ApprovalProvider,
+    approval_cancelled_error, ApprovalContract, ApprovalDecision, ApprovalProvider,
 };
 use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
 use std::sync::Arc;
@@ -151,14 +150,16 @@ impl Plugin for ApprovalPlugin {
     }
 
     fn provision(&self) -> Vec<String> {
-        vec![APPROVAL_SERVICE_KEY.to_string()]
+        vec![
+            APPROVAL_SERVICE_KEY.to_string(),
+            elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
+        ]
     }
 
     fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
         let svc = Arc::clone(&self.service);
         Box::pin(async move {
-            ApprovalContractService::provide(&ctx, svc)?;
-            Ok(())
+            elfin_contracts::approval::ApprovalRuleStorage::Stateless.provide(&ctx, svc)
         })
     }
 }
@@ -189,6 +190,7 @@ mod tests {
             current_mode: Some(PermissionMode::Auto),
             risk_reason: None,
             switchable_modes: vec![PermissionMode::AcceptEdits],
+            sandbox_escalation: None,
         }
     }
 

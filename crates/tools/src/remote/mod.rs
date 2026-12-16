@@ -361,8 +361,9 @@ pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
 /// Host-side proxy exposing the exact `"tools@1"` service contract over a supervised T3 worker
 /// subprocess (`engine@1` sees zero wire difference vs in-process [`crate::ToolsService`]).
 pub struct RemoteToolsService {
-    config: Arc<RwLock<ToolsPluginConfig>>,
+    config: RwLock<ToolsPluginConfig>,
     config_update_lock: Mutex<()>,
+    access_update: tokio::sync::Mutex<()>,
     supervisor: Arc<WorkerSupervisor>,
     host_ctx: Option<Ctx>,
 }
@@ -372,50 +373,111 @@ impl RemoteToolsService {
         self.config.read().clone()
     }
 
-    /// Hot-update the worker's `ToolsPluginConfig` via a live `Configure` frame (no restart).
-    /// Even if pushing to an already-dying worker fails, the validated config is retained as the
-    /// supervisor's latest configuration for the next worker generation.
+    /// Publish the desired config only after Corin has accepted it. A synchronous
+    /// Configure is a queue acknowledgement, not a worker-side execution receipt.
     pub fn apply_tools_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
-        self.update_tools_config_inner(move |_| Ok(next))
+        let _guard = self.config_update_lock.lock();
+        let _access = self
+            .access_update
+            .try_lock()
+            .map_err(|_| ToolsError::Config("worker permission transition in progress".into()))?;
+        self.commit_config(next)
     }
 
-    /// Atomically read-modify-validate-commit `ToolsPluginConfig` and push a live `Configure`
-    /// frame under `config_update_lock`, preventing lost updates on concurrent `apply_volatile`.
     pub fn update_tools_config<F>(&self, mutate: F) -> corin::core::Result<()>
     where
         F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
         let _guard = self.config_update_lock.lock();
+        let _access = self
+            .access_update
+            .try_lock()
+            .map_err(|_| ToolsError::Config("worker permission transition in progress".into()))?;
         let mut next = self.config();
         mutate(&mut next)?;
-        validate_config(&next).map_err(|issues| -> corin::core::Error {
-            Box::new(ToolsError::Config(issues.join("; ")))
-        })?;
-        let next_val = serde_json::to_value(&next).map_err(|e| -> corin::core::Error {
-            Box::new(ToolsError::Protocol(format!(
-                "failed to serialize tools config: {e}"
-            )))
-        })?;
-        *self.config.write() = next;
-        self.supervisor
-            .reconfigure(next_val)
-            .map_err(|e| -> corin::core::Error { Box::new(ToolsError::Io(e.message)) })
+        // The access controller already obtained a Configure receipt before the
+        // Fiber publishes its volatile values. Never enqueue a second Configure.
+        if next != self.config() {
+            self.commit_config(next)?;
+        }
+        Ok(())
     }
 
-    fn update_tools_config_inner<F>(&self, build_next: F) -> ToolsResult<()>
-    where
-        F: FnOnce(&ToolsPluginConfig) -> ToolsResult<ToolsPluginConfig>,
-    {
-        let _guard = self.config_update_lock.lock();
-        let current = self.config();
-        let next = build_next(&current)?;
-        validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
-        let next_val = serde_json::to_value(&next)
-            .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))?;
-        *self.config.write() = next;
+    /// Apply the access fields to a live worker before publishing the matching
+    /// Fiber configuration. The owner must restore the previous values on *any*
+    /// failure, including transport failures with an unknown outcome.
+    pub async fn configure_access(
+        &self,
+        enable_write: bool,
+        enable_shell: bool,
+        host_full_access: bool,
+    ) -> ToolsResult<u32> {
+        // Synchronous Fiber updates serialize with each other. They must never
+        // block the runtime thread waiting for an in-flight worker receipt.
+        let _guard = self.access_update.lock().await;
+        let mut next = self.config();
+        next.enable_write = enable_write;
+        next.enable_shell = enable_shell;
+        next.host_full_access = host_full_access;
+        validate_config(&next).map_err(|e| ToolsError::Config(e.join("; ")))?;
+        let raw = serde_json::to_value(&next).map_err(|e| ToolsError::Protocol(e.to_string()))?;
+        let cancel = corin::core::CancelToken::new();
+        // Corin 1.4 caches desired configuration without a receipt for idle
+        // supervisors. Require the same ready process on both sides of the RPC.
         self.supervisor
-            .reconfigure(next_val)
-            .map_err(|e| ToolsError::Io(e.message))
+            .ensure_ready(&cancel)
+            .await
+            .map_err(|e| ToolsError::Io(e.message))?;
+        let pid = self
+            .worker_pid()
+            .ok_or_else(|| ToolsError::Io("worker not ready".into()))?;
+        self.supervisor
+            .reconfigure_async(raw, &cancel)
+            .await
+            .map_err(|e| ToolsError::Io(e.message))?;
+        // A closing worker may still have a PID while its request channel
+        // is already closed. ensure_ready also checks that channel.
+        self.supervisor
+            .ensure_ready(&cancel)
+            .await
+            .map_err(|e| ToolsError::Io(e.message))?;
+        if self.worker_pid() != Some(pid) {
+            return Err(ToolsError::Io("worker changed during Configure".into()));
+        }
+        *self.config.write() = next;
+        Ok(pid)
+    }
+
+    // Both callers serialize the entire read/modify/publish operation.
+    fn commit_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
+        let mut current = self.config.write();
+        if next.workspace_root != current.workspace_root {
+            return Err(ToolsError::Config(
+                "workspace_root is immutable at runtime".into(),
+            ));
+        }
+        validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
+        let encode = |cfg: &ToolsPluginConfig| {
+            serde_json::to_value(cfg)
+                .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))
+        };
+        if let Err(err) = self.supervisor.reconfigure(encode(&next)?) {
+            // Only a broken writer retains the candidate for restart in Corin
+            // 1.4. Capacity, protocol and draining errors leave it untouched.
+            if err.category == "transport" {
+                self.supervisor
+                    .reconfigure(encode(&current)?)
+                    .map_err(|rollback| {
+                        ToolsError::Io(format!(
+                            "{}; restoring worker config failed: {}",
+                            err.message, rollback.message
+                        ))
+                    })?;
+            }
+            return Err(ToolsError::Io(err.message));
+        }
+        *current = next;
+        Ok(())
     }
 
     pub fn worker_pid(&self) -> Option<u32> {
@@ -688,7 +750,7 @@ impl Plugin for RemoteToolsPlugin {
                 issues: vec![format!("config schema error: {e}")],
             })?;
         validate_remote_config(&parsed).map_err(|issues| ValidationError { issues })?;
-        Ok(raw)
+        elfin_contracts::config::resolved(&parsed)
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
@@ -770,16 +832,22 @@ pub(crate) async fn build_remote_tools_service(
     supervisor.attach_to_fiber(ctx)?;
 
     if parsed.eager_start {
-        let cancel = ctx.generation_cancel_token();
-        supervisor
-            .ensure_ready(&cancel)
-            .await
-            .map_err(|e| e.to_corin_error())?;
+        // The handshake timeout alone does not bound OS sandbox preparation.
+        let cancel = ctx.generation_cancel_token().child();
+        match tokio::time::timeout(Duration::from_secs(120), supervisor.ensure_ready(&cancel)).await
+        {
+            Ok(result) => result.map_err(|e| e.to_corin_error())?,
+            Err(_) => {
+                cancel.cancel();
+                return Err("tools worker startup timed out after 120s".into());
+            }
+        }
     }
 
     Ok(Arc::new(RemoteToolsService {
-        config: Arc::new(RwLock::new(tools_cfg)),
+        config: RwLock::new(tools_cfg),
         config_update_lock: Mutex::new(()),
+        access_update: tokio::sync::Mutex::new(()),
         supervisor,
         host_ctx: None,
     }))

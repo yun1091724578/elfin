@@ -31,6 +31,7 @@ fn check_req(
         parallel_safe: read_only,
         annotations,
         consecutive_identical_calls: 0,
+        sandbox_escalation: None,
     }
 }
 

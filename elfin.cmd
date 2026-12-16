@@ -10,7 +10,7 @@ if not defined CORIN_CACHE_BASE (
 if not defined CARGO_HOME set "CARGO_HOME=%CORIN_CACHE_BASE%\cargo-home"
 if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%CORIN_CACHE_BASE%\elfin-target"
 
-set "ELFIN_PROFILE=dev"
+set "ELFIN_PROFILE=fast"
 if defined ELFIN_BUILD_PROFILE set "ELFIN_PROFILE=%ELFIN_BUILD_PROFILE%"
 
 set "ELFIN_CARGO_PROFILE_ARGS="

@@ -1,14 +1,19 @@
 //! Pure-safe (zero-`unsafe`) Windows NTFS ACL Write-Ahead Log (WAL) planning, rollback, and
 //! manifest teardown orchestration layered cleanly above `windows_acl`, `acl_lease`, and `policy`.
 
-use super::acl_lease::{ordered_teardown_targets, AclManifestEntry, WorkspaceAclLeaseStore};
+use super::acl_lease::{
+    ordered_teardown_targets, AclManifestEntry, WorkspaceAclLease, WorkspaceAclLeaseStore,
+};
 use super::config::InPlaceSandboxConfig;
 use super::policy::{
     inspect_workspace_git, is_drive_or_fs_root, is_sensitive_or_home_secret, is_user_home_root,
     is_windows_system_root, workspace_identity_hex, SensitivePathScanner, SensitiveTarget,
-    SensitiveTargetKind, WorkspaceGitKind,
+    SensitiveTargetKind, ToolchainDiscovery, WorkspaceGitKind,
 };
-use super::windows_acl::{self, AclMutation, DIR_INHERIT_FLAGS, TOOLCHAIN_RX_MASK};
+use super::windows_acl::{
+    self, AclMutation, DIR_INHERIT_FLAGS, TOOLCHAIN_RX_MASK, WORKSPACE_RWX_MASK,
+};
+use crate::error::SandboxError;
 use corin_process::{SandboxCapabilities, SandboxPolicy};
 use elfin_fs::{strip_verbatim_prefix, user_home_dir};
 use elfin_ir::{
@@ -282,6 +287,192 @@ pub(crate) fn apply_selected_toolchain_rx_aces(
             rollback.record(dir.clone());
         }
     }
+}
+
+/// Filter validated explicit writable `extra_write_dirs` that require an RWX ACE before WAL write.
+pub(crate) fn select_extra_write_rwx_targets(
+    dirs: &[PathBuf],
+    sid: PSID,
+    policy: &SensitivePathPolicy,
+) -> Vec<PathBuf> {
+    let home = user_home_dir();
+    let mut selected = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir()
+            || is_drive_or_fs_root(dir)
+            || is_user_home_root(dir, home.as_deref())
+            || is_windows_system_root(dir)
+            || is_sensitive_or_home_secret(dir, home.as_deref(), policy)
+        {
+            continue;
+        }
+        if !windows_acl::path_needs_allow_ace(dir, sid, WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        selected.push(dir.clone());
+    }
+    selected
+}
+
+pub(crate) fn apply_selected_extra_write_rwx_aces(
+    dirs: &[PathBuf],
+    sid: PSID,
+    rollback: &mut AclRollbackGuard,
+) -> io::Result<()> {
+    for dir in dirs {
+        if windows_acl::ensure_allow_ace(dir, sid, WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS)? {
+            rollback.record(dir.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Dynamically register a validated non-sensitive extra directory (`RX` or `RWX`) in the WAL and
+/// apply its NTFS Allow ACE for `sid`, returning `(canonical_dir, modified)`.
+pub(crate) fn ensure_extra_dir_acl(
+    canonical_workspace: &Path,
+    dir: &Path,
+    writable: bool,
+    sid: PSID,
+    extra_deny_paths: &[String],
+    acl_lease: Option<&WorkspaceAclLease>,
+) -> Result<Option<(PathBuf, bool)>, SandboxError> {
+    let home = user_home_dir();
+    let safe = ToolchainDiscovery::sanitize_extra_read_dirs(
+        canonical_workspace,
+        &[dir.to_path_buf()],
+        extra_deny_paths,
+        home.as_deref(),
+        true,
+    );
+    let Some(canon) = safe.into_iter().next() else {
+        return Ok(None);
+    };
+    let mask = if writable {
+        WORKSPACE_RWX_MASK
+    } else {
+        TOOLCHAIN_RX_MASK
+    };
+    if !windows_acl::path_needs_allow_ace(&canon, sid, mask, DIR_INHERIT_FLAGS)? {
+        return Ok(Some((canon, false)));
+    }
+    let modified = if let Some(lease) = acl_lease {
+        lease.with_coord_lock(|coord| {
+            if !windows_acl::path_needs_allow_ace(&canon, sid, mask, DIR_INHERIT_FLAGS)? {
+                return Ok(false);
+            }
+            lease.merge_manifest_with_coord(&[(canon.clone(), false)], coord)?;
+            windows_acl::ensure_allow_ace(&canon, sid, mask, DIR_INHERIT_FLAGS)
+        })?
+    } else {
+        windows_acl::ensure_allow_ace(&canon, sid, mask, DIR_INHERIT_FLAGS)?
+    };
+    Ok(Some((canon, modified)))
+}
+
+/// Sanitize and select explicit `--sandbox-read-dir` RX targets and `--sandbox-write-dir` RWX
+/// targets before Phase 2 WAL recording.
+pub(crate) fn plan_explicit_extra_dirs(
+    canonical_workspace: &Path,
+    config: &InPlaceSandboxConfig,
+    sid: PSID,
+    policy: &SensitivePathPolicy,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let home = user_home_dir();
+    let explicit_read_targets = if !config.extra_read_dirs.is_empty() {
+        let reads = ToolchainDiscovery::sanitize_extra_read_dirs(
+            canonical_workspace,
+            &config.extra_read_dirs,
+            &config.extra_deny_paths,
+            home.as_deref(),
+            true,
+        );
+        select_toolchain_rx_targets(&reads, sid, policy)
+    } else {
+        Vec::new()
+    };
+    let sanitized_extra_writes = if !config.extra_write_dirs.is_empty() {
+        ToolchainDiscovery::sanitize_extra_read_dirs(
+            canonical_workspace,
+            &config.extra_write_dirs,
+            &config.extra_deny_paths,
+            home.as_deref(),
+            true,
+        )
+    } else {
+        Vec::new()
+    };
+    let explicit_write_targets =
+        select_extra_write_rwx_targets(&sanitized_extra_writes, sid, policy);
+    (
+        explicit_read_targets,
+        sanitized_extra_writes,
+        explicit_write_targets,
+    )
+}
+
+/// Phase 2 + Phase 3 inputs for initial workspace AppContainer ACL WAL + mutation.
+pub(crate) struct InitialWorkspaceAclPlan<'a> {
+    pub ws_id: &'a str,
+    pub canonical_workspace: &'a Path,
+    pub sid: PSID,
+    pub pending_git: Option<&'a (PathBuf, bool, bool)>,
+    pub pending_denies: &'a [(PathBuf, bool, bool)],
+    pub explicit_read_targets: &'a [PathBuf],
+    pub explicit_write_targets: &'a [PathBuf],
+}
+
+/// Phase 2 (WAL durability) + Phase 3 (safe-ordered NTFS mutation with rollback guard).
+/// Returns an uncommitted [`AclRollbackGuard`] so the caller can complete post-ACL setup
+/// (such as private temp dir creation) before committing.
+pub(crate) fn apply_initial_workspace_acls(
+    lease_store: &WorkspaceAclLeaseStore,
+    coord_lock: &elfin_fs::FileLockGuard,
+    plan: &InitialWorkspaceAclPlan<'_>,
+) -> Result<AclRollbackGuard, SandboxError> {
+    let mut wal_entries: Vec<(PathBuf, bool)> = Vec::with_capacity(
+        1 + usize::from(plan.pending_git.is_some())
+            + plan.pending_denies.len()
+            + plan.explicit_read_targets.len()
+            + plan.explicit_write_targets.len(),
+    );
+    wal_entries.push((plan.canonical_workspace.to_path_buf(), false));
+    if let Some((git_path, _, added_prot)) = plan.pending_git {
+        wal_entries.push((git_path.clone(), *added_prot));
+    }
+    for (path, _, added_prot) in plan.pending_denies {
+        wal_entries.push((path.clone(), *added_prot));
+    }
+    for dir in plan
+        .explicit_read_targets
+        .iter()
+        .chain(plan.explicit_write_targets.iter())
+    {
+        wal_entries.push((dir.clone(), false));
+    }
+    lease_store.merge_manifest(
+        plan.ws_id,
+        plan.canonical_workspace,
+        &wal_entries,
+        coord_lock,
+    )?;
+
+    let mut rollback = AclRollbackGuard::new(plan.sid);
+    apply_pending_deny_targets(plan.pending_denies, plan.sid, &mut rollback)?;
+    apply_pending_git_carveout(plan.pending_git, plan.sid, &mut rollback)?;
+    if windows_acl::ensure_allow_ace(
+        plan.canonical_workspace,
+        plan.sid,
+        WORKSPACE_RWX_MASK,
+        DIR_INHERIT_FLAGS,
+    )? {
+        rollback.record(plan.canonical_workspace.to_path_buf());
+    }
+    apply_selected_toolchain_rx_aces(plan.explicit_read_targets, plan.sid, &mut rollback);
+    apply_selected_extra_write_rwx_aces(plan.explicit_write_targets, plan.sid, &mut rollback)?;
+    Ok(rollback)
 }
 
 fn normalize_windows_path_for_prefix(path: &Path) -> String {
@@ -629,5 +820,85 @@ mod tests {
                 "mask={mask:#08b}: retry teardown failed to converge: {retry_failed:?}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_acl_fast_path_skips_idempotent_git_and_deny_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "elfin_acl_fastpath_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let git_dir = dir.join(".git");
+        let hooks_dir = git_dir.join("hooks");
+        let env_file = dir.join(".env");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::write(&env_file, "SECRET=1\n").unwrap();
+
+        let profile = windows_acl::workspace_profile_name(&dir).unwrap();
+        let sid = windows_acl::ensure_appcontainer_profile(&profile).unwrap();
+        let psid = sid.as_psid();
+
+        assert!(
+            windows_acl::ensure_deny_ace(&hooks_dir, psid, true)
+                .unwrap()
+                .modified
+        );
+        assert!(
+            windows_acl::ensure_deny_ace(&env_file, psid, false)
+                .unwrap()
+                .modified
+        );
+        assert!(
+            windows_acl::ensure_readonly_carveout_ace(&git_dir, psid)
+                .unwrap()
+                .modified
+        );
+        assert!(windows_acl::ensure_allow_ace(
+            &dir,
+            psid,
+            windows_acl::WORKSPACE_RWX_MASK,
+            DIR_INHERIT_FLAGS
+        )
+        .unwrap());
+
+        // Second pass MUST hit the O(1) fast-path skip for every target (dir & file deny, .git RO, root allow).
+        assert!(
+            !windows_acl::path_needs_readonly_carveout(&git_dir, psid, true).unwrap(),
+            ".git RO carve-out must hit O(1) fast-path skip"
+        );
+        assert!(
+            !windows_acl::ensure_readonly_carveout_ace(&git_dir, psid)
+                .unwrap()
+                .modified
+        );
+        assert!(
+            !windows_acl::path_needs_deny_ace(&hooks_dir, psid, true).unwrap(),
+            "directory Deny ACE must hit O(1) fast-path skip"
+        );
+        assert!(
+            !windows_acl::path_needs_deny_ace(&env_file, psid, false).unwrap(),
+            "file Deny ACE must hit O(1) fast-path skip"
+        );
+        assert!(
+            !windows_acl::path_needs_allow_ace(
+                &dir,
+                psid,
+                windows_acl::WORKSPACE_RWX_MASK,
+                DIR_INHERIT_FLAGS
+            )
+            .unwrap(),
+            "workspace root Allow ACE must hit O(1) fast-path skip"
+        );
+
+        let _ = windows_acl::revoke_sid_aces(&dir, psid);
+        let _ = windows_acl::revoke_sid_aces_with_protection(&git_dir, psid, true);
+        let _ = windows_acl::revoke_sid_aces_with_protection(&hooks_dir, psid, true);
+        let _ = windows_acl::revoke_sid_aces_with_protection(&env_file, psid, true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

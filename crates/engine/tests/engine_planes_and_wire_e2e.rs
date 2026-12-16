@@ -37,6 +37,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
             TOOLS_SERVICE_KEY.to_string(),
             elfin_engine::SESSION_SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
+            elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             elfin_ir::PERMISSION_SERVICE_KEY.to_string(),
             elfin_engine::CONTEXT_SERVICE_KEY.to_string(),
         ],

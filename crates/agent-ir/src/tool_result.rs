@@ -5,6 +5,7 @@
 //! while allowing frontends (CLI/TUI, Web UI, IDE plugins, eval harnesses) to render rich diffs,
 //! search summaries, and command statuses without regex-parsing human prose.
 
+use crate::sandbox_types::SandboxBlockInfo;
 use crate::types::{CheckObservation, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -124,6 +125,23 @@ impl ToolExecutionOutput {
         }
     }
 
+    pub fn sandbox_blocked(&self) -> Option<SandboxBlockInfo> {
+        let value = self.metadata.as_ref()?.get("sandbox_blocked")?;
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    pub fn set_sandbox_blocked(&mut self, info: SandboxBlockInfo) {
+        let serialized = serde_json::json!(info);
+        match self.metadata.as_mut().and_then(Value::as_object_mut) {
+            Some(fields) => {
+                fields.insert("sandbox_blocked".into(), serialized);
+            }
+            None => {
+                self.metadata = Some(serde_json::json!({ "sandbox_blocked": serialized }));
+            }
+        }
+    }
+
     pub fn new(content: Vec<UserContent>, is_error: bool) -> Self {
         Self {
             content,
@@ -188,6 +206,10 @@ pub struct DeliverySnapshot {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 /// A diagnostic in captured text, independent of process status. Absence
@@ -350,6 +372,30 @@ pub enum ToolResultDetails {
         total_bytes: usize,
         #[serde(default)]
         truncated: bool,
+    },
+    WebSearch {
+        provider: String,
+        query: String,
+        hits: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        filtered_out: usize,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        results: Vec<crate::web::WebSearchResultRef>,
+    },
+    WebFetch {
+        url: String,
+        final_url: String,
+        status: u16,
+        content_type: String,
+        bytes: usize,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        cache_hit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect_to: Option<String>,
     },
 }
 

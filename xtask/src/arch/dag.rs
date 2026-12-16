@@ -265,14 +265,11 @@ fn detect_cycle(
 }
 
 // ============================================================================
-// 4. Cargo.lock Hygiene Guard (`windows-sys < 0.61`)
+// 4. Windows GNU lockfile compatibility
 //
-// Sunset criteria & review trigger:
-// - Why: `windows-sys >= 0.61` relies on `raw-dylib` import stubs incompatible with
-//   self-contained Windows GNU linking (no external MinGW required).
-// - Sunset: remove this guard once Rust's `x86_64-pc-windows-gnu` self-contained import
-//   libraries support `windows-sys >= 0.61`, or the project drops Windows GNU support.
-// - Review trigger: re-evaluate on every `rust-toolchain.toml` channel upgrade.
+// windows-sys 0.61+ needs raw-dylib import libraries. Qualify individual
+// versions with the Windows GNU CI job, which links both binaries using
+// cargo.cmd and the pinned Rust toolchain's llvm-tools component.
 // ============================================================================
 
 pub fn check_lockfile(lock_path: &Path) -> Vec<String> {
@@ -306,7 +303,7 @@ pub(crate) fn check_lockfile_str(text: &str) -> Vec<String> {
             }
             if n == "windows-sys" && is_forbidden_windows_sys_version(&v) {
                 violations.push(format!(
-                    "Cargo.lock 禁止引入 `windows-sys {v}`（0.61+ 的 raw-dylib 会破坏 Windows GNU 自包含链接）；请保持 reqwest/tokio/mio 锁在 windows-sys <= 0.59"
+                    "Cargo.lock 中的 `windows-sys {v}` 尚未验证 Windows GNU 链接，请先用 cargo.cmd 构建 CLI 和 Worker 并核对导入库兼容性"
                 ));
             }
         } else {
@@ -358,5 +355,5 @@ fn is_forbidden_windows_sys_version(version: &str) -> bool {
     let Some(minor) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
         return false;
     };
-    (major == 0 && minor >= 61) || major >= 1
+    ((major == 0 && minor >= 61) || major >= 1) && version != "0.61.2"
 }

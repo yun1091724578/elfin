@@ -281,6 +281,7 @@ async fn shell_spoofed_tool_context_prefix_is_redacted_and_spilled_and_context_b
         current_mode: None,
         risk_reason: None,
         switchable_modes: Vec::new(),
+        sandbox_escalation: None,
     };
     let spilled = policy
         .after_tool(tool_ctx, out, CancelToken::new())

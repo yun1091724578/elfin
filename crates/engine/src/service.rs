@@ -7,8 +7,8 @@ use crate::error::{EngineError, EngineErrorExt, EngineResult};
 use crate::policy::EnginePolicies;
 use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
 use crate::session::{
-    AcquireRunParams, AtomicRunIdGenerator, Clock, ForkSessionParams, InMemorySessionStore,
-    RunIdGenerator, SessionCoordinator, SessionStore, StoreCallCtx, SystemClock,
+    AcquireRunParams, AtomicRunIdGenerator, Clock, ForkSessionParams, RunIdGenerator,
+    SessionCoordinator, SessionStore, StoreCallCtx, SystemClock,
 };
 pub use crate::stream_bridge::EngineEventStream;
 use crate::stream_bridge::{drive_engine_contract_stream, EngineStreamDropGuard};
@@ -64,7 +64,7 @@ pub struct EngineService {
 }
 
 impl EngineService {
-    /// Create an [`EngineService`] bound to `ctx` with default in-memory session storage,
+    /// Create an [`EngineService`] bound to `ctx` with the configured session backend,
     /// system clock, and atomic `run-{n}` ID generator.
     pub fn with_ctx(ctx: &Ctx, config: EnginePluginConfig) -> EngineResult<Self> {
         if let Err(issues) = validate_config(&config) {
@@ -73,7 +73,7 @@ impl EngineService {
                 issues.join("; ")
             )));
         }
-        let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+        let store = crate::session::resolve_session_store(ctx, &config)?;
         Self::with_dependencies(
             ctx,
             config,
@@ -89,7 +89,7 @@ impl EngineService {
     ///
     /// Note: Corin seals fiber `inject` / `optional_inject` sets before `Plugin::apply()` runs;
     /// custom wrapper plugins hosting `EngineService::with_ctx` on a non-root fiber must declare
-    /// `"provider@1"` in `Plugin::inject()` and `"tools@1"` in `Plugin::optional_inject()`.
+    /// `"provider@1"` in `Plugin::inject()` and declare the same optional services as [`crate::EnginePlugin`].
     pub fn with_dependencies(
         ctx: &Ctx,
         config: EnginePluginConfig,

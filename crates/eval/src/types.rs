@@ -35,12 +35,26 @@ pub struct EvalCase {
     pub max_tool_calls: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EvalCaseResult {
     pub id: String,
     pub category: String,
     pub passed: bool,
+    /// End-to-end, including workspace creation, worker startup and cleanup.
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub setup_ms: u64,
+    /// Part of setup_ms spent mounting tools, including any eager worker.
+    #[serde(default)]
+    pub tools_mount_ms: u64,
+    #[serde(default)]
+    pub run_ms: u64,
+    /// Time from the first engine.run to the first scripted response body chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_chunk_ms: Option<u64>,
+    /// Cumulative tools@1.list latency within runs.
+    #[serde(default)]
+    pub tool_list_ms: u64,
     pub turns: u32,
     pub tool_calls: u32,
     pub input_tokens: u64,

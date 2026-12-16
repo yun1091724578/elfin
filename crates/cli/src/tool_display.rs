@@ -280,6 +280,8 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             killed,
             exit_code,
             duration_ms,
+            stdout_bytes,
+            stderr_bytes,
             disk_cap_exceeded,
             ..
         } => {
@@ -295,10 +297,21 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             } else {
                 "stopped".to_string()
             };
-            match duration_ms {
+            let mut summary = match duration_ms {
                 Some(ms) => format!("{pid} {state} ({ms}ms)"),
                 None => format!("{pid} {state}"),
+            };
+            if stdout_bytes.is_some() || stderr_bytes.is_some() {
+                let bytes = stdout_bytes
+                    .unwrap_or(0)
+                    .saturating_add(stderr_bytes.unwrap_or(0));
+                if bytes == 0 {
+                    summary.push_str(" · no new output");
+                } else {
+                    summary.push_str(&format!(" · +{bytes} B"));
+                }
             }
+            summary
         }
         ToolResultDetails::ReadArtifact {
             artifact_id,
@@ -313,6 +326,54 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             } else {
                 let trunc = if *truncated { ", truncated" } else { "" };
                 format!("{id} (offset={offset_bytes}/{total_bytes}B{trunc})")
+            }
+        }
+        ToolResultDetails::WebSearch {
+            provider,
+            query,
+            hits,
+            filtered_out,
+            truncated,
+            ..
+        } => {
+            let p = sanitize_line(provider);
+            let q = sanitize_line(query);
+            let mut tags = Vec::new();
+            if *filtered_out > 0 {
+                tags.push(format!("{filtered_out} filtered"));
+            }
+            if *truncated {
+                tags.push("truncated".to_string());
+            }
+            if tags.is_empty() {
+                format!("{hits} hit(s) via {p} for \"{q}\"")
+            } else {
+                format!("{hits} hit(s) via {p} for \"{q}\" ({})", tags.join(", "))
+            }
+        }
+        ToolResultDetails::WebFetch {
+            final_url,
+            status,
+            content_type,
+            bytes,
+            truncated,
+            cache_hit,
+            redirect_to,
+            ..
+        } => {
+            if let Some(redir) = redirect_to.as_deref() {
+                format!("redirect -> {} (HTTP {status})", sanitize_line(redir))
+            } else {
+                let url = sanitize_line(final_url);
+                let ct = sanitize_line(content_type);
+                let mut tags = vec![format!("HTTP {status}"), ct, format!("{bytes}B")];
+                if *cache_hit {
+                    tags.push("cached".to_string());
+                }
+                if *truncated {
+                    tags.push("truncated".to_string());
+                }
+                format!("{url} ({})", tags.join(", "))
             }
         }
     }
@@ -384,7 +445,7 @@ fn format_error_preview(result: &ToolResultMessage) -> String {
 
 /// Strip ANSI escape sequences (CSI + OSC) via the canonical Tier-0 `editor::sanitize_terminal_text`
 /// implementation and collapse newlines/tabs into single spaces for one-line terminal rendering.
-fn sanitize_line(s: &str) -> String {
+pub(crate) fn sanitize_line(s: &str) -> String {
     let clean = crate::editor::sanitize_terminal_text(s);
     if !clean.contains(['\n', '\t']) {
         return clean;

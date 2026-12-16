@@ -1,14 +1,44 @@
 # Elfin CLI、权限与会话参考
 
-## 1. 权限模式（`permission@1`）
+## 1. 访问档位与审批模式
 
-权限治理统一由独立 Tier-1 插件 **`permission@1`**（`elfin-permission`）负责，并由宿主 `MethodAllowList`（L1）+ `PermissionCallInterceptor`（L2）双层兜底（详见 [ADR 0005](adr/0005-permission-plugin.md)）：
+### 选择访问档位
 
-- **`auto`（默认）**：自动放行只读工具、工作区内文件编辑与已验证的只读命令；灰区命令/后台进程由 L1 模型风险分类器实时判别，高风险或分类器异常时 fail-closed 退回人工审批；
-- **`accept-edits`**：自动放行工作区内文件编辑与只读工具，其余写/删除/命令操作均弹人工审批；
-- **`bypass`（`--permission-mode bypass` / `--dangerously-skip-permissions`）**：跳过人工审批，但始终保留针对直接文件路径与显式命令模式的词法硬底线（防系统销毁、下载直管解释器与敏感凭据路径），并继续受默认工作区 OS 沙箱内核边界约束（除非显式传入 `--no-sandbox`）。
+启动时使用 `elfin --workspace . --access <档位>`，交互时输入 `/permissions` 打开选择器，或直接输入 `/permissions <档位>`。每个档位同时设置文件范围、Shell、OS 沙箱和默认审批模式。
 
-底层 `EnginePluginConfig` 仍默认 `ApprovalMode::FailClosedWrites`、`ToolsPluginConfig` 默认 `enable_shell: false`；交互式 `elfin` CLI 默认开启工作区工具与 `shell`，并可在运行期按 `Shift+Tab`、`/permissions` 或审批弹窗快捷项（`e`/`b`）实时切换模式。配置可通过 `~/.elfin/settings.json`（`--settings <path>`）或 `/settings` 持久化。
+| `--access` 或 `/permissions` 参数 | 文件和命令范围 | OS 沙箱 | 默认审批 |
+|---|---|---|---|
+| `read-only` | 只读，禁止文件修改和 Shell | 开启 | `auto` |
+| `standard`（默认） | 工作区及已授权目录，允许 Shell | 开启 | `auto` |
+| `full` | 允许访问当前系统账户可用的宿主路径、工具链和网络 | 关闭 | `auto` |
+| `full-bypass` | 与 `full` 相同 | 关闭 | `bypass` |
+
+`--full-access` 是 `--access full` 的别名，界面显示为 `full-access`。需要使用工作区外的工具链并保留审批时，选择 `full`。`full-bypass` 还会跳过常规审批，仅在明确接受风险时使用。所有档位都保留硬拒绝规则。
+
+`--no-shell` 仍会禁用 Shell。显式指定档位时，与它冲突的 `--read-only`、沙箱或审批参数会导致启动失败。`--no-tools` 不能与 `--access` 一起使用。
+
+### 切换、保存与检查
+
+| 交互命令 | 作用 |
+|---|---|
+| `/permissions read-only`、`/permissions standard`、`/permissions full`、`/permissions full-bypass` | 切换当前访问档位，成功后显示生效状态 |
+| `/permissions save` | 按工作区规范路径保存当前档位和额外读写目录，更新项目的会话基线 |
+| `/permissions rules` | 查看审批模式、活动规则和审计日志状态 |
+| `/permissions clear` | 清除当前会话的审批规则，保留已保存的项目设置 |
+
+例如，临时使用宿主工具链可输入 `/permissions full`，用完输入 `/permissions standard`。要让后续会话记住当前档位，再执行 `/permissions save`。项目设置写入 `~/.elfin/settings.json` 或 `--settings` 指定的文件。显式启动参数优先。未受信任的项目若保存了完全访问档位或额外可写目录，启动时会忽略这份项目授权。
+
+收紧访问或切换会话前，先结束仍在运行的后台进程。如果已启动的隔离 Worker 或 MCP 服务需要更换沙箱边界，请用目标档位重新启动 Elfin。切换失败时会尝试回滚，若无法确认状态已恢复，后续执行会被阻止。
+
+### 单独调整审批模式
+
+`--permission-mode`、`/permissions auto`、`/permissions accept-edits`、`/permissions bypass` 和 `Shift+Tab` 调整人工审批策略。选用 `bypass` 本身不会关闭 OS 沙箱。审批由 [permission@1 插件](adr/0005-permission-plugin.md) 管理。
+
+- **`auto`** 自动放行只读工具、工作区内文件编辑与已验证的只读命令。灰区命令和后台进程交给风险分类器判断，高风险或分类异常时转人工审批。
+- **`accept-edits`** 自动放行工作区内文件编辑与只读工具，其他写入、删除和命令需要审批。
+- **`bypass`** 跳过常规人工审批，保留针对敏感路径和高危命令的硬拒绝规则。
+
+嵌入式宿主的 `EnginePluginConfig` 仍默认使用 `ApprovalMode::FailClosedWrites`，`ToolsPluginConfig` 默认禁用 Shell。交互式 CLI 的标准档位默认启用工作区工具和 Shell。
 
 ## 2. 会话与工程规则边界
 
@@ -37,7 +67,9 @@ CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取
     - `baseline_commit`：在独立临时克隆中检出指定提交再运行，用于对比改动前行为（不含未提交改动、不递归子模块，克隆计入超时）；
     - `compare_commit`：先在指定提交副本执行、再在真实工作区执行（**命令会运行两次**，仅用于无副作用检查，共享超时额度），并在 `metadata.comparison.verdict` 输出结构化 `ContractVerdict`（`discriminating_pass` / `contract_preserved` / `regression` / `both_failed` / `inconclusive`），后续文件编辑自动使当前修订版本的基线判定过期；
     - `delivery_base`：在当前目录执行后读取分支、HEAD 是否变化及工作区是否干净，不执行暂存/提交/回滚。
-- **后台进程等待与收尾预算**：`proc_poll` 支持 `wait_for_exit: true`（默认 30s、上限 60s）阻塞等待后台测试/构建退出并在退出时保留头尾摘要，避免被进度输出提前唤醒或回退到 `shell` sleep；当配置墙钟上限且观测到慢工具耗时后，引擎按近期实测耗时提前发出 `final` 收尾提示，并在剩余墙钟仅够单次最终回复时注入 `finalize` 提示与 `tool_choice: none` 保障正常结束摘要。
+- **长任务进度**　交互界面每秒在同一行刷新当前工具、等待时长和最近收到的输出量。并行时显示最早仍在执行的工具和其他调用数。后台进程的状态来自上次确认，空轮询不会重置上次收到输出的时间。审批和追加输入期间暂停刷新。普通 CLI 在工具等待 3 秒后通过 stderr 提示进度，后续提示至少相隔 15 秒。等待模型首个响应超过 5 秒也会提示。`--json` 不插入进度行。
+- **后台进程等待**　`proc_poll` 开启 `wait_for_exit: true` 时默认等待 30 秒，上限 60 秒。中间输出不会提前结束等待，进程退出时保留头尾摘要。两种轮询模式都会为读取输出和返回结果预留时间，最多预留 1.5 秒。若提前返回 `running`，用原 `proc_id` 继续轮询即可。返回 `exited` 时查看退出码。
+- **收尾预算**　配置墙钟上限后，引擎根据近期工具耗时提前发出 `final` 收尾提示。剩余时间仅够一次回复时，引擎注入 `finalize` 提示和 `tool_choice: none`，让模型给出结束摘要。
 
 ## 4. 脚本模式与预算约束
 

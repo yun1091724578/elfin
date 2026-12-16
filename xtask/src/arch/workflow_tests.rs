@@ -5,14 +5,26 @@ use serde_yaml::Value as YamlValue;
 use std::collections::BTreeSet;
 
 #[test]
-fn lockfile_guard_rejects_windows_sys_0_61_and_empty_lockfile() {
-    let bad_lock = r#"
+fn lockfile_guard_rejects_unverified_windows_import_libraries_and_empty_lockfile() {
+    let lock = |version: &str| {
+        format!(
+            r#"
 [[package]]
 name = "windows-sys"
-version = "0.61.2"
-"#;
-    let v = check_lockfile_str(bad_lock);
-    assert!(v.iter().any(|m| m.contains("windows-sys 0.61.2")), "{v:?}");
+version = "{version}"
+"#
+        )
+    };
+    for version in ["0.61.0", "0.61.1", "0.61.3", "0.62.0", "1.0.0"] {
+        let violations = check_lockfile_str(&lock(version));
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains(&format!("windows-sys {version}"))),
+            "{violations:?}"
+        );
+    }
+    assert!(check_lockfile_str(&lock("0.61.2")).is_empty());
 
     let empty_v = check_lockfile_str("# empty");
     assert!(
@@ -20,12 +32,7 @@ version = "0.61.2"
         "{empty_v:?}"
     );
 
-    let ok_lock = r#"
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-"#;
-    assert!(check_lockfile_str(ok_lock).is_empty());
+    assert!(check_lockfile_str(&lock("0.59.0")).is_empty());
 }
 
 #[test]

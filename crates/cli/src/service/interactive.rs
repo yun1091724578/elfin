@@ -4,7 +4,7 @@ use super::slash_flow::{
 };
 use crate::commands::{parse_slash_command, SLASH_COMMAND_CATALOG};
 use crate::editor::{
-    append_history_sync, default_history_path, load_history_sync, scan_workspace_files_sync,
+    append_history_sync, default_history_path, load_history_sync, scan_workspace_files_cancellable,
     should_record_history, PromptOutcome,
 };
 use crate::render::{HeaderState, Renderer};
@@ -99,13 +99,48 @@ impl CliService {
         sigint_rx: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> Result<InteractiveState, u8> {
         let interactive_cancel = CancelToken::link_all([&self.lifecycle_cancel, &cancel]);
-        let renderer = self.build_renderer(false);
-        let session_id = match self.initial_session_id().await {
+        let renderer = self.build_renderer(false).with_access_gate(
+            self.access_controller
+                .as_ref()
+                .map(|ctrl| ctrl.gate.clone()),
+        );
+        let mut session_id = match self.initial_session_id().await {
             Ok(id) => id,
             Err(err) => {
                 renderer.render_error(&err);
                 return Err(1);
             }
+        };
+        let mut picked_existing = false;
+        if self.config.resume_picker
+            && self.io.is_tty()
+            && renderer.mode() != crate::config::ResolvedUiMode::Json
+        {
+            match self.pick_session_interactive(&session_id).await {
+                Ok(super::quick_actions::SessionPickOutcome::Existing(chosen)) => {
+                    session_id = chosen;
+                    picked_existing = true;
+                }
+                Ok(super::quick_actions::SessionPickOutcome::NewFresh) => {
+                    session_id = crate::session_ux::generate_fresh_session_id();
+                }
+                Ok(super::quick_actions::SessionPickOutcome::Cancelled) => {
+                    session_id = crate::session_ux::generate_fresh_session_id();
+                }
+                Err(err) => {
+                    renderer.render_info(&format!("{err}; starting fresh session"));
+                    session_id = crate::session_ux::generate_fresh_session_id();
+                }
+            }
+        }
+        let live_access = if let Some(ctrl) = &self.access_controller {
+            if let Err(err) = ctrl.enter_session(&session_id).await {
+                renderer.render_error(&err);
+                return Err(1);
+            }
+            Some(ctrl.snapshot())
+        } else {
+            None
         };
         let current_model = self
             .config
@@ -125,9 +160,14 @@ impl CliService {
             mode: renderer.mode(),
             workspace: self.config.workspace_label.clone(),
             isolated_tools: self.config.isolated_tools,
-            read_only: self.config.read_only,
+            read_only: live_access
+                .as_ref()
+                .map(|s| s.read_only)
+                .unwrap_or(self.config.read_only),
             permission_mode: perm_mode,
-            sandbox_status: self.config.sandbox_status.clone(),
+            sandbox_status: live_access
+                .map(|s| s.sandbox_status)
+                .unwrap_or_else(|| self.config.sandbox_status.clone()),
             sandbox_proxy_summary: self.config.sandbox_proxy_summary.clone(),
             ca_cert,
             total_turns: 0,
@@ -140,29 +180,63 @@ impl CliService {
             .settings_path
             .as_ref()
             .and_then(|_| default_history_path());
-        let history = if let Some(hp) = history_path.clone() {
-            run_blocking_io(CancelToken::new(), move |_| load_history_sync(&hp))
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+        let history_fut = async {
+            if let Some(hp) = history_path.clone() {
+                run_blocking_io(CancelToken::new(), move |_| load_history_sync(&hp))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         };
-        let workspace_files = if let Some(ws) = self.config.workspace_label.clone() {
+        let settings_fut = self.load_initial_settings(&current_model);
+        let (history, active_settings) = tokio::join!(history_fut, settings_fut);
+
+        // Scan workspace files for `@file` completion off the startup critical path via Corin
+        // `spawn_scoped` so banner & first prompt appear immediately even in large repositories.
+        let mut workspace_files = Vec::new();
+        let workspace_files_rx = if let Some(ws) = self.config.workspace_label.clone() {
             let ws_path = std::path::PathBuf::from(ws);
-            run_blocking_io(CancelToken::new(), move |_| {
-                scan_workspace_files_sync(&ws_path, 4000)
-            })
-            .await
-            .unwrap_or_default()
+            if let Some(ctx) = self.plugin_ctx.as_ref() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let parent_cancel = interactive_cancel.clone();
+                if ctx
+                    .spawn_scoped(move |scoped_cancel| async move {
+                        let scan_cancel = CancelToken::link_all([&scoped_cancel, &parent_cancel]);
+                        if let Ok(files) = run_blocking_io(scan_cancel, move |token| {
+                            scan_workspace_files_cancellable(&ws_path, 4000, token)
+                        })
+                        .await
+                        {
+                            let _ = tx.send(files);
+                        }
+                    })
+                    .is_ok()
+                {
+                    Some(rx)
+                } else {
+                    None
+                }
+            } else {
+                workspace_files = run_blocking_io(interactive_cancel.clone(), move |token| {
+                    scan_workspace_files_cancellable(&ws_path, 4000, token)
+                })
+                .await
+                .unwrap_or_default();
+                None
+            }
         } else {
-            Vec::new()
+            None
         };
 
-        let active_settings = self.load_initial_settings(&current_model).await;
         let runtime_api_key = self.runtime_api_key.clone();
         renderer.render_banner(&header);
         if self.config.continue_latest && session_id != self.config.session_id {
             renderer.render_info(&format!("continued latest session -> `{session_id}`"));
+            self.render_session_recap(&session_id, &renderer).await;
+        } else if picked_existing {
+            renderer.render_info(&format!("resumed session -> `{session_id}`"));
+            self.render_session_recap(&session_id, &renderer).await;
         }
         if self.provider_client.is_some()
             && !self.settings_have_key(&Self::effective_settings(
@@ -184,6 +258,7 @@ impl CliService {
             history_path,
             history,
             workspace_files,
+            workspace_files_rx,
             active_settings,
             runtime_api_key,
             reasoning_effort: None,
@@ -200,7 +275,7 @@ impl CliService {
                     .renderer
                     .render_info(&format!("resuming session `{}`", state.session_id));
                 let mut req = RunRequest::resume(&state.session_id);
-                req.read_only_mode = self.config.read_only;
+                req.read_only_mode = state.header.read_only;
                 let _ = run_cancellable_by_sigint(
                     &state.interactive_cancel,
                     &mut state.sigint_rx,
@@ -222,6 +297,10 @@ impl CliService {
                     "resumed session `{}` ({message_count} messages; ready for next turn)",
                     state.session_id
                 ));
+                if !self.config.resume_picker {
+                    self.render_session_recap(&state.session_id, &state.renderer)
+                        .await;
+                }
             }
             Ok(SessionResumeState::Empty) => {
                 state.renderer.render_info(&format!(
@@ -237,12 +316,44 @@ impl CliService {
         if state.interactive_cancel.is_cancelled() {
             return PromptLoopStep::Abort(130);
         }
-        state.header.permission_mode = self
-            .permission_snapshot(&state.renderer, &mut state.permission_error)
-            .await;
+        if let Some(rx) = state.workspace_files_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(files) => {
+                    state.workspace_files = files;
+                    state.workspace_files_rx = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    state.workspace_files_rx = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(ctrl) = self.access_controller.as_ref() {
+            match ctrl.checked_snapshot().await {
+                Ok(snap) => {
+                    state.header.permission_mode = Some(snap.permission_mode);
+                    state.header.sandbox_status = snap.sandbox_status;
+                    state.header.read_only = snap.read_only;
+                }
+                Err(err) => {
+                    state.renderer.render_error(&err);
+                    return PromptLoopStep::Abort(1);
+                }
+            }
+        } else {
+            state.header.permission_mode = self
+                .permission_snapshot(&state.renderer, &mut state.permission_error)
+                .await;
+        }
+        let access_label = elfin_ir::AccessProfile::from_posture(
+            state.header.read_only,
+            state.header.sandbox_status.mode,
+            state.header.permission_mode.unwrap_or_default(),
+        )
+        .label();
         let prefix = state.renderer.prompt_prefix(&state.session_id);
         let mode_hint = format!(
-            "perm: {}  |  Shift+Tab: switch  |  /permissions  |  Shift+Enter: newline  |  Tab: complete",
+            "access: {access_label}  |  perm: {}  |  Shift+Tab: perm  |  /permissions  |  Shift+Enter: newline",
             state
                 .header
                 .permission_mode
@@ -332,7 +443,7 @@ impl CliService {
             format!("[Local shell output]\n{prefix}\n\n{trimmed}")
         };
         let mut req = RunRequest::user_text(&state.session_id, user_prompt);
-        req.read_only_mode = self.config.read_only;
+        req.read_only_mode = state.header.read_only;
         req.provider_options.reasoning_effort = state.reasoning_effort;
         let (code, _) = run_cancellable_by_sigint(
             &state.interactive_cancel,

@@ -4,12 +4,15 @@ mod state;
 mod terminal;
 
 pub use fold_inspector::{inspect_folds_crossterm, FoldInspectEntry};
-pub(crate) use guard::{flush_coordinated, write_stderr_coordinated, write_stdout_coordinated};
+pub(crate) use guard::{
+    flush_coordinated, steer_prompt_active, write_stderr_coordinated, write_stdout_coordinated,
+};
 pub use guard::{is_raw_mode_active, restore_terminal_state};
 pub use state::{
     append_history_sync, char_display_width, default_history_path, display_width,
-    load_history_sync, mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_sync,
-    should_record_history, CompletionItem, EditorState, PromptOutcome,
+    load_history_sync, mask_sensitive_input, sanitize_terminal_text,
+    scan_workspace_files_cancellable, scan_workspace_files_sync, should_record_history,
+    CompletionItem, EditorState, PromptOutcome,
 };
 pub use terminal::{
     read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_secret_line_crossterm,

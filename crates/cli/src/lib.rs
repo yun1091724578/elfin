@@ -3,6 +3,7 @@
 
 //! Minimal Corin CLI/TUI plugin (`cli@1`) and binary entry point for `elfin`.
 
+pub mod access;
 pub mod app;
 pub mod catalog;
 pub mod commands;
@@ -10,6 +11,7 @@ pub mod config;
 pub mod editor;
 mod evidence;
 pub mod fold;
+pub mod help;
 pub mod io;
 pub mod markdown;
 pub mod plugin;
@@ -18,9 +20,11 @@ pub mod render;
 pub mod sandbox;
 pub mod sandbox_command;
 pub mod service;
+pub mod session_ux;
 pub mod settings;
 pub mod tool_display;
 pub mod trust;
+pub mod web;
 
 pub use app::{bootstrap_app, bootstrap_app_with_cancel};
 pub use config::{
@@ -40,12 +44,12 @@ pub use prompt::{
 };
 pub use render::{HeaderState, TurnStats};
 pub use service::{
-    CliRunSummary, CliService, PermissionMode, ProviderConfigUpdater, ShellToggleFn,
+    CliRunSummary, CliService, PermissionMode, ProviderConfigUpdater, ShellToggleFn, WebToggleFn,
     CLI_SERVICE_KEY,
 };
 pub use settings::{
     apply_settings_to_args, build_live_provider_config, default_home_elfin_dir,
     default_mcp_pins_path, default_settings_path, load_settings_sync, redact_api_key,
     save_settings_sync, settings_match_target_scope, switch_settings_provider,
-    validate_host_state_path_outside_workspace, CliSettings,
+    validate_host_state_path_outside_workspace, CliSettings, ModelProfile, ProjectAccessSettings,
 };

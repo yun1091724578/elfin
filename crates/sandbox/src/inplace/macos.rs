@@ -42,6 +42,7 @@ pub struct SeatbeltPolicySpec {
     pub home_dir: Option<PathBuf>,
     pub toolchain_dirs: Vec<PathBuf>,
     pub extra_read_dirs: Vec<PathBuf>,
+    pub extra_write_dirs: Vec<PathBuf>,
     pub sensitive_targets: Vec<SensitiveTarget>,
     pub network_mode: SandboxNetworkMode,
 }
@@ -128,6 +129,7 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
         .toolchain_dirs
         .iter()
         .chain(spec.extra_read_dirs.iter())
+        .chain(spec.extra_write_dirs.iter())
     {
         if dir == Path::new("/") || spec.home_dir.as_deref().is_some_and(|home| dir == home) {
             continue;
@@ -137,11 +139,19 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
     }
     out.push_str(")\n");
 
-    // Writes strictly confined to workspace + private session temp + null devices.
+    // Writes strictly confined to workspace + explicit extra_write_dirs + private temp + null devices.
     out.push_str("(deny file-write*)\n");
     out.push_str(&format!(
-        "(allow file-write*\n  (subpath \"{ws}\")\n  (subpath \"{tmp}\")\n  (literal \"/dev/null\")\n  (literal \"/dev/zero\")\n)\n"
+        "(allow file-write*\n  (subpath \"{ws}\")\n  (subpath \"{tmp}\")\n  (literal \"/dev/null\")\n  (literal \"/dev/zero\")\n"
     ));
+    for dir in &spec.extra_write_dirs {
+        if dir == Path::new("/") || spec.home_dir.as_deref().is_some_and(|home| dir == home) {
+            continue;
+        }
+        let escaped = sbpl_escape_path(dir)?;
+        out.push_str(&format!("  (subpath \"{escaped}\")\n"));
+    }
+    out.push_str(")\n");
 
     // Anti-bypass: prevent hardlink / APFS clone aliasing of sensitive files.
     out.push_str("(deny file-link file-clone)\n");
@@ -316,8 +326,8 @@ mod runtime {
     use crate::inplace::config::InPlaceSandboxConfig;
     use crate::inplace::policy::{
         apply_host_injected_env, build_filtered_child_env, inspect_workspace_git,
-        random_hex_128_unix, resolve_sandbox_cwd, validate_workspace_root, SensitivePathScanner,
-        ToolchainDiscovery, WorkspaceGitKind,
+        random_hex_128_unix, resolve_sandbox_cwd_with_extra_writes, validate_workspace_root,
+        SensitivePathScanner, ToolchainDiscovery, WorkspaceGitKind,
     };
     use corin::core::sync::RwLock;
     use corin_process::sandbox::{
@@ -344,6 +354,7 @@ mod runtime {
         home_dir: Option<PathBuf>,
         toolchain_dirs: Vec<PathBuf>,
         sanitized_extra_read_dirs: RwLock<Vec<PathBuf>>,
+        sanitized_extra_write_dirs: RwLock<Vec<PathBuf>>,
         scanner: SensitivePathScanner,
         scan_truncated: AtomicBool,
     }
@@ -380,6 +391,13 @@ mod runtime {
                 home_dir.as_deref(),
                 false,
             );
+            let sanitized_extra_write_dirs = ToolchainDiscovery::sanitize_extra_read_dirs(
+                &canonical_workspace,
+                &config.extra_write_dirs,
+                &config.extra_deny_paths,
+                home_dir.as_deref(),
+                false,
+            );
             let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
             let initial_scan = scanner.scan(&canonical_workspace)?;
 
@@ -390,6 +408,7 @@ mod runtime {
                 home_dir,
                 toolchain_dirs,
                 sanitized_extra_read_dirs: RwLock::new(sanitized_extra_read_dirs),
+                sanitized_extra_write_dirs: RwLock::new(sanitized_extra_write_dirs),
                 scanner,
                 scan_truncated: AtomicBool::new(initial_scan.truncated),
             })
@@ -415,6 +434,25 @@ mod runtime {
                 return Ok(false);
             };
             let mut guard = self.sanitized_extra_read_dirs.write();
+            if !guard.iter().any(|existing| existing == &canon) {
+                guard.push(canon);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        pub fn ensure_extra_write_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+            let safe = ToolchainDiscovery::sanitize_extra_read_dirs(
+                &self.canonical_workspace,
+                &[dir.to_path_buf()],
+                &self.config.extra_deny_paths,
+                self.home_dir.as_deref(),
+                false,
+            );
+            let Some(canon) = safe.into_iter().next() else {
+                return Ok(false);
+            };
+            let mut guard = self.sanitized_extra_write_dirs.write();
             if !guard.iter().any(|existing| existing == &canon) {
                 guard.push(canon);
                 return Ok(true);
@@ -465,7 +503,12 @@ mod runtime {
                 ));
             }
 
-            let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
+            let extra_write_dirs = self.sanitized_extra_write_dirs.read().clone();
+            let cwd = resolve_sandbox_cwd_with_extra_writes(
+                cmd,
+                &self.canonical_workspace,
+                &extra_write_dirs,
+            )?;
             let scan = self.scanner.scan(&self.canonical_workspace)?;
             self.scan_truncated.store(scan.truncated, Ordering::Relaxed);
             let mut env = build_filtered_child_env(cmd, &self.private_tmp);
@@ -479,6 +522,7 @@ mod runtime {
                 home_dir: self.home_dir.clone(),
                 toolchain_dirs: self.toolchain_dirs.clone(),
                 extra_read_dirs,
+                extra_write_dirs,
                 sensitive_targets: scan.targets,
                 network_mode: self.config.network_mode.clone(),
             })?;
@@ -589,6 +633,7 @@ mod tests {
             home_dir: Some(PathBuf::from("/Users/dev")),
             toolchain_dirs: vec![PathBuf::from("/Users/dev/.cargo/bin")],
             extra_read_dirs: vec![PathBuf::from("/opt/extra")],
+            extra_write_dirs: Vec::new(),
             sensitive_targets: vec![
                 SensitiveTarget {
                     lexical_path: PathBuf::from("/Users/dev/project/.env"),

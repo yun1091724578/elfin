@@ -343,7 +343,36 @@ pub fn is_absolute_or_home_like_path(raw: &str) -> bool {
 /// triggers) so single-star rules like `secrets/*` fail closed across nested subdirectories
 /// (`secrets/a/b.key`). For **allow-side** grants (`PermissionRule.path_glob`), always use
 /// strict segment-aware [`path_glob_match`] instead.
+fn wildcard_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -539,7 +568,7 @@ impl SensitivePathPolicy {
             return None;
         }
         let lower = norm.to_ascii_lowercase();
-        let ads_stripped = if lower.split('/').any(has_ntfs_ads_colon) {
+        let ads_stripped = if lower.contains(':') && lower.split('/').any(has_ntfs_ads_colon) {
             Some(
                 lower
                     .split('/')
@@ -559,41 +588,51 @@ impl SensitivePathPolicy {
         } else {
             None
         };
-        let safe_env_template = Self::is_safe_env_template_path(raw_path, &norm);
-        for pat in self.builtin_patterns {
-            if wildcard_match(pat, &lower)
-                || ads_stripped
-                    .as_deref()
-                    .is_some_and(|clean| wildcard_match(pat, clean))
-            {
-                if safe_env_template && matches!(*pat, ".env.*" | "*/.env.*") {
-                    continue;
+        // Every built-in sensitive pattern and sensitive component starts with a dot-segment
+        // (`.env*`, `.git`, `.ssh`, `.aws`, `.gnupg`, `.elfin`, `.kube`, `.netrc`, `.docker/...`,
+        // `.cargo/...`, `.poetry/...`). Skip the 39-pattern scan when no dot-segment is present.
+        let check_builtin = lower.starts_with('.')
+            || lower.contains("/.")
+            || ads_stripped
+                .as_deref()
+                .is_some_and(|s| s.starts_with('.') || s.contains("/."));
+        if check_builtin {
+            let safe_env_template = Self::is_safe_env_template_path(raw_path, &norm);
+            for pat in self.builtin_patterns {
+                if wildcard_match(pat, &lower)
+                    || ads_stripped
+                        .as_deref()
+                        .is_some_and(|clean| wildcard_match(pat, clean))
+                {
+                    if safe_env_template && matches!(*pat, ".env.*" | "*/.env.*") {
+                        continue;
+                    }
+                    return Some(SensitivePathMatch {
+                        kind: SensitivePathMatchKind::Builtin,
+                        matched_pattern: (*pat).to_string(),
+                        normalized_path: norm,
+                    });
                 }
-                return Some(SensitivePathMatch {
-                    kind: SensitivePathMatchKind::Builtin,
-                    matched_pattern: (*pat).to_string(),
-                    normalized_path: norm,
-                });
             }
-        }
-        // Defend against NTFS ADS suffixes appended to a sensitive component (e.g. `.env::$DATA`
-        // or `sub/.git:ads/config`), which would otherwise not end right after `.env`/`.git`.
-        if !safe_env_template {
-            if let Some(comp) = norm
-                .split('/')
-                .find(|seg| Self::is_sensitive_component(seg))
-            {
-                let clean_comp = comp
-                    .split(':')
-                    .next()
-                    .unwrap_or(comp)
-                    .trim_end_matches([' ', '.'])
-                    .to_ascii_lowercase();
-                return Some(SensitivePathMatch {
-                    kind: SensitivePathMatchKind::Builtin,
-                    matched_pattern: clean_comp,
-                    normalized_path: norm,
-                });
+            // Defend against NTFS ADS suffixes appended to a sensitive component (e.g. `.env::$DATA`
+            // or `sub/.git:ads/config`), which would otherwise not end right after `.env`/`.git`.
+            if !safe_env_template {
+                if let Some(comp) = norm
+                    .split('/')
+                    .find(|seg| Self::is_sensitive_component(seg))
+                {
+                    let clean_comp = comp
+                        .split(':')
+                        .next()
+                        .unwrap_or(comp)
+                        .trim_end_matches([' ', '.'])
+                        .to_ascii_lowercase();
+                    return Some(SensitivePathMatch {
+                        kind: SensitivePathMatchKind::Builtin,
+                        matched_pattern: clean_comp,
+                        normalized_path: norm,
+                    });
+                }
             }
         }
         for pat in &self.extra_deny_paths {

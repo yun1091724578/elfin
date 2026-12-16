@@ -256,6 +256,85 @@ async fn cli_service_headless_scripted_cli_tui_and_json_modes() {
 }
 
 #[tokio::test]
+async fn silent_background_poll_repaints_before_exit_and_preserves_the_final_answer() {
+    let ws = std::env::temp_dir().join(format!("elfin_cli_poll_{}", std::process::id()));
+    std::fs::create_dir_all(&ws).unwrap();
+    #[cfg(windows)]
+    let command = "ping -n 5 127.0.0.1 >nul";
+    #[cfg(unix)]
+    let command = "sleep 4";
+    let transport = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_call_tape(
+            "start",
+            "proc_start",
+            &json!({"command": command}).to_string(),
+        ),
+        openai_tool_call_tape(
+            "wait",
+            "proc_poll",
+            &json!({
+                "proc_id": "proc_1", "wait_for_exit": true, "wait_ms": 60_000
+            })
+            .to_string(),
+        ),
+        openai_text_tape("poll completed", 10, 5),
+    ]));
+    let io = Arc::new(MockTerminalIo::new(true, &[]));
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.to_string_lossy(), "enable_shell": true
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({
+            "default_model": "mock-chat", "approval_mode": "allow_all"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(io.clone())),
+        json!({
+            "mode": "tui", "model": "mock-chat", "color": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let summary = cli
+        .run_scripted(&["wait for the process".to_owned()], false)
+        .await;
+    app.close().await;
+    let _ = std::fs::remove_dir(&ws);
+
+    let out = io.out.lock().unwrap().clone();
+    assert_eq!(summary.assistant_text, "poll completed", "{out:?}");
+    let (live, after) = out
+        .split_once("proc_1 exited(0)")
+        .unwrap_or_else(|| panic!("{out:?}"));
+    assert!(live.contains("proc_1 running"), "{live:?}");
+    assert!(live.matches("… proc_poll proc_1").count() >= 3, "{live:?}");
+    assert!(
+        live.contains("running 2s ago") || live.contains("running 3s ago"),
+        "{live:?}"
+    );
+    assert!(after.contains("no new output"), "{after:?}");
+    assert!(!after.contains("… proc_poll"), "{after:?}");
+}
+
+#[tokio::test]
 async fn cli_service_interactive_repl_commands_and_approval_flow() {
     let ws = std::env::temp_dir().join(format!(
         "elfin_cli_e2e_{}_{}",
@@ -1696,4 +1775,68 @@ async fn composite_tools_plugin_exposes_and_executes_read_artifact_under_l1_rbac
 
     app.close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cli_tui_new_clears_screen_redraws_banner_and_isolates_context() {
+    let transport = Arc::new(TapeReplayTransport::new(vec![
+        openai_text_tape("first session reply", 10, 5),
+        openai_text_tape("second session reply", 8, 4),
+    ]));
+    let io = Arc::new(MockTerminalIo::new(
+        true,
+        &["remember alpha", "/new fresh-2", "fresh prompt", "/exit"],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({ "mode": "tui", "model": "mock-chat", "color": false }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(
+        out.contains("\x1b[2J\x1b[H"),
+        "/new in TUI mode must clear the viewport and redraw banner: {out}"
+    );
+    assert!(
+        out.contains("session: fresh-2")
+            && out.contains("new session -> `fresh-2` (fresh context)"),
+        "refreshed TUI banner and notice for fresh-2 expected: {out}"
+    );
+
+    let engine = elfin_contracts::EngineContractClient::new(&app.root);
+    let old_sess = engine
+        .get_session(elfin_ir::SessionRequest {
+            session_id: "default".to_string(),
+        })
+        .await
+        .unwrap();
+    let new_sess = engine
+        .get_session(elfin_ir::SessionRequest {
+            session_id: "fresh-2".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(old_sess.messages.len(), 2);
+    assert_eq!(new_sess.messages.len(), 2);
+
+    app.close().await;
 }

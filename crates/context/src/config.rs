@@ -75,10 +75,7 @@ pub struct ContextPluginConfig {
     pub auto_summarize: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_model_alias: Option<String>,
-    #[serde(
-        default = "default_max_summary_tokens",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default = "default_max_summary_tokens")]
     pub max_summary_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_prompt: Option<String>,

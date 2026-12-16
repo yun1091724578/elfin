@@ -6,6 +6,7 @@ use crate::mcp::McpToolsService;
 use crate::remote::{build_remote_tools_service, RemoteToolsConfig, RemoteToolsService};
 use crate::service::{ArtifactToolsDelegate, ToolsService, TOOLS_SERVICE_KEY};
 use crate::shell::sandbox_seam::ShellExecutionBoundary;
+use crate::web_bridge::WebToolsDelegate;
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
 use corin::core::{
@@ -13,7 +14,9 @@ use corin::core::{
     StreamSink,
 };
 use elfin_contracts::{ToolsContract, ToolsContractService};
-use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY};
+use elfin_ir::{
+    ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY, WEB_SERVICE_KEY,
+};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -315,6 +318,8 @@ pub struct CompositeToolsPlugin {
     delegates: Vec<DelegateEntry>,
     mcp_services: Vec<Arc<McpToolsService>>,
     local_service: Option<Arc<ToolsService>>,
+    // Removing a composite override restores this delegate's original settings.
+    local_defaults: Option<crate::ToolsPluginConfig>,
     shell_sandbox: Option<ShellExecutionBoundary>,
     remote_config: Option<RemoteToolsConfig>,
     launcher: Option<Arc<dyn corin_process::ProcessLauncher>>,
@@ -333,6 +338,7 @@ impl CompositeToolsPlugin {
                 .collect(),
             mcp_services: Vec::new(),
             local_service: None,
+            local_defaults: None,
             shell_sandbox: None,
             remote_config: None,
             launcher: None,
@@ -353,6 +359,7 @@ impl CompositeToolsPlugin {
         if let Some(boundary) = self.shell_sandbox.clone() {
             svc.set_shell_sandbox(Some(boundary));
         }
+        self.local_defaults = Some(svc.config());
         self.local_service = Some(Arc::clone(&svc));
         self.delegates.push(DelegateEntry {
             service: ToolsContractService::adapter(svc),
@@ -392,6 +399,11 @@ impl CompositeToolsPlugin {
         self
     }
 
+    /// Host control handle for acknowledged access changes on the isolated delegate.
+    pub fn remote_service(&self) -> Option<Arc<RemoteToolsService>> {
+        self.mounted_remote.current()
+    }
+
     /// Read the live `enable_shell` setting from the active local or isolated tools delegate.
     pub fn enable_shell(&self) -> Option<bool> {
         if let Some(local) = &self.local_service {
@@ -413,11 +425,35 @@ impl Plugin for CompositeToolsPlugin {
     }
 
     fn optional_inject(&self) -> Vec<String> {
-        vec![SESSION_SERVICE_KEY.to_string()]
+        vec![SESSION_SERVICE_KEY.to_string(), WEB_SERVICE_KEY.to_string()]
     }
 
     fn provision(&self) -> Vec<String> {
         vec![TOOLS_SERVICE_KEY.to_string()]
+    }
+
+    fn validate(&self, raw: Config) -> Result<Config, corin::core::ValidationError> {
+        let Some(defaults) = self
+            .local_defaults
+            .as_ref()
+            .or_else(|| self.remote_config.as_ref().map(|remote| &remote.tools))
+        else {
+            return Ok(raw);
+        };
+        let mut candidate = defaults.clone();
+        let values = corin::core::values_at(&raw, &self.volatile_paths());
+        apply_volatile_tools_config(&mut candidate, &values).map_err(|e| {
+            corin::core::ValidationError {
+                issues: vec![e.to_string()],
+            }
+        })?;
+        crate::config::validate_config(&candidate)
+            .map_err(|issues| corin::core::ValidationError { issues })?;
+        let mut resolved = elfin_contracts::config::resolved(&candidate)?;
+        if let Some(fields) = resolved.as_object_mut() {
+            fields.retain(|name, _| TOOLS_VOLATILE_PATHS.contains(&name.as_str()));
+        }
+        Ok(resolved)
     }
 
     fn volatile_paths(&self) -> Vec<String> {
@@ -443,7 +479,8 @@ impl Plugin for CompositeToolsPlugin {
         Err("elfin-composite-tools has no volatile-configurable tools delegate".into())
     }
 
-    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
+        let values = corin::core::values_at(&config, &self.volatile_paths());
         let mut delegates = self.delegates.clone();
         let mcp_services = self.mcp_services.clone();
         let remote_config = self.remote_config.clone();
@@ -478,12 +515,14 @@ impl Plugin for CompositeToolsPlugin {
                 .map_err(|e| -> corin::core::Error { Box::new(e) })?;
             }
             if let Some(local) = local_service.as_ref() {
+                local.update_config(|cfg| apply_volatile_tools_config(cfg, &values))?;
                 if let Some(boundary) = shell_sandbox.as_ref() {
                     local.set_shell_sandbox(Some(boundary.clone()));
                 }
                 ToolsService::attach_local_lifecycle(local, &ctx)?;
             }
-            if let Some(rcfg) = remote_config {
+            if let Some(mut rcfg) = remote_config {
+                apply_volatile_tools_config(&mut rcfg.tools, &values)?;
                 let remote_svc = build_remote_tools_service(&ctx, rcfg, launcher).await?;
                 delegates.insert(
                     0,
@@ -504,6 +543,12 @@ impl Plugin for CompositeToolsPlugin {
                     required: false,
                 });
             }
+            delegates.push(DelegateEntry {
+                service: ToolsContractService::adapter(Arc::new(WebToolsDelegate::new(
+                    ctx.clone(),
+                ))),
+                required: false,
+            });
             let svc = Arc::new(CompositeToolsService::with_entries(delegates));
             for mcp in mcp_services {
                 ctx.effect(move |_| {

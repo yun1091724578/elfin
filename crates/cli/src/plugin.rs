@@ -1,10 +1,15 @@
+use crate::access::AccessController;
 use crate::config::{cli_config_schema, validate_cli_config, CliPluginConfig};
 use crate::io::{StdTerminalIo, TerminalIo};
-use crate::service::{CliService, ProviderConfigUpdater, ShellToggleFn, CLI_SERVICE_KEY};
+use crate::service::{
+    CliService, ProviderConfigUpdater, ShellToggleFn, WebToggleFn, CLI_SERVICE_KEY,
+};
 use corin::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
-use elfin_contracts::{EngineContractClient, PermissionContractClient, ProviderContractClient};
+use elfin_contracts::{
+    EngineContractClient, PermissionContractClient, ProviderContractClient, WebContractClient,
+};
 use elfin_engine::ENGINE_SERVICE_KEY;
-use elfin_ir::PERMISSION_SERVICE_KEY;
+use elfin_ir::{PERMISSION_SERVICE_KEY, WEB_SERVICE_KEY};
 use elfin_provider::PROVIDER_SERVICE_KEY;
 use std::sync::Arc;
 
@@ -14,6 +19,8 @@ pub struct CliPlugin {
     runtime_api_key: Option<String>,
     provider_config_updater: Option<ProviderConfigUpdater>,
     shell_toggle: Option<ShellToggleFn>,
+    web_toggle: Option<WebToggleFn>,
+    access_controller: Option<Arc<AccessController>>,
     root_project_guidance: Option<String>,
 }
 
@@ -48,6 +55,18 @@ impl CliPlugin {
         self
     }
 
+    /// Inject host-owned Corin `Fiber::update` callback for `/web` toggling.
+    pub fn with_web_toggle(mut self, toggle: Option<WebToggleFn>) -> Self {
+        self.web_toggle = toggle;
+        self
+    }
+
+    /// Inject host-owned live 4-tier [`AccessController`] for `/permissions` zero-restart switching.
+    pub fn with_access_controller(mut self, controller: Option<Arc<AccessController>>) -> Self {
+        self.access_controller = controller;
+        self
+    }
+
     /// Inject trusted root workspace guidance (`AGENTS.md` / `CLAUDE.md`) delivered as non-system
     /// user-level `UserContent` on the first turn of each session (keeping `system_prompt` pure).
     pub fn with_root_project_guidance(mut self, guidance: Option<String>) -> Self {
@@ -72,6 +91,7 @@ impl Plugin for CliPlugin {
     fn optional_inject(&self) -> Vec<String> {
         vec![
             PROVIDER_SERVICE_KEY.to_string(),
+            WEB_SERVICE_KEY.to_string(),
             elfin_tools::TOOLS_SERVICE_KEY.to_string(),
             PERMISSION_SERVICE_KEY.to_string(),
         ]
@@ -105,6 +125,8 @@ impl Plugin for CliPlugin {
         let runtime_api_key = self.runtime_api_key.clone();
         let provider_config_updater = self.provider_config_updater.clone();
         let shell_toggle = self.shell_toggle.clone();
+        let web_toggle = self.web_toggle.clone();
+        let access_controller = self.access_controller.clone();
         let root_project_guidance = self.root_project_guidance.clone();
         Box::pin(async move {
             let parsed: CliPluginConfig = if config.is_null() {
@@ -124,13 +146,20 @@ impl Plugin for CliPlugin {
             let permission_client = ctx
                 .get(PERMISSION_SERVICE_KEY)
                 .map(|_| PermissionContractClient::new(&ctx));
+            let web_client = ctx
+                .get(WEB_SERVICE_KEY)
+                .map(|_| WebContractClient::new(&ctx));
             let lifecycle_cancel = ctx.generation_cancel_token();
             let service = CliService::new(engine, lifecycle_cancel, parsed, io)
+                .with_plugin_ctx(ctx.clone())
                 .with_provider_client(provider_client)
                 .with_permission_client(permission_client)
+                .with_web_client(web_client)
                 .with_provider_config_updater(provider_config_updater)
                 .with_runtime_api_key(runtime_api_key)
                 .with_shell_toggle(shell_toggle)
+                .with_web_toggle(web_toggle)
+                .with_access_controller(access_controller)
                 .with_root_project_guidance(root_project_guidance);
             ctx.provide(CLI_SERVICE_KEY, Dyn::shared(Arc::new(service)))?;
             Ok(())

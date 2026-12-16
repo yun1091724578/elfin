@@ -1,6 +1,9 @@
 //! Conservative signals about captured output. Never issue a verdict or retry.
 use elfin_ir::TestOutputSignal::{self, FailureSummary, NoTests, TestsReported};
-use elfin_ir::{SandboxEnforcementLevel, SandboxStatusReport};
+use elfin_ir::{
+    SandboxBlockInfo, SandboxBlockedKind, SandboxEnforcementLevel, SandboxStatusReport,
+    ToolExecutionOutput,
+};
 
 pub(super) fn observe(stdout: &str, stderr: &str) -> Option<TestOutputSignal> {
     strongest(stdout.lines().chain(stderr.lines())).map(|(signal, _)| signal)
@@ -138,6 +141,30 @@ pub(crate) fn sandbox_denial_hint(
     stderr: &str,
     report: &SandboxStatusReport,
 ) -> Option<String> {
+    let info = classify_sandbox_denial(exit_code, stdout, stderr, report)?;
+    let backend = report.backend.trim();
+    let backend_label = if backend.is_empty() {
+        "os-sandbox"
+    } else {
+        backend
+    };
+    match info.kind {
+        SandboxBlockedKind::Network => Some(format!(
+            "\n[hint: blocked by OS sandbox ({backend_label}): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
+        )),
+        SandboxBlockedKind::Filesystem | SandboxBlockedKind::WorkspaceBoundary => Some(format!(
+            "\n[hint: blocked by OS sandbox ({backend_label}) — writes are confined to the workspace and sensitive paths (.env*, .git/config, .git/hooks, home secrets) are protected]"
+        )),
+    }
+}
+
+/// Classify a non-zero command exit under an active OS sandbox into a typed [`SandboxBlockInfo`].
+pub(crate) fn classify_sandbox_denial(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    report: &SandboxStatusReport,
+) -> Option<SandboxBlockInfo> {
     if exit_code == 0 || report.enforcement == SandboxEnforcementLevel::Unconfined {
         return None;
     }
@@ -149,39 +176,127 @@ pub(crate) fn sandbox_denial_hint(
     };
     let combined = format!("{stdout}\n{stderr}").to_lowercase();
     let fs_denial = looks_like_sandbox_fs_denial(&combined);
-    if report.network_isolated
-        && (looks_like_sandbox_network_denial(&combined)
-            || (matches!(exit_code, 6 | 7 | 28) && !fs_denial))
-    {
-        return Some(format!(
-            "\n[hint: blocked by OS sandbox ({backend_label}): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
-        ));
+    // Exit statuses are program-defined. A timeout, DNS failure or refused
+    // connection alone is insufficient evidence for an unconfined replay.
+    if report.network_isolated && looks_like_sandbox_network_denial(&combined) {
+        return Some(SandboxBlockInfo {
+            kind: SandboxBlockedKind::Network,
+            summary: format!("OS sandbox ({backend_label}) blocked outbound network access"),
+            target_path: None,
+            needs_write: false,
+        });
     }
     if fs_denial {
-        return Some(format!(
-            "\n[hint: blocked by OS sandbox ({backend_label}) — writes are confined to the workspace and sensitive paths (.env*, .git/config, .git/hooks, home secrets) are protected]"
-        ));
+        return Some(SandboxBlockInfo {
+            kind: SandboxBlockedKind::Filesystem,
+            summary: format!(
+                "OS sandbox ({backend_label}) denied filesystem/toolchain access (exit_code={exit_code})"
+            ),
+            target_path: None,
+            needs_write: true,
+        });
     }
     None
 }
 
+fn candidate_grant_dir(raw: &str, sandbox: &crate::sandbox::WorkspaceSandbox) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        sandbox.root().join(p)
+    };
+    let mut cur = abs.as_path();
+    let existing = loop {
+        if let Ok(meta) = std::fs::metadata(cur) {
+            if meta.is_dir() {
+                break Some(cur.to_path_buf());
+            }
+            break cur.parent().map(std::path::Path::to_path_buf);
+        }
+        cur = cur.parent()?;
+    }?;
+    let canon = std::fs::canonicalize(&existing).ok()?;
+    let stripped = elfin_fs::strip_verbatim_prefix(&canon);
+    // Never suggest granting a filesystem/drive root or sensitive directory.
+    if !stripped
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let text = stripped.to_string_lossy();
+    if sandbox.sensitive_policy().is_sensitive(&text) {
+        return None;
+    }
+    Some(text.into_owned())
+}
+
+/// Attach structured `sandbox_blocked` metadata on failed tool outputs caused by OS sandbox or
+/// non-sensitive workspace-boundary confinement so interactive hosts can offer one-click retry.
+pub(crate) fn attach_sandbox_block_metadata(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    sandbox: &crate::sandbox::WorkspaceSandbox,
+    shell_report: &SandboxStatusReport,
+    output: &mut ToolExecutionOutput,
+) {
+    if !output.is_error || output.sandbox_blocked().is_some() {
+        return;
+    }
+    let combined: String = output.all_text_blocks().collect::<Vec<_>>().join("\n");
+    if combined.contains("sensitive-file policy") {
+        return;
+    }
+    let exit = output.metadata.as_ref().and_then(|m| m.get("exit_code"));
+    if exit.is_none()
+        && combined.contains("escapes workspace sandbox")
+        && !sandbox.host_full_access()
+    {
+        let needs_write = matches!(
+            tool_name,
+            "edit_file" | "write_file" | "delete_file" | "apply_patch" | "shell" | "proc_start"
+        );
+        let raw_path = if matches!(tool_name, "shell" | "proc_start") {
+            arguments.get("cwd").and_then(serde_json::Value::as_str)
+        } else if tool_name == "apply_patch" {
+            None
+        } else {
+            arguments.get("path").and_then(serde_json::Value::as_str)
+        };
+        let target_path = raw_path.and_then(|p| candidate_grant_dir(p, sandbox));
+        let label = raw_path.unwrap_or("path outside workspace");
+        output.set_sandbox_blocked(SandboxBlockInfo {
+            kind: SandboxBlockedKind::WorkspaceBoundary,
+            summary: format!("path `{label}` is outside the workspace boundary"),
+            target_path,
+            needs_write,
+        });
+        return;
+    }
+    if tool_name == "shell" && shell_report.enforcement != SandboxEnforcementLevel::Unconfined {
+        let Some(exit_code) = exit
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+        else {
+            return;
+        };
+        if let Some(info) = classify_sandbox_denial(exit_code, &combined, "", shell_report) {
+            output.set_sandbox_blocked(info);
+        }
+    }
+}
+
 fn looks_like_sandbox_network_denial(combined_lower: &str) -> bool {
     const NEEDLES: &[&str] = &[
-        "timed out",
-        "etimedout",
-        "wsaetimedout",
         "network is unreachable",
         "enetunreach",
         "host is unreachable",
         "ehostunreach",
-        "temporary failure in name resolution",
-        "could not resolve host",
-        "could not connect",
-        "failed to connect",
-        "connection refused",
-        "econnrefused",
-        "name or service not known",
-        "getaddrinfo failed",
         "winerror 10013",
         "os error 10013",
         "error 10013",
@@ -190,17 +305,7 @@ fn looks_like_sandbox_network_denial(combined_lower: &str) -> bool {
         "(10013)",
         "[10013]",
         "wsaeacces",
-        "winerror 10060",
-        "os error 10060",
-        "error 10060",
-        "error: 10060",
-        "code 10060",
-        "(10060)",
-        "[10060]",
-        "no such host is known",
-        "failed to establish a new connection",
         "network access is blocked",
-        "socket.gaierror",
     ];
     NEEDLES.iter().any(|needle| combined_lower.contains(needle))
 }
@@ -323,13 +428,8 @@ mod tests {
             assert!(hint.contains("OS sandbox"), "{hint}");
         }
 
-        let net_hint = sandbox_denial_hint(
-            6,
-            "",
-            "curl: (6) Could not resolve host: example.com",
-            &active,
-        )
-        .expect("network denial hint");
+        let net_hint = sandbox_denial_hint(1, "", "connect: network is unreachable", &active)
+            .expect("network denial hint");
         assert_eq!(
             net_hint,
             "\n[hint: blocked by OS sandbox (windows-appcontainer): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
@@ -353,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_denial_hint_covers_windows_curl_exit_28_and_linux_network_unreachable() {
+    fn sandbox_escalation_requires_evidence_beyond_exit_code_or_connection_failure() {
         let win_sandbox = SandboxStatusReport {
             mode: elfin_ir::SandboxModeKind::InPlaceWorkspace,
             backend: "windows-appcontainer".to_string(),
@@ -369,40 +469,35 @@ mod tests {
             ..win_sandbox.clone()
         };
 
-        // Windows AppContainer WFP silent timeout via `curl.exe -s` (exit 28, empty stderr).
-        let silent_timeout = sandbox_denial_hint(28, "", "", &win_sandbox)
-            .expect("curl exit 28 silent timeout must emit network hint");
-        assert_eq!(
-            silent_timeout,
-            "\n[hint: blocked by OS sandbox (windows-appcontainer): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
-        );
-
-        // Windows curl/Winsock phrases (exit 1/7/28).
         for (code, stderr) in [
+            (6, ""),
+            (7, ""),
+            (28, ""),
+            (7, "build failed"),
+            (6, "curl: (6) Could not resolve host: example.com"),
+            (1, "Temporary failure in name resolution"),
             (28, "curl: (28) Operation timed out after 5001 milliseconds"),
             (7, "curl: (7) Failed to connect to example.com port 443"),
             (
                 1,
                 "TimeoutError: [WinError 10060] A connection attempt failed",
             ),
-            (1, "OSError: [WinError 10013] WSAEACCES"),
-            (1, "Error: Could not connect to host (os error 10060)"),
             (1, "tcp connect error: Connection refused"),
         ] {
-            let hint = sandbox_denial_hint(code, "", stderr, &win_sandbox).unwrap_or_else(|| {
-                panic!("expected network hint for code={code}, stderr={stderr}")
-            });
-            assert!(
-                hint.contains("--sandbox-allow-domain")
-                    && hint.contains("--sandbox-allow-preset <rust|node|python|github>"),
-                "{hint}"
+            assert_eq!(
+                sandbox_denial_hint(code, "", stderr, &win_sandbox),
+                None,
+                "{stderr}"
             );
         }
+        assert!(
+            sandbox_denial_hint(1, "", "OSError: [WinError 10013] WSAEACCES", &win_sandbox)
+                .is_some_and(|hint| hint.contains("--sandbox-allow-domain"))
+        );
 
         // Linux bwrap `--unshare-net` failures.
         for stderr in [
             "curl: (7) Couldn't connect to server: Network is unreachable",
-            "Temporary failure in name resolution",
             "connect: Network is unreachable",
         ] {
             let hint = sandbox_denial_hint(1, "", stderr, &linux_sandbox)

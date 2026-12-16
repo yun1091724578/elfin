@@ -19,6 +19,7 @@ elfin-context.workspace = true
 elfin-permission.workspace = true
 elfin-provider.workspace = true
 elfin-tools.workspace = true
+elfin-web.workspace = true
 elfin-session.workspace = true
 elfin-engine.workspace = true
 elfin-host.workspace = true
@@ -29,6 +30,9 @@ tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true
 serde_json.workspace = true
 crossterm.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.2"
 
 [dev-dependencies]
 async-trait.workspace = true

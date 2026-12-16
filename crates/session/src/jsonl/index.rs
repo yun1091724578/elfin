@@ -260,12 +260,110 @@ pub(crate) fn list(
         .iter()
         .max_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
         .map(|entry| entry.0.clone());
+
+    let mut summaries = Vec::with_capacity(entries.len());
+    for (sid, path, mtime, _) in &entries {
+        if cancel.is_cancelled() {
+            return Err(SessionStoreError::Cancelled(
+                "session directory list cancelled".to_string(),
+            ));
+        }
+        let updated_at_ms = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (message_count, preview) = read_session_summary_bounded(path, cancel);
+        summaries.push(elfin_ir::SessionSummary {
+            session_id: sid.clone(),
+            updated_at_ms,
+            message_count,
+            preview,
+        });
+    }
+    summaries.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
     let mut session_ids: Vec<_> = entries.into_iter().map(|e| e.0).collect();
     session_ids.sort();
     Ok(elfin_ir::SessionListResponse {
         session_ids,
         latest,
+        summaries,
     })
+}
+
+const SUMMARY_PREVIEW_MAX_CHARS: usize = 72;
+const SUMMARY_MAX_PARSE_LINE_BYTES: usize = 256 * 1024;
+const SUMMARY_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Best-effort bounded scan of one JSONL session file to extract message count and first user
+/// prompt preview without materializing giant tool-output payloads in memory.
+fn read_session_summary_bounded(path: &Path, cancel: &CancelToken) -> (usize, String) {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, String::new());
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut message_count = 0usize;
+    let mut preview = String::new();
+    let mut total_bytes = 0usize;
+    let mut line = String::new();
+
+    loop {
+        if cancel.is_cancelled() || total_bytes >= SUMMARY_MAX_TOTAL_BYTES {
+            break;
+        }
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains("\"kind\":\"header\"") {
+            continue;
+        }
+        if trimmed.len() <= SUMMARY_MAX_PARSE_LINE_BYTES {
+            if let Ok(parsed) = serde_json::from_str::<super::codec::JournalLine>(trimmed) {
+                match parsed {
+                    super::codec::JournalLine::Header { .. } => {}
+                    super::codec::JournalLine::Snapshot {
+                        dropped_prefix_messages,
+                        messages,
+                        ..
+                    } => {
+                        message_count = dropped_prefix_messages.saturating_add(messages.len());
+                        if preview.is_empty() {
+                            preview = elfin_ir::extract_session_preview(
+                                &messages,
+                                SUMMARY_PREVIEW_MAX_CHARS,
+                            );
+                        }
+                    }
+                    super::codec::JournalLine::Append { messages, .. } => {
+                        message_count = message_count.saturating_add(messages.len());
+                        if preview.is_empty() {
+                            preview = elfin_ir::extract_session_preview(
+                                &messages,
+                                SUMMARY_PREVIEW_MAX_CHARS,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        // Oversized line (e.g. huge tool result): count one message cheaply without full parse.
+        if trimmed.contains("\"kind\":\"append\"") && trimmed.contains("\"messages\":[{") {
+            message_count = message_count.saturating_add(1);
+        }
+    }
+    (message_count, preview)
 }
 
 #[cfg(test)]
@@ -337,6 +435,28 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, SessionStoreError::Cancelled(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_populates_recency_sorted_summaries_with_preview_and_count() {
+        let dir = temp_dir("summaries");
+        let id = "demo-sess";
+        let path = dir.join(encode_session_filename(id));
+        let content = format!(
+            "{{\"kind\":\"header\",\"v\":1,\"session_id\":\"{id}\"}}\n\
+             {{\"kind\":\"append\",\"v\":1,\"version\":1,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"Inspect Skydive architecture\"}}],\"timestamp\":100}}]}}\n"
+        );
+        std::fs::write(&path, content).unwrap();
+
+        let diag = ScanDiagnostics::default();
+        let resp = list(&dir, &diag, &CancelToken::new()).expect("list");
+        assert_eq!(resp.session_ids, vec![id.to_string()]);
+        assert_eq!(resp.summaries.len(), 1);
+        assert_eq!(resp.summaries[0].session_id, id);
+        assert_eq!(resp.summaries[0].message_count, 1);
+        assert_eq!(resp.summaries[0].preview, "Inspect Skydive architecture");
+        assert!(resp.summaries[0].updated_at_ms > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

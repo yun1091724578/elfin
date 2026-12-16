@@ -3,6 +3,7 @@
 use crate::error::{preserve_remote_error, EngineError, EngineResult};
 use crate::session::StoreCallCtx;
 use corin::core::{CallOptions, Ctx, Level};
+use elfin_contracts::approval::ApprovalRuleStorage;
 use elfin_contracts::{PermissionContractClient, ToolsContractClient};
 use elfin_ir::{
     ClearSessionRulesRequest, APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
@@ -53,7 +54,8 @@ pub(crate) async fn release_session_resources(
             }
         }
     };
-    if supports(PERMISSION_SERVICE_KEY, "clear_session_rules") {
+    let permission_owns_rules = supports(PERMISSION_SERVICE_KEY, "clear_session_rules");
+    if permission_owns_rules {
         let client = PermissionContractClient::new(ctx).with_options(options());
         record(
             settle(
@@ -65,10 +67,17 @@ pub(crate) async fn release_session_resources(
             )
             .await,
         );
-    } else if supports(APPROVAL_SERVICE_KEY, "clear_session_rules") {
-        // Legacy fallback only when permission@1 is not mounted; under ADR 0005,
-        // permission@1 is the sole session-rule store and approval@1 is stateless
-        // (with approval@1::clear_session_rules denied by host RBAC).
+    }
+    let storage = ctx
+        .get(ApprovalRuleStorage::KEY)
+        .and_then(|value| value.downcast::<ApprovalRuleStorage>());
+    let clear_approval = match storage.as_deref() {
+        Some(ApprovalRuleStorage::Stateless) => false,
+        Some(ApprovalRuleStorage::Session) => true,
+        // Preserve v1 compatibility for third-party plugins without metadata.
+        None => !permission_owns_rules && supports(APPROVAL_SERVICE_KEY, "clear_session_rules"),
+    };
+    if clear_approval {
         let client = crate::policy::ApprovalContractClient::new(ctx).with_options(options());
         record(
             settle(

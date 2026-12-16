@@ -341,6 +341,7 @@ async fn authorize_tool_call(
         current_mode: None,
         risk_reason: None,
         switchable_modes: Vec::new(),
+        sandbox_escalation: None,
     };
 
     let tool_cancel = env.run_cancel.child();
@@ -403,6 +404,7 @@ async fn authorize_tool_call(
             parallel_safe: tool_ctx.parallel_safe,
             annotations: tool_ctx.annotations.clone(),
             consecutive_identical_calls: tool_ctx.consecutive_identical_calls,
+            sandbox_escalation: None,
         };
         // Human approval wait time is bounded by `tool_cancel` (run cancel + wall_deadline),
         // not by per-tool execution timeout (`effective_timeout`), which starts after approval.
@@ -507,7 +509,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         auth.deadline,
         &auth.tool_cancel,
         env,
-        delta_tx,
+        delta_tx.clone(),
     )
     .await
     {
@@ -521,6 +523,60 @@ pub(crate) async fn execute_single_tool_with_deltas(
             };
         }
     };
+
+    // On-demand sandbox escalation & single retry: when a tool fails due to OS sandbox or
+    // non-sensitive workspace-boundary confinement (never Hard Deny), ask `permission@1` ->
+    // `approval@1` for an explicit user escalation, mint a fresh single-use L2 token, and retry
+    // at most once without restarting the session.
+    if let Some(block_info) = output.sandbox_blocked() {
+        if !auth.tool_cancel.is_cancelled()
+            && env.ctx.get(PERMISSION_SERVICE_KEY).is_some()
+            && env.ctx.get(elfin_ir::APPROVAL_SERVICE_KEY).is_some()
+        {
+            if let Some(retry_token) =
+                request_sandbox_escalation_token(env, &auth.tool_ctx, &auth.tool_cancel, block_info)
+                    .await
+            {
+                let retry_scoped_ctx;
+                let retry_ctx = match retry_token {
+                    Some(tok) => {
+                        retry_scoped_ctx = env.ctx.intercept(
+                            TOOLS_SERVICE_KEY,
+                            serde_json::json!({ "permission_token": tok }),
+                        );
+                        &retry_scoped_ctx
+                    }
+                    None => env.ctx,
+                };
+                let retry_deadline =
+                    compute_clamped_deadline(env.effective_timeout, env.wall_deadline);
+                match invoke_tools_service(
+                    retry_ctx,
+                    call,
+                    &auth.tool_ctx,
+                    retry_deadline,
+                    &auth.tool_cancel,
+                    env,
+                    delta_tx,
+                )
+                .await
+                {
+                    Ok(retry_out) => output = retry_out,
+                    Err((terminal_result, dispatched)) => {
+                        let duration_ms = exec_started.elapsed().as_millis() as u64;
+                        return if dispatched {
+                            ExecutedToolResult::dispatched_without_metadata(
+                                terminal_result,
+                                duration_ms,
+                            )
+                        } else {
+                            ExecutedToolResult::not_dispatched(terminal_result)
+                        };
+                    }
+                }
+            }
+        }
+    }
     let duration_ms = exec_started.elapsed().as_millis() as u64;
 
     // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
@@ -565,6 +621,42 @@ pub(crate) async fn execute_single_tool_with_deltas(
     }
     let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
     build_tool_result(call, output, env.clock, true, duration_ms)
+}
+
+/// Ask `permission@1::evaluate` (which enforces Hard Deny and delegates to `approval@1::decide`)
+/// whether a sandbox-blocked tool invocation may retry once after user-approved escalation.
+/// Returns `Some(decision_token)` when approved, or `None` when denied/timed out/cancelled.
+async fn request_sandbox_escalation_token(
+    env: &ToolExecEnv<'_>,
+    tool_ctx: &ToolCallContext,
+    tool_cancel: &CancelToken,
+    block_info: elfin_ir::SandboxBlockInfo,
+) -> Option<Option<String>> {
+    let esc_req = PermissionCheckRequest {
+        session_id: tool_ctx.session_id.clone(),
+        run_id: tool_ctx.run_id.clone(),
+        turn: tool_ctx.turn,
+        tool_call_id: tool_ctx.tool_call_id.clone(),
+        tool_name: tool_ctx.tool_name.clone(),
+        arguments: tool_ctx.arguments.clone(),
+        read_only: tool_ctx.read_only,
+        parallel_safe: tool_ctx.parallel_safe,
+        annotations: tool_ctx.annotations.clone(),
+        consecutive_identical_calls: tool_ctx.consecutive_identical_calls,
+        sandbox_escalation: Some(block_info),
+    };
+    let perm_client = PermissionContractClient::new(env.ctx)
+        .with_options(CallOptions::new().with_cancel(tool_cancel.clone()));
+    let fut = perm_client.evaluate(esc_req);
+    let res = match env.wall_deadline {
+        Some(dl) => tokio::time::timeout_at(dl, fut).await.ok()?,
+        None => fut.await,
+    };
+    match res {
+        Ok(PermissionDecision::Allow { decision_token, .. })
+        | Ok(PermissionDecision::AllowWithArgs { decision_token, .. }) => Some(decision_token),
+        Ok(PermissionDecision::Deny { .. }) | Err(_) => None,
+    }
 }
 
 fn find_error_payload<'a>(
@@ -626,7 +718,16 @@ async fn invoke_tools_service(
         .get(TOOLS_SERVICE_KEY)
         .and_then(|d| d.adapter())
         .is_some_and(|iface| iface.is_method_stream("execute_stream"));
-    if !has_execute_stream {
+    // Built-in file mutations only produce a final result. A Corin stream
+    // closes on cancellation before the handler can report a completed commit.
+    // The unary RPC keeps the same authorization, cancellation and deadline,
+    // and lets the engine drain the result during the existing grace period.
+    let file_mutation = tool_ctx.annotations.source.as_deref() == Some("builtin")
+        && matches!(
+            call.name.as_str(),
+            "edit_file" | "write_file" | "delete_file" | "apply_patch"
+        );
+    if file_mutation || !has_execute_stream {
         let client = ToolsContractClient::new(ctx).with_options(opts);
         return match client.execute(req).await {
             Ok(out) => Ok(out),

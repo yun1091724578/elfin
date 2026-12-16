@@ -12,6 +12,26 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub(crate) fn resolve_session_store(
+    ctx: &Ctx,
+    config: &crate::config::EnginePluginConfig,
+) -> EngineResult<Arc<dyn SessionStore>> {
+    use crate::config::SessionBackendMode;
+    let required = config.require_session_service
+        || config.session_backend == SessionBackendMode::CorinService;
+    if required || config.session_backend == SessionBackendMode::Auto {
+        if ctx.get(SESSION_SERVICE_KEY).is_some() {
+            return Ok(Arc::new(CorinSessionStore::new(ctx.clone())));
+        }
+        if required {
+            return Err(EngineError::config(
+                "session_backend=corin_service (or require_session_service=true), but Corin `session@1` service is not mounted (fail-closed)",
+            ));
+        }
+    }
+    Ok(Arc::new(InMemorySessionStore::new()))
+}
+
 struct StoredSession {
     instance: u64,
     last_write_seq: u64,
@@ -223,9 +243,38 @@ impl SessionStore for InMemorySessionStore {
                 .iter()
                 .max_by_key(|(_, entry)| entry.last_write_seq)
                 .map(|(id, _)| id.clone());
+            let mut ranked: Vec<(u64, elfin_ir::SessionSummary)> = map
+                .iter()
+                .map(|(id, entry)| {
+                    let updated_at_ms = entry
+                        .messages
+                        .last()
+                        .map(|m| match m {
+                            elfin_ir::Message::User { timestamp, .. } => *timestamp,
+                            elfin_ir::Message::Assistant(a) => a.timestamp,
+                            elfin_ir::Message::ToolResult(t) => t.timestamp,
+                        })
+                        .unwrap_or(0);
+                    (
+                        entry.last_write_seq,
+                        elfin_ir::SessionSummary {
+                            session_id: id.clone(),
+                            updated_at_ms,
+                            message_count: entry.messages.len(),
+                            preview: elfin_ir::extract_session_preview(&entry.messages, 72),
+                        },
+                    )
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.session_id.cmp(&b.1.session_id))
+            });
+            let summaries = ranked.into_iter().map(|(_, s)| s).collect();
             Ok(elfin_ir::SessionListResponse {
                 session_ids: map.keys().cloned().collect(),
                 latest,
+                summaries,
             })
         })
     }

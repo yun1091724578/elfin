@@ -4,8 +4,7 @@ use crate::config::{validate_config, ContextPluginConfig};
 use crate::error::{to_abi_error_payload, ContextError, ContextResult};
 use crate::estimate::estimate_context_tokens;
 use crate::policy::{
-    ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, PreparedContext,
-    ProviderContextSummarizer,
+    ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, ProviderContextSummarizer,
 };
 use corin::core::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{CancelToken, Ctx, ErrorPayload};
@@ -113,10 +112,9 @@ impl ContextService {
         } else {
             let policy = self.default_policy();
             let level = req.compaction_level;
-            let prepared = policy
+            policy
                 .prepare_owned(req, level, &self.plugin_ctx, cancel)
-                .await?;
-            Ok(to_prepare_response(prepared))
+                .await
         }
     }
 
@@ -132,9 +130,7 @@ impl ContextService {
             let prepared = policy
                 .on_overflow_owned(req.prepare, req.attempt, &self.plugin_ctx, cancel)
                 .await?;
-            Ok(ContextOverflowResponse {
-                prepared: prepared.map(to_prepare_response),
-            })
+            Ok(ContextOverflowResponse { prepared })
         }
     }
 
@@ -148,9 +144,7 @@ impl ContextService {
         } else {
             let policy = self.default_policy();
             let prepared = policy.compact_owned(req, &self.plugin_ctx, cancel).await?;
-            Ok(ContextOverflowResponse {
-                prepared: prepared.map(to_prepare_response),
-            })
+            Ok(ContextOverflowResponse { prepared })
         }
     }
 
@@ -172,8 +166,7 @@ async fn prepare_with_policy(
     cancel: &CancelToken,
 ) -> ContextResult<ContextPrepareResponse> {
     let view = ContextView::from_request(&req, plugin_ctx, cancel);
-    let prepared = policy.prepare_context(view).await?;
-    Ok(to_prepare_response(prepared))
+    policy.prepare_context(view).await
 }
 
 async fn on_overflow_with_policy(
@@ -184,9 +177,7 @@ async fn on_overflow_with_policy(
 ) -> ContextResult<ContextOverflowResponse> {
     let view = ContextView::from_request(&req.prepare, plugin_ctx, cancel);
     let prepared = policy.on_context_overflow(view, req.attempt).await?;
-    Ok(ContextOverflowResponse {
-        prepared: prepared.map(to_prepare_response),
-    })
+    Ok(ContextOverflowResponse { prepared })
 }
 
 async fn compact_with_policy(
@@ -197,18 +188,7 @@ async fn compact_with_policy(
 ) -> ContextResult<ContextOverflowResponse> {
     let view = ContextView::from_request(&req, plugin_ctx, cancel);
     let prepared = policy.compact_context(view).await?;
-    Ok(ContextOverflowResponse {
-        prepared: prepared.map(to_prepare_response),
-    })
-}
-
-fn to_prepare_response(prepared: PreparedContext) -> ContextPrepareResponse {
-    ContextPrepareResponse {
-        context: prepared.context,
-        new_checkpoint: prepared.new_checkpoint,
-        decision: prepared.decision,
-        summarizer_usage: prepared.summarizer_usage,
-    }
+    Ok(ContextOverflowResponse { prepared })
 }
 
 #[corin::service_impl]

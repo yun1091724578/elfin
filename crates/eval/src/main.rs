@@ -1005,8 +1005,10 @@ async fn main() -> ExitCode {
         for c in &report.cases {
             let mark = if c.passed { "PASS" } else { "FAIL" };
             println!(
-                "  [{mark}] {} ({}) {}ms spans={} {:?}",
-                c.id, c.category, c.elapsed_ms, c.trace_spans, c.failure_reasons
+                "  [{mark}] {} ({}) {}ms setup={}ms tools.mount={}ms run={}ms tools.list={}ms first_chunk={} spans={} {:?}",
+                c.id, c.category, c.elapsed_ms, c.setup_ms, c.tools_mount_ms, c.run_ms, c.tool_list_ms,
+                c.first_chunk_ms.map_or_else(|| "none".into(), |ms| format!("{ms}ms")),
+                c.trace_spans, c.failure_reasons
             );
         }
     }

@@ -6,6 +6,31 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Structured category of a sandbox restriction hit by a tool invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBlockedKind {
+    /// OS sandbox denied filesystem read/write (e.g. `.git`, build cache, toolchain).
+    Filesystem,
+    /// OS sandbox denied outbound network access.
+    Network,
+    /// `WorkspaceSandbox` blocked a non-sensitive path outside workspace / configured roots.
+    WorkspaceBoundary,
+}
+
+/// Structured sandbox-denial signal attached to tool result metadata and escalation prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxBlockInfo {
+    pub kind: SandboxBlockedKind,
+    pub summary: String,
+    /// Optional non-sensitive target directory eligible for session/project whitelist grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Whether granting `target_path` requires write access (vs read-only).
+    #[serde(default)]
+    pub needs_write: bool,
+}
+
 /// Effective OS-level containment strength achieved by the active sandbox backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,7 +150,7 @@ impl SandboxStatusReport {
     /// Render a single-line status badge suitable for CLI headers and diagnostics.
     ///
     /// Examples:
-    /// - `"sandbox: workspace (windows-appcontainer, full, net=off)"`
+    /// - `"sandbox: workspace (windows-appcontainer, enforced, net=off)"`
     /// - `"sandbox: workspace (linux-bwrap, partial: network_unrestricted)"`
     /// - `"sandbox: off (unconfined)"`
     pub fn summary_badge(&self) -> String {
@@ -154,10 +179,10 @@ impl SandboxStatusReport {
                     "net=on"
                 };
                 if self.gaps.is_empty() {
-                    format!("sandbox: {mode_label} ({backend_label}, full, {net})")
+                    format!("sandbox: {mode_label} ({backend_label}, enforced, {net})")
                 } else {
                     format!(
-                        "sandbox: {mode_label} ({backend_label}, full, {net}; {})",
+                        "sandbox: {mode_label} ({backend_label}, enforced, {net}; {})",
                         self.gaps.join(", ")
                     )
                 }
@@ -316,7 +341,7 @@ mod tests {
         };
         assert_eq!(
             full.summary_badge(),
-            "sandbox: workspace (windows-appcontainer, full, net=off)"
+            "sandbox: workspace (windows-appcontainer, enforced, net=off)"
         );
 
         let partial = SandboxStatusReport {

@@ -105,6 +105,9 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
 
     let mut resolved = PathBuf::new();
     let mut root_anchored = false;
+    let mut existing_prefix_needs_canon = false;
+    let mut deepest_existing = PathBuf::new();
+    let mut missing_tail: Vec<OsString> = Vec::new();
     let mut hops = 0usize;
 
     while let Some(comp) = queue.pop_front() {
@@ -112,11 +115,17 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
             OwnedComponent::Prefix(prefix) => {
                 resolved.push(prefix);
                 root_anchored = false;
+                existing_prefix_needs_canon = false;
+                deepest_existing.clear();
+                missing_tail.clear();
             }
             OwnedComponent::RootDir => {
                 resolved.push(Component::RootDir.as_os_str());
                 let canon_root = std::fs::canonicalize(&resolved).ok()?;
                 resolved = strip_verbatim_prefix(&canon_root);
+                deepest_existing = resolved.clone();
+                missing_tail.clear();
+                existing_prefix_needs_canon = false;
                 root_anchored = true;
             }
             OwnedComponent::CurDir => {}
@@ -124,13 +133,23 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
                 if !root_anchored {
                     return None;
                 }
-                resolved.pop();
+                if missing_tail.pop().is_none() {
+                    resolved.pop();
+                    deepest_existing = resolved.clone();
+                } else {
+                    resolved.pop();
+                }
             }
             OwnedComponent::Normal(seg) => {
                 if !root_anchored {
                     return None;
                 }
                 let next = resolved.join(&seg);
+                if !missing_tail.is_empty() {
+                    resolved = next;
+                    missing_tail.push(seg);
+                    continue;
+                }
                 match std::fs::symlink_metadata(&next) {
                     Ok(meta) if is_reparse_link(&next, &meta) => {
                         if hops >= max_symlink_hops {
@@ -146,6 +165,9 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
                         }
                         if target.is_absolute() {
                             resolved.clear();
+                            deepest_existing.clear();
+                            missing_tail.clear();
+                            existing_prefix_needs_canon = false;
                             root_anchored = false;
                             push_components_front(&mut queue, &target);
                         } else {
@@ -156,6 +178,9 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
                                     .filter(|c| matches!(c, Component::Prefix(_)))
                                     .map(|c| PathBuf::from(c.as_os_str()));
                                 resolved.clear();
+                                deepest_existing.clear();
+                                missing_tail.clear();
+                                existing_prefix_needs_canon = false;
                                 root_anchored = false;
                                 if let Some(pfx) = prefix_only {
                                     resolved = pfx;
@@ -165,11 +190,13 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
                         }
                     }
                     Ok(_) => {
-                        let canon = std::fs::canonicalize(&next).ok()?;
-                        resolved = strip_verbatim_prefix(&canon);
+                        resolved = next;
+                        deepest_existing = resolved.clone();
+                        existing_prefix_needs_canon = true;
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => {
                         resolved = next;
+                        missing_tail.push(seg);
                     }
                     Err(_) => return None,
                 }
@@ -179,6 +206,14 @@ pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Opti
 
     if !root_anchored || resolved.as_os_str().is_empty() {
         return None;
+    }
+    if existing_prefix_needs_canon && !deepest_existing.as_os_str().is_empty() {
+        let canon = strip_verbatim_prefix(&std::fs::canonicalize(&deepest_existing).ok()?);
+        let mut final_path = canon;
+        for seg in missing_tail {
+            final_path.push(seg);
+        }
+        return Some(final_path);
     }
     Some(resolved)
 }

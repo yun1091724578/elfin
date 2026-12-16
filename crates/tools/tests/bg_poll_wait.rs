@@ -3,7 +3,7 @@
 //! backward-compatible streaming polls (`wait_for_exit: false`), disk-cap enforcement, and
 //! bounded tail-preserving output drain.
 
-use corin::core::App;
+use corin::core::{App, CallOptions};
 use elfin_contracts::ToolsContractClient;
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, UserContent};
 use elfin_tools::ToolsPlugin;
@@ -159,6 +159,57 @@ async fn proc_poll_wait_for_exit_blocks_past_progress_output_until_process_exits
     tokio::time::timeout(Duration::from_secs(5), app.close())
         .await
         .expect("app close");
+}
+
+#[tokio::test]
+async fn long_poll_returns_running_before_rpc_timeout_and_can_resume_without_replaying_output() {
+    let ws = TempWorkspace::new("bg_poll_rpc_deadline");
+    let app = App::new();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({"workspace_root": ws.path_str(), "enable_shell": true}),
+    )
+    .await
+    .expect("mount ToolsPlugin");
+    let client = ToolsContractClient::new(&app.root);
+
+    #[cfg(windows)]
+    let cmd = "echo START_MARKER & ping -n 4 127.0.0.1 >nul & echo END_MARKER";
+    #[cfg(unix)]
+    let cmd = "echo START_MARKER; sleep 2.5; echo END_MARKER";
+
+    let start = client
+        .execute(exec_req("proc_start", json!({"command": cmd})))
+        .await
+        .expect("start process");
+    let id = start.metadata.as_ref().unwrap()["proc_id"]
+        .as_str()
+        .unwrap();
+    let poll = || {
+        exec_req(
+            "proc_poll",
+            json!({
+                "proc_id": id, "wait_ms": 60_000, "wait_for_exit": true
+            }),
+        )
+    };
+    let pending = client
+        .execute_with(
+            poll(),
+            CallOptions::new().with_timeout(Duration::from_millis(1_500)),
+        )
+        .await
+        .expect("poll should reply before the caller deadline");
+    assert_eq!(pending.metadata.as_ref().unwrap()["running"], true);
+    assert!(text_of(&pending).contains("START_MARKER"));
+
+    let done = client.execute(poll()).await.expect("resume poll");
+    let metadata = done.metadata.as_ref().unwrap();
+    assert_eq!(metadata["running"], false);
+    assert_eq!(metadata["exit_code"], 0);
+    assert!(text_of(&done).contains("END_MARKER"));
+    assert!(!text_of(&done).contains("START_MARKER"));
+    app.close().await;
 }
 
 #[tokio::test]

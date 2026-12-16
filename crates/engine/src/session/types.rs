@@ -316,6 +316,7 @@ pub trait SessionStore: Send + Sync + 'static {
             Ok(elfin_ir::SessionListResponse {
                 session_ids: future.await?,
                 latest: None,
+                summaries: Vec::new(),
             })
         })
     }

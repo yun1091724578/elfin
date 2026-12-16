@@ -2,7 +2,7 @@ use super::core::{engine_error_message, CliService};
 use crate::config::{ProviderPreset, ResolvedUiMode};
 use crate::editor::FoldInspectEntry;
 use crate::render::Renderer;
-use crate::settings::CliSettings;
+use crate::settings::{CliSettings, ModelProfile};
 use corin::core::{run_blocking_io, CancelToken};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -13,6 +13,24 @@ use std::time::{Duration, Instant};
 
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIPBOARD_WRITE_CHUNK_BYTES: usize = 8192;
+
+/// Outcome of the interactive `/model` selector (supports saved profiles, models, and adding new
+/// profiles).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelPickOutcome {
+    SwitchProfile(String),
+    SwitchModel(String),
+    AddProfile,
+    Cancelled,
+}
+
+/// Outcome of the interactive `/resume` / `/sessions` picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionPickOutcome {
+    Existing(String),
+    NewFresh,
+    Cancelled,
+}
 
 impl CliService {
     /// Validate before transferring ownership of transient UI state.
@@ -136,81 +154,312 @@ impl CliService {
         out
     }
 
-    /// Open interactive `/model` selector menu; returns `Ok(Some(model_id))` when chosen.
+    /// Open interactive `/model` selector menu showing saved profiles, active-provider models,
+    /// `+ Add / Save new model profile...`, and `Custom model ID...`.
     pub(crate) async fn pick_model_interactive(
         &self,
         current_model: &str,
         settings: &CliSettings,
         cancel: CancelToken,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<ModelPickOutcome, String> {
+        let profile_names: Vec<String> = settings.profiles.keys().cloned().collect();
         let candidates = self
             .collect_model_picker_candidates(current_model, settings)
             .await;
-        let mut labels: Vec<String> = candidates
-            .iter()
-            .map(|id| {
-                if id == current_model {
-                    format!("{id} (active)")
+
+        let mut labels: Vec<String> =
+            Vec::with_capacity(profile_names.len() + candidates.len() + 2);
+        for name in &profile_names {
+            if let Some(prof) = settings.profiles.get(name) {
+                let prov = prof.provider.as_deref().unwrap_or("deepseek");
+                let mdl = prof.model.as_deref().unwrap_or("(default)");
+                let active_tag = if settings.active_profile.as_deref() == Some(name.as_str()) {
+                    " (active)"
                 } else {
-                    id.clone()
-                }
-            })
-            .collect();
+                    ""
+                };
+                labels.push(format!("[profile] {name}  ({prov} · {mdl}){active_tag}"));
+            }
+        }
+        for id in &candidates {
+            if id == current_model {
+                labels.push(format!("{id} (active)"));
+            } else {
+                labels.push(id.clone());
+            }
+        }
+        let add_profile_idx = labels.len();
+        labels.push("+ Add / Save new model profile...".to_string());
         labels.push("Custom model ID...".to_string());
 
         let selected = self
             .io
             .select_menu(
-                "Select model (↑/↓ + Enter, Esc to cancel)",
+                "Select model or profile (↑/↓ + Enter, Esc to cancel)",
                 &labels,
                 cancel.clone(),
             )
             .await?;
 
         let Some(idx) = selected else {
-            return Ok(None);
+            return Ok(ModelPickOutcome::Cancelled);
         };
-        if idx < candidates.len() {
-            return Ok(Some(candidates[idx].clone()));
+        if idx < profile_names.len() {
+            return Ok(ModelPickOutcome::SwitchProfile(profile_names[idx].clone()));
         }
-        self.prompt_setting_field("Custom model ID", current_model, cancel)
-            .await
+        let model_idx = idx - profile_names.len();
+        if model_idx < candidates.len() {
+            return Ok(ModelPickOutcome::SwitchModel(candidates[model_idx].clone()));
+        }
+        if idx == add_profile_idx {
+            return Ok(ModelPickOutcome::AddProfile);
+        }
+        match self
+            .prompt_setting_field("Custom model ID", current_model, cancel)
+            .await?
+        {
+            Some(id) => Ok(ModelPickOutcome::SwitchModel(id)),
+            None => Ok(ModelPickOutcome::Cancelled),
+        }
     }
 
-    /// Query `engine@1::list_sessions` and open interactive `/resume` session selector.
+    /// Query `engine@1::list_sessions` and open interactive recency-sorted session selector
+    /// showing relative age, message count, first user prompt preview, plus `+ Start new session`.
     pub(crate) async fn pick_session_interactive(
         &self,
         current_session: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<SessionPickOutcome, String> {
         let resp = self
             .engine
             .list_sessions_with(self.engine_call_opts())
             .await
             .map_err(|e| engine_error_message(&e))?;
-        if resp.session_ids.is_empty() {
+        let entries = crate::session_ux::build_session_menu_entries(
+            &resp,
+            current_session,
+            elfin_ir::now_ms(),
+        );
+        if entries.is_empty() {
             return Err("no saved sessions found".to_string());
         }
-        let labels: Vec<String> = resp
-            .session_ids
+        let mut labels: Vec<String> = entries.iter().map(|e| e.label.clone()).collect();
+        labels.push("+ Start new session".to_string());
+        let selected = self
+            .io
+            .select_menu(
+                "Sessions (newest first, ↑/↓ + Enter, Esc to cancel)",
+                &labels,
+                self.lifecycle_cancel.clone(),
+            )
+            .await?;
+
+        Ok(match selected {
+            Some(idx) if idx < entries.len() => {
+                SessionPickOutcome::Existing(entries[idx].id.clone())
+            }
+            Some(_) => SessionPickOutcome::NewFresh,
+            None => SessionPickOutcome::Cancelled,
+        })
+    }
+
+    /// Print a concise recap of the last 2 exchanges in `session_id` after switching/resuming.
+    pub(crate) async fn render_session_recap(&self, session_id: &str, renderer: &Renderer) {
+        if renderer.mode() == ResolvedUiMode::Json {
+            return;
+        }
+        let Ok(snap) = self
+            .engine
+            .get_session_with(
+                elfin_ir::SessionRequest {
+                    session_id: session_id.to_owned(),
+                },
+                self.engine_call_opts(),
+            )
+            .await
+        else {
+            return;
+        };
+        if let Some(recap) = crate::session_ux::format_recent_session_recap(&snap.messages, 2) {
+            renderer.render_info(&recap);
+        }
+    }
+
+    /// Arrow-key selector for provider presets.
+    pub(crate) async fn select_provider_menu(
+        &self,
+        current: ProviderPreset,
+        cancel: CancelToken,
+    ) -> Result<Option<ProviderPreset>, String> {
+        const ALL: &[ProviderPreset] = &[
+            ProviderPreset::DeepSeek,
+            ProviderPreset::OpenAi,
+            ProviderPreset::Anthropic,
+            ProviderPreset::OpenRouter,
+            ProviderPreset::Moonshot,
+        ];
+        let labels: Vec<String> = ALL
             .iter()
-            .map(|id| {
-                if id == current_session {
-                    format!("{id} (current)")
+            .map(|p| {
+                let active = if *p == current { " (active)" } else { "" };
+                format!("{} — {}{active}", p.name(), p.default_base_url())
+            })
+            .collect();
+        let selected = self
+            .io
+            .select_menu(
+                "Select provider (↑/↓ + Enter, Esc to cancel)",
+                &labels,
+                cancel,
+            )
+            .await?;
+        Ok(selected.and_then(|idx| ALL.get(idx).copied()))
+    }
+
+    /// Arrow-key selector for wire API protocol.
+    pub(crate) async fn select_api_menu(
+        &self,
+        current: &str,
+        cancel: CancelToken,
+    ) -> Result<Option<String>, String> {
+        const APIS: &[&str] = &[
+            "openai-completions",
+            "openai-responses",
+            "anthropic-messages",
+        ];
+        let labels: Vec<String> = APIS
+            .iter()
+            .map(|a| {
+                if *a == current {
+                    format!("{a} (active)")
                 } else {
-                    id.clone()
+                    (*a).to_string()
                 }
             })
             .collect();
         let selected = self
             .io
             .select_menu(
-                "Resume session (↑/↓ + Enter, Esc to cancel)",
+                "Select wire API (↑/↓ + Enter, Esc to cancel)",
                 &labels,
-                self.lifecycle_cancel.clone(),
+                cancel,
             )
             .await?;
+        Ok(selected.and_then(|idx| APIS.get(idx).map(|s| (*s).to_string())))
+    }
 
-        Ok(selected.and_then(|idx| resp.session_ids.get(idx).cloned()))
+    /// Interactive wizard to add/save a reusable named model profile without clobbering existing
+    /// profiles or relays.
+    pub(crate) async fn run_add_profile_wizard(
+        &self,
+        settings: &mut CliSettings,
+        cancel: CancelToken,
+    ) -> Result<Option<String>, String> {
+        let Some(preset) = self
+            .select_provider_menu(ProviderPreset::DeepSeek, cancel.clone())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(api) = self
+            .select_api_menu(preset.default_api(), cancel.clone())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let base_url = self
+            .prompt_setting_field("base_url", preset.default_base_url(), cancel.clone())
+            .await?
+            .unwrap_or_else(|| preset.default_base_url().to_string());
+        let api_key = self
+            .prompt_secret_field(
+                "api_key (Enter to use env var)",
+                &format!("${{{}}}", preset.default_api_key_env()),
+                cancel.clone(),
+            )
+            .await?;
+        let model = self
+            .prompt_setting_field("model", preset.default_model(), cancel.clone())
+            .await?
+            .unwrap_or_else(|| preset.default_model().to_string());
+        let default_name = if settings.profiles.contains_key(preset.name()) {
+            format!("{}-{model}", preset.name())
+        } else {
+            preset.name().to_string()
+        };
+        let name = self
+            .prompt_setting_field("profile name", &default_name, cancel)
+            .await?
+            .unwrap_or(default_name);
+        let profile = ModelProfile {
+            provider: Some(preset.name().to_string()),
+            api: Some(api),
+            base_url: Some(base_url),
+            api_key,
+            api_key_env: None,
+            model: Some(model),
+        };
+        settings.upsert_profile(name.clone(), profile, true);
+        Ok(Some(name))
+    }
+
+    /// Arrow-key profile switcher / manager used from `/settings`.
+    pub(crate) async fn manage_profiles_menu(
+        &self,
+        next: &mut CliSettings,
+        cancel: CancelToken,
+    ) -> Result<bool, String> {
+        let names: Vec<String> = next.profiles.keys().cloned().collect();
+        let mut labels: Vec<String> = names
+            .iter()
+            .map(|n| {
+                let p = &next.profiles[n];
+                let prov = p.provider.as_deref().unwrap_or("deepseek");
+                let mdl = p.model.as_deref().unwrap_or("(default)");
+                let mark = if next.active_profile.as_deref() == Some(n.as_str()) {
+                    " (active)"
+                } else {
+                    ""
+                };
+                format!("{n}  ({prov} · {mdl}){mark}")
+            })
+            .collect();
+        let add_idx = labels.len();
+        labels.push("+ Add new profile...".to_string());
+        let del_idx = if !names.is_empty() {
+            let i = labels.len();
+            labels.push("- Delete a profile...".to_string());
+            Some(i)
+        } else {
+            None
+        };
+        let Some(idx) = self
+            .io
+            .select_menu(
+                "Model Profiles (↑/↓ + Enter, Esc to back)",
+                &labels,
+                cancel.clone(),
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        if idx < names.len() {
+            next.apply_profile(&names[idx])?;
+            return Ok(true);
+        }
+        if idx == add_idx {
+            return Ok(self.run_add_profile_wizard(next, cancel).await?.is_some());
+        }
+        if Some(idx) == del_idx {
+            if let Some(d_idx) = self
+                .io
+                .select_menu("Delete which profile?", &names, cancel)
+                .await?
+            {
+                return Ok(next.delete_profile(&names[d_idx]));
+            }
+        }
+        Ok(false)
     }
 
     /// Copy UTF-8 text to the OS clipboard via a managed child's stdin pipe off the Tokio executor
@@ -232,10 +481,20 @@ impl CliService {
         cmd: String,
         cancel: CancelToken,
     ) -> Result<String, String> {
-        if self.config.sandboxed {
+        let (_guard, sandboxed, read_only) = if let Some(ctrl) = &self.access_controller {
+            let (guard, snap) = ctrl.lock_verified().await?;
+            (
+                Some(guard),
+                snap.sandbox_status.mode == elfin_ir::SandboxModeKind::OfflineSnapshot,
+                snap.read_only,
+            )
+        } else {
+            (None, self.config.sandboxed, self.config.read_only)
+        };
+        if sandboxed {
             return Err("host quick shell is unavailable in sandbox mode".into());
         }
-        if self.config.read_only {
+        if read_only {
             return Err("host quick shell is unavailable in --read-only mode".into());
         }
         let cwd = PathBuf::from(self.config.workspace_label.as_deref().unwrap_or("."));

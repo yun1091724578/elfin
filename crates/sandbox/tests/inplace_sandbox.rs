@@ -299,6 +299,7 @@ fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
         home_dir: Some(PathBuf::from("/home/u")),
         toolchain_dirs: vec![PathBuf::from("/home/u/.cargo/bin")],
         extra_read_dirs: Vec::new(),
+        extra_write_dirs: Vec::new(),
         sensitive_targets: vec![SensitiveTarget {
             lexical_path: PathBuf::from("/home/u/ws/.env"),
             canonical_path: Some(PathBuf::from("/home/u/ws/.env")),
@@ -324,6 +325,7 @@ fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
         home_dir: Some(PathBuf::from("/Users/u")),
         toolchain_dirs: vec![PathBuf::from("/Users/u/.cargo")],
         extra_read_dirs: Vec::new(),
+        extra_write_dirs: Vec::new(),
         sensitive_targets: vec![SensitiveTarget {
             lexical_path: PathBuf::from("/Users/u/ws/.env"),
             canonical_path: Some(PathBuf::from("/Users/u/ws/.env")),

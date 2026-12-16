@@ -1,6 +1,6 @@
 # DeepSWE 20-Task Verifiable Benchmark Snapshots
 
-原始 `eval-out/` 目录包含大体积轨迹与本机路径，因此保持在 `.gitignore` 中。本目录保存经 [`eval-harness/export_benchmark_snapshot.py`](../../eval-harness/export_benchmark_snapshot.py) 脱敏导出的确定性聚合快照（按 `task_id` 排序，移除宿主机绝对路径），确保 `README.md` 中引用的所有数字均可直接从 Git 历史核对与 diff。
+原始 `eval-out/` 目录包含大体积轨迹与本机路径，因此保持在 `.gitignore` 中。本目录保存经 [`eval-harness/export_benchmark_snapshot.py`](../../eval-harness/export_benchmark_snapshot.py) 脱敏导出的确定性聚合快照（按 `task_id` 排序，移除宿主机绝对路径），便于在 Git 历史中核对各次评测结果并比较变化。
 
 > [!IMPORTANT]
 > **当前评测状态：端到端能力提升 `UNVERIFIED`**。以下历史 20 题数据均在 `full_manifest=false`（P2P 抽样 `716/44,649 = 1.60%`）、`require_new_branch=false`、`approval_mode=allow_all`、`prod_stack=None` 下采集，且 2026-12-12 与 2026-12-15 两份原报存在 **15/20 题验收尺子变化**，不可直接对比原报分数；唯一同口径比较见下方“统一判题器重放”表。

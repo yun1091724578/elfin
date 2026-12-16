@@ -5,8 +5,8 @@ use super::config::check_workspace_root_not_unsafe;
 use crate::error::SandboxError;
 use corin_process::{default_safe_env_allowlist, is_allowed_env_name};
 use elfin_fs::{
-    canonical_stays_within_root, is_path_inside_root, sanitize_path_env_value, sha256_bytes_hex,
-    strip_verbatim_prefix, user_home_dir,
+    canonical_stays_within_root, sanitize_path_env_value, sha256_bytes_hex, strip_verbatim_prefix,
+    user_home_dir,
 };
 pub use elfin_ir::path_policy::{HOME_SECRET_FILES, HOME_SECRET_SUBDIRS};
 use elfin_ir::{normalize_lexical_path, SensitivePathMatchKind, SensitivePathPolicy};
@@ -306,16 +306,16 @@ impl SensitivePathScanner {
                 format!("{rel_prefix}/{name_str}")
             };
             let abs_path = entry.path();
-            let Ok(meta) = abs_path.symlink_metadata() else {
-                continue;
-            };
-            let is_link = is_reparse_or_symlink(&meta);
-            let is_dir = !is_link && meta.is_dir();
 
             // Special-case `.git`: keep normal `.git` dirs/files readable (protected RO by OS
             // backends) unless explicitly denied by `extra_deny_paths`, while ALWAYS denying
             // `.git` symlinks and protecting `.git/hooks` + `.git/config`.
             if name_str.eq_ignore_ascii_case(".git") {
+                let Ok(meta) = abs_path.symlink_metadata() else {
+                    continue;
+                };
+                let is_link = is_reparse_or_symlink(&meta);
+                let is_dir = !is_link && meta.is_dir();
                 if is_link {
                     self.record_target(state, abs_path, &meta, SensitiveTargetKind::File);
                     continue;
@@ -338,7 +338,11 @@ impl SensitivePathScanner {
             }
 
             if self.policy.is_sensitive(&rel) {
-                let kind = if is_dir {
+                let Ok(meta) = abs_path.symlink_metadata() else {
+                    continue;
+                };
+                let is_link = is_reparse_or_symlink(&meta);
+                let kind = if !is_link && meta.is_dir() {
                     SensitiveTargetKind::Directory
                 } else {
                     SensitiveTargetKind::File
@@ -348,8 +352,24 @@ impl SensitivePathScanner {
                 continue;
             }
 
-            if is_dir && !is_skipped_heavy_dir(name_str) {
-                self.walk_dir_inner(state, &abs_path, &rel, depth + 1);
+            // Fast path: use `DirEntry::file_type()` (populated directly from `WIN32_FIND_DATA`
+            // / `d_type` with zero per-file `CreateFileW`/`lstat` syscalls) to skip non-directory
+            // files and heavy build directories; verify real non-reparse directories with
+            // `symlink_metadata()` before descending.
+            if is_skipped_heavy_dir(name_str) {
+                continue;
+            }
+            let maybe_dir = match entry.file_type() {
+                Ok(ft) => ft.is_dir() && !ft.is_symlink(),
+                Err(_) => true,
+            };
+            if maybe_dir {
+                let Ok(meta) = abs_path.symlink_metadata() else {
+                    continue;
+                };
+                if !is_reparse_or_symlink(&meta) && meta.is_dir() {
+                    self.walk_dir_inner(state, &abs_path, &rel, depth + 1);
+                }
             }
         }
     }
@@ -531,6 +551,108 @@ pub fn is_windows_system_root(path: &Path) -> bool {
     false
 }
 
+/// Precomputed canonical home-secret and AppData boundaries so batch checks (e.g.
+/// [`ToolchainDiscovery::filter_safe_read_dirs`]) resolve static roots ONCE instead of repeating
+/// thousands of per-candidate `CreateFileW` / `canonicalize` syscalls.
+struct HomeSecretBoundaries {
+    home_ancestors: Vec<PathBuf>,
+    home_secrets: Vec<PathBuf>,
+}
+
+impl HomeSecretBoundaries {
+    fn build(home_dir: Option<&Path>) -> Self {
+        let mut home_ancestors = Vec::new();
+        let mut home_secrets = Vec::new();
+        let resolve = |p: &Path| {
+            elfin_fs::resolve_path_with_ancestors(p, elfin_fs::DEFAULT_MAX_SYMLINK_HOPS)
+                .unwrap_or_else(|| strip_verbatim_prefix(p))
+        };
+        if let Some(home) = home_dir {
+            let home_canon = resolve(home);
+            home_ancestors.push(home_canon.clone());
+            for rel in HOME_SECRET_SUBDIRS.iter().chain(HOME_SECRET_FILES.iter()) {
+                home_secrets.push(resolve(&home_canon.join(rel)));
+            }
+            for rel in ["AppData", "AppData/Roaming", "AppData/Local"] {
+                home_ancestors.push(resolve(&home_canon.join(rel)));
+            }
+        }
+        #[cfg(windows)]
+        for env_key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                home_ancestors.push(resolve(Path::new(&val)));
+            }
+        }
+        Self {
+            home_ancestors,
+            home_secrets,
+        }
+    }
+
+    fn matches_lexical(candidate: &Path, policy: &SensitivePathPolicy) -> bool {
+        let stripped = strip_verbatim_prefix(candidate);
+        let text = stripped.to_string_lossy();
+        if policy.is_sensitive(&text) {
+            return true;
+        }
+        for comp in stripped.components() {
+            if let Component::Normal(seg) = comp {
+                if let Some(s) = seg.to_str() {
+                    let lower = s.to_ascii_lowercase();
+                    if lower == ".elfin"
+                        || lower == ".kube"
+                        || SensitivePathPolicy::is_sensitive_component(s)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Pure in-memory boundary check against an already-resolved canonical candidate path.
+    fn blocks_resolved(&self, resolved_candidate: &Path) -> bool {
+        // Reject `$HOME` / AppData roots AND any ancestor containing them (`/home`, `C:\Users`).
+        for anc in &self.home_ancestors {
+            if paths_equal(resolved_candidate, anc) || path_has_prefix(anc, resolved_candidate) {
+                return true;
+            }
+        }
+        // Bidirectional check against all SSOT home secret subdirs & files: reject descendants
+        // inside a secret AND ancestors that contain a secret (`$HOME/.config`, `$HOME/.cargo`).
+        for secret in &self.home_secrets {
+            if paths_equal(resolved_candidate, secret)
+                || path_has_prefix(resolved_candidate, secret)
+                || path_has_prefix(secret, resolved_candidate)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    let mut p_it = path.components();
+    for pre in prefix.components() {
+        let Some(cur) = p_it.next() else {
+            return false;
+        };
+        let eq = if cfg!(windows) {
+            cur.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&pre.as_os_str().to_string_lossy())
+        } else {
+            cur == pre
+        };
+        if !eq {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns `true` if `candidate` matches built-in sensitive components, `extra_deny_paths`,
 /// home-directory secret roots (from [`HOME_SECRET_SUBDIRS`] / [`HOME_SECRET_FILES`]), OR is an
 /// ancestor of `$HOME` / `%USERPROFILE%`, any home secret entry (e.g. `/home`, `C:\Users`,
@@ -540,69 +662,14 @@ pub fn is_sensitive_or_home_secret(
     home_dir: Option<&Path>,
     policy: &SensitivePathPolicy,
 ) -> bool {
-    let stripped = strip_verbatim_prefix(candidate);
-    let text = stripped.to_string_lossy();
-    if policy.is_sensitive(&text) {
+    if HomeSecretBoundaries::matches_lexical(candidate, policy) {
         return true;
     }
-    for comp in stripped.components() {
-        if let Component::Normal(seg) = comp {
-            if let Some(s) = seg.to_str() {
-                let lower = s.to_ascii_lowercase();
-                if lower == ".elfin"
-                    || lower == ".kube"
-                    || SensitivePathPolicy::is_sensitive_component(s)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(home) = home_dir {
-        let home_canon = home
-            .canonicalize()
-            .map(|p| strip_verbatim_prefix(&p))
-            .unwrap_or_else(|_| strip_verbatim_prefix(home));
-        // Bidirectional check: reject `$HOME` itself AND any ancestor of `$HOME` (`/home`, `C:\Users`).
-        if paths_equal(&stripped, &home_canon) || is_path_inside_root(&stripped, &home_canon) {
-            return true;
-        }
-        // Bidirectional check against all SSOT home secret subdirs & files: reject descendants
-        // inside a secret AND ancestors that contain a secret (`$HOME/.config`, `$HOME/.cargo`, `$HOME/.poetry`).
-        for rel in HOME_SECRET_SUBDIRS.iter().chain(HOME_SECRET_FILES.iter()) {
-            let secret = home_canon.join(rel);
-            if paths_equal(&stripped, &secret)
-                || is_path_inside_root(&secret, &stripped)
-                || is_path_inside_root(&stripped, &secret)
-            {
-                return true;
-            }
-        }
-        // Reject broad Windows AppData roots (`AppData`, `AppData/Roaming`, `AppData/Local`)
-        // while still allowing narrow leaf toolchains underneath (`AppData/Roaming/npm`, etc.).
-        for rel in ["AppData", "AppData/Roaming", "AppData/Local"] {
-            let appdata_root = home_canon.join(rel);
-            if paths_equal(&stripped, &appdata_root)
-                || is_path_inside_root(&stripped, &appdata_root)
-            {
-                return true;
-            }
-        }
-    }
-    #[cfg(windows)]
-    for env_key in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            let root = PathBuf::from(val);
-            let root_canon = root
-                .canonicalize()
-                .map(|p| strip_verbatim_prefix(&p))
-                .unwrap_or_else(|_| strip_verbatim_prefix(&root));
-            if paths_equal(&stripped, &root_canon) || is_path_inside_root(&stripped, &root_canon) {
-                return true;
-            }
-        }
-    }
-    false
+    let bounds = HomeSecretBoundaries::build(home_dir);
+    let resolved =
+        elfin_fs::resolve_path_with_ancestors(candidate, elfin_fs::DEFAULT_MAX_SYMLINK_HOPS)
+            .unwrap_or_else(|| strip_verbatim_prefix(candidate));
+    bounds.blocks_resolved(&resolved)
 }
 
 /// Explicit inputs for [`ToolchainDiscovery::discover_from_inputs`] (enables deterministic testing).
@@ -775,6 +842,12 @@ impl ToolchainDiscovery {
     ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
+        let home_bounds = HomeSecretBoundaries::build(home_dir);
+        let home_canon = home_dir.map(|h| {
+            h.canonicalize()
+                .map(|p| strip_verbatim_prefix(&p))
+                .unwrap_or_else(|_| strip_verbatim_prefix(h))
+        });
 
         for raw in candidates {
             if !raw.is_absolute() {
@@ -790,17 +863,21 @@ impl ToolchainDiscovery {
             if is_drive_or_fs_root(&canon) {
                 continue;
             }
-            if is_user_home_root(&canon, home_dir) {
+            if home_canon
+                .as_deref()
+                .is_some_and(|hc| paths_equal(&canon, hc))
+            {
                 continue;
             }
-            if paths_equal(&canon, ws_canon) || is_path_inside_root(ws_canon, &canon) {
+            if paths_equal(&canon, ws_canon) || path_has_prefix(&canon, ws_canon) {
                 continue;
             }
             if skip_windows_system_roots && is_windows_system_root(&canon) {
                 continue;
             }
-            if is_sensitive_or_home_secret(&raw, home_dir, policy)
-                || is_sensitive_or_home_secret(&canon, home_dir, policy)
+            if HomeSecretBoundaries::matches_lexical(&raw, policy)
+                || HomeSecretBoundaries::matches_lexical(&canon, policy)
+                || home_bounds.blocks_resolved(&canon)
             {
                 continue;
             }
@@ -820,12 +897,27 @@ impl ToolchainDiscovery {
 
 /// Resolve and validate the child working directory so it always stays inside `canonical_workspace`.
 pub fn resolve_sandbox_cwd(cmd: &Command, canonical_workspace: &Path) -> io::Result<PathBuf> {
+    resolve_sandbox_cwd_with_extra_writes(cmd, canonical_workspace, &[])
+}
+
+/// Resolve and validate the child working directory so it stays inside `canonical_workspace` or
+/// any explicitly configured writable root (`extra_write_dirs`).
+pub fn resolve_sandbox_cwd_with_extra_writes(
+    cmd: &Command,
+    canonical_workspace: &Path,
+    extra_write_dirs: &[PathBuf],
+) -> io::Result<PathBuf> {
     let raw = match cmd.get_current_dir() {
         Some(dir) => dir.to_path_buf(),
         None => canonical_workspace.to_path_buf(),
     };
     let canon = strip_verbatim_prefix(&raw.canonicalize()?);
-    if !canon.is_dir() || !canonical_stays_within_root(canonical_workspace, &canon) {
+    let within_allowed = canon.is_dir()
+        && (canonical_stays_within_root(canonical_workspace, &canon)
+            || extra_write_dirs
+                .iter()
+                .any(|root| canonical_stays_within_root(root, &canon)));
+    if !within_allowed {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(

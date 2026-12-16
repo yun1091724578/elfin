@@ -22,33 +22,8 @@ const DEFAULT_MAX_SPILL_FILES: usize = 64;
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SPILL_PRUNE_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// Context describing an impending or finished tool execution for policy evaluation.
-#[derive(Debug, Clone)]
-pub struct ToolCallContext {
-    pub session_id: String,
-    pub run_id: String,
-    pub turn: u32,
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub arguments: Value,
-    /// `true` when `tools@1::list` declared `ToolSpec.read_only == true`.
-    pub read_only: bool,
-    /// `true` when `tools@1::list` declared `ToolSpec.parallel_safe == true`.
-    pub parallel_safe: bool,
-    /// Extended governance annotations from `ToolSpec.annotations`.
-    pub annotations: elfin_ir::ToolAnnotations,
-    /// Trailing identical or period-2 oscillating call streak immediately preceding this call.
-    pub consecutive_identical_calls: u32,
-    /// Optional least-privilege rule suggestions propagated from `permission@1` to `approval@1`.
-    pub suggested_rules: Vec<elfin_ir::PermissionRule>,
-    /// Active permission mode propagated from `permission@1` to `approval@1`.
-    pub current_mode: Option<elfin_ir::PermissionMode>,
-    /// Optional concise risk explanation propagated from `permission@1` (e.g. Auto Mode classifier
-    /// reason or doom-loop warning).
-    pub risk_reason: Option<String>,
-    /// Alternative permission modes `permission@1` allows switching into from this prompt.
-    pub switchable_modes: Vec<elfin_ir::PermissionMode>,
-}
+pub use elfin_contracts::ApprovalDecision;
+pub use elfin_ir::ApprovalRequest as ToolCallContext;
 
 /// Decision returned by [`ToolPolicy::before_tool`].
 #[derive(Debug, Clone, PartialEq)]
@@ -60,19 +35,6 @@ pub enum ToolDecision {
     /// Reject execution fail-closed without invoking `tools@1::execute`, returning an error
     /// `ToolResultMessage` carrying `reason` so the model can recover or pivot.
     Deny { reason: String },
-}
-
-/// Decision returned by an [`ApprovalProvider`] for side-effecting tool calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApprovalDecision {
-    Approve,
-    /// Approve this invocation and register a least-privilege session rule with `permission@1`.
-    ApproveWithRule(elfin_ir::PermissionRule),
-    /// Approve this invocation and ask `permission@1` to atomically switch to `mode`.
-    ApproveAndSwitchMode(elfin_ir::PermissionMode),
-    Deny {
-        reason: String,
-    },
 }
 
 /// Async approval callback for tools requiring explicit confirmation (e.g. write/shell).
@@ -396,6 +358,7 @@ mod tests {
             current_mode: None,
             risk_reason: None,
             switchable_modes: Vec::new(),
+            sandbox_escalation: None,
         }
     }
 

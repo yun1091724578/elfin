@@ -1,3 +1,4 @@
+use crate::access::{SandboxEscalationApplier, SandboxEscalationChoice};
 use crate::editor::{
     display_width, flush_coordinated, inspect_folds_crossterm, read_prompt_crossterm_with_prefill,
     read_secret_line_crossterm, read_single_approval_key_crossterm, select_menu_crossterm,
@@ -97,6 +98,11 @@ pub trait TerminalIo: Send + Sync {
         _steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> BoxFuture<()> {
         self.watch_interrupt(cancel, stop)
+    }
+
+    /// A prompt owns the live line. Skip transient repaints until it yields.
+    fn prompt_active(&self) -> bool {
+        false
     }
 
     fn set_interrupt_watch_paused(&self, _paused: bool) {}
@@ -365,6 +371,10 @@ impl TerminalIo for StdTerminalIo {
         })
     }
 
+    fn prompt_active(&self) -> bool {
+        self.interrupt_paused.load(Ordering::Acquire) || crate::editor::steer_prompt_active()
+    }
+
     fn set_interrupt_watch_paused(&self, paused: bool) {
         self.interrupt_paused.store(paused, Ordering::Release);
         let _guard = self.watcher_in_raw.0.lock();
@@ -528,15 +538,15 @@ fn allows_blanket_session_tool_grant(
         && !annotations.open_world
 }
 
-/// Pure stateless terminal `approval@1` interaction adapter.
-///
-/// Never mutates permission state locally: scoped approvals (`p=allow <scope>`, and `a=session`
-/// for low-risk tools only) return a [`elfin_ir::PermissionRule`] and mode switches (`m`/`e`/`b`)
-/// return `ApproveAndSwitchMode`, keeping `permission@1` the single authoritative owner of all
-/// rules, modes, and audit records.
+/// Stateless terminal adapter for `approval@1`. The CLI asks its access
+/// controller to commit a mode switch before approving the current call.
+/// Standalone hosts receive `ApproveAndSwitchMode` for `permission@1` to apply.
+/// Session rules and audit records remain owned by `permission@1`.
 pub struct TerminalApprovalProvider {
     io: Arc<dyn TerminalIo>,
     json_mode: bool,
+    escalation_applier: std::sync::OnceLock<SandboxEscalationApplier>,
+    access_gate: std::sync::OnceLock<Arc<crate::access::AccessGate>>,
 }
 
 impl TerminalApprovalProvider {
@@ -545,7 +555,31 @@ impl TerminalApprovalProvider {
     }
 
     pub fn new_with_json(io: Arc<dyn TerminalIo>, json_mode: bool) -> Self {
-        Self { io, json_mode }
+        Self {
+            io,
+            json_mode,
+            escalation_applier: std::sync::OnceLock::new(),
+            access_gate: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn attach_access_controller(&self, ctrl: &Arc<crate::access::AccessController>) {
+        let _ = self.access_gate.set(ctrl.gate.clone());
+        self.attach_escalation_applier(ctrl.escalation_applier());
+    }
+
+    /// Attach a host-owned escalation applier enabling interactive one-shot unconfined retry,
+    /// directory grants, and live session Full Access promotion when a tool hits a sandbox block.
+    pub fn attach_escalation_applier(&self, applier: SandboxEscalationApplier) {
+        let _ = self.escalation_applier.set(applier);
+    }
+
+    /// Builder-style variant for tests and direct assembly.
+    pub fn with_escalation_applier(self, applier: Option<SandboxEscalationApplier>) -> Self {
+        if let Some(a) = applier {
+            self.attach_escalation_applier(a);
+        }
+        self
     }
 }
 
@@ -557,6 +591,8 @@ impl ApprovalProvider for TerminalApprovalProvider {
     ) -> BoxFuture<Result<ApprovalDecision, corin::core::ErrorPayload>> {
         let io = Arc::clone(&self.io);
         let json_mode = self.json_mode;
+        let escalation_applier = self.escalation_applier.get().cloned();
+        let access_gate = self.access_gate.get().cloned();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(approval_cancelled_error("approval prompt cancelled"));
@@ -565,6 +601,105 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 return Ok(ApprovalDecision::Deny {
                     reason: "interactive approval unavailable in --json mode (use --permission-mode bypass or --dangerously-skip-permissions)".to_string(),
                 });
+            }
+            if let Some(esc) = req.sandbox_escalation.as_ref() {
+                let Some(applier) = escalation_applier else {
+                    return Ok(ApprovalDecision::Deny {
+                        reason: "sandbox escalation unavailable in this host".to_string(),
+                    });
+                };
+                let _pause = InterruptWatchPauseGuard::pause(Arc::clone(&io), cancel.clone()).await;
+                if cancel.is_cancelled() {
+                    return Err(approval_cancelled_error("approval prompt cancelled"));
+                }
+                let clean_summary = sanitize_terminal_text(&esc.summary);
+                let clean_name = sanitize_terminal_text(&req.tool_name);
+                io.write_out(&format!("\n  [sandbox blocked] {clean_summary}"));
+                let confirm_replay = matches!(req.tool_name.as_str(), "shell" | "proc_start")
+                    || (!req.read_only && !req.annotations.idempotent);
+                if confirm_replay {
+                    let args = elfin_ir::redact_secrets_in_text(&req.arguments.to_string());
+                    io.write_out(&format!("\n  [retry arguments] {}\n  The first attempt may have changed state. Check its effects before repeating the entire operation.", sanitize_terminal_text(&args)));
+                }
+                let mut choices = vec!["y=retry once unconfined".to_string()];
+                if let Some(dir) = esc.target_path.as_deref() {
+                    let clean_dir = sanitize_terminal_text(dir);
+                    let access_word = if esc.needs_write { "write" } else { "read" };
+                    choices.push(format!("w=allow `{clean_dir}` ({access_word})"));
+                }
+                choices.push("f=full-access for session".to_string());
+                choices.push("n=deny".to_string());
+                io.write_out(&format!(
+                    "\n  [retry? (sandbox)] tool=`{clean_name}` [{}]: ",
+                    choices.join(" / ")
+                ));
+                io.flush();
+                let picked =
+                    match io.read_approval_key(cancel.clone()).await {
+                        Ok(Some(ch)) => match ch.to_ascii_lowercase() {
+                            'y' => Some(SandboxEscalationChoice::RetryOnceUnconfined {
+                                session_id: req.session_id.clone(),
+                                run_id: req.run_id.clone(),
+                                tool_call_id: req.tool_call_id.clone(),
+                                tool_name: req.tool_name.clone(),
+                            }),
+                            'w' if esc.target_path.is_some() => esc.target_path.as_ref().map(|p| {
+                                SandboxEscalationChoice::GrantDir {
+                                    dir: std::path::PathBuf::from(p),
+                                    writable: esc.needs_write,
+                                }
+                            }),
+                            'f' => Some(SandboxEscalationChoice::SwitchSessionFullAccess),
+                            _ => None,
+                        },
+                        Ok(None) => None,
+                        Err(msg) => {
+                            if cancel.is_cancelled() {
+                                return Err(approval_cancelled_error(msg));
+                            }
+                            return Ok(ApprovalDecision::Deny {
+                                reason: format!("stdin read failed (fail-closed): {msg}"),
+                            });
+                        }
+                    };
+                let Some(choice) = picked else {
+                    return Ok(ApprovalDecision::Deny {
+                        reason: "sandbox escalation declined by user".to_string(),
+                    });
+                };
+                if confirm_replay {
+                    io.write_out("\n  Repeat the entire operation with this access? [y/N] ");
+                    io.flush();
+                    let answer = io.read_approval_key(cancel.clone()).await;
+                    if cancel.is_cancelled() {
+                        return Err(approval_cancelled_error("approval prompt cancelled"));
+                    }
+                    if !matches!(answer, Ok(Some('y' | 'Y'))) {
+                        return Ok(ApprovalDecision::Deny {
+                            reason: "sandbox replay not confirmed".to_string(),
+                        });
+                    }
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(approval_cancelled_error("approval prompt cancelled")),
+                    result = applier(choice) => result,
+                };
+                return match result {
+                    Ok(_) => Ok(ApprovalDecision::Approve),
+                    Err(err) => {
+                        if access_gate
+                            .as_ref()
+                            .is_none_or(|gate| gate.should_report(&err))
+                        {
+                            io.write_err_sanitized(&format!(
+                                "  [sandbox escalation error] {err}\n"
+                            ));
+                            io.flush();
+                        }
+                        Ok(ApprovalDecision::Deny { reason: err })
+                    }
+                };
             }
             let _pause = InterruptWatchPauseGuard::pause(Arc::clone(&io), cancel.clone()).await;
             if cancel.is_cancelled() {
@@ -640,15 +775,34 @@ impl ApprovalProvider for TerminalApprovalProvider {
                             reason: Some("approved for session in CLI prompt".to_string()),
                         },
                     )),
-                    'm' if can_switch_auto => Ok(ApprovalDecision::ApproveAndSwitchMode(
-                        elfin_ir::PermissionMode::Auto,
-                    )),
-                    'e' if can_switch_edits => Ok(ApprovalDecision::ApproveAndSwitchMode(
-                        elfin_ir::PermissionMode::AcceptEdits,
-                    )),
-                    'b' if can_switch_bypass => Ok(ApprovalDecision::ApproveAndSwitchMode(
-                        elfin_ir::PermissionMode::BypassPermissions,
-                    )),
+                    key @ ('m' | 'e' | 'b')
+                        if (key == 'm' && can_switch_auto)
+                            || (key == 'e' && can_switch_edits)
+                            || (key == 'b' && can_switch_bypass) =>
+                    {
+                        let mode = match key {
+                            'm' => elfin_ir::PermissionMode::Auto,
+                            'e' => elfin_ir::PermissionMode::AcceptEdits,
+                            _ => elfin_ir::PermissionMode::BypassPermissions,
+                        };
+                        if let Some(apply) = escalation_applier {
+                            if cancel.is_cancelled() {
+                                return Err(approval_cancelled_error("approval prompt cancelled"));
+                            }
+                            // Do not ask permission@1 to apply the change a second time.
+                            let result = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(approval_cancelled_error("approval prompt cancelled")),
+                                result = apply(SandboxEscalationChoice::SwitchPermissionMode(mode)) => result,
+                            };
+                            match result {
+                                Ok(_) => Ok(ApprovalDecision::Approve),
+                                Err(reason) => Ok(ApprovalDecision::Deny { reason }),
+                            }
+                        } else {
+                            Ok(ApprovalDecision::ApproveAndSwitchMode(mode))
+                        }
+                    }
                     'y' => Ok(ApprovalDecision::Approve),
                     _ => Ok(ApprovalDecision::Deny {
                         reason: "denied by user in CLI prompt".to_string(),
@@ -818,6 +972,7 @@ mod tests {
                 elfin_ir::PermissionMode::AcceptEdits,
                 elfin_ir::PermissionMode::BypassPermissions,
             ],
+            sandbox_escalation: None,
         };
 
         // 1. High-risk `shell` NEVER offers blanket `a=session`; pressing `a` fails closed as Deny.

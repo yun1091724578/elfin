@@ -2,8 +2,7 @@
 //! and fiber-scoped non-blocking audit writer disposal.
 
 use crate::config::{
-    apply_volatile_permission_config, permission_config_schema, validate_config,
-    PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
+    permission_config_schema, validate_config, PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
 };
 use crate::service::{PermissionService, PermissionServiceHandle};
 use crate::store::{AuditCounters, AuditSender};
@@ -206,24 +205,46 @@ impl Plugin for PermissionPlugin {
             .collect()
     }
 
-    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
+    fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
         let svc = self
             .mounted
             .current()
             .ok_or_else(|| "elfin-permission is not mounted".to_string())?;
-        svc.update_config(|cfg| apply_volatile_permission_config(cfg, values))
+        // Corin supplies every present field, even unchanged ones. A mode
+        // selected interactively survives unrelated edits to the declared config.
+        let previous = ctx.fiber().resolved();
+        let mut patch = values.to_vec();
+        patch.retain(|(key, value)| key != "mode" || previous.get(key) != Some(value));
+        for (key, value) in &mut patch {
+            if key == "mode" && value.is_null() && previous.get(key.as_str()).is_some() {
+                *value = serde_json::to_value(PermissionPluginConfig::default().mode)?;
+            }
+        }
+        svc.update_config(|cfg| {
+            elfin_contracts::config::apply_volatile(cfg, &patch, PERMISSION_VOLATILE_PATHS)?;
+            Ok(())
+        })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
-        if raw.is_null() {
-            return Ok(raw);
-        }
+        let raw = if raw.is_null() {
+            serde_json::json!({})
+        } else {
+            raw
+        };
         let parsed: PermissionPluginConfig =
             serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
                 issues: vec![format!("invalid elfin-permission config: {e}")],
             })?;
         validate_config(&parsed).map_err(|issues| ValidationError { issues })?;
-        Ok(raw)
+        let mut resolved = elfin_contracts::config::resolved(&parsed)?;
+        // Preserve omission so removing an explicit mode resets the override.
+        if raw.get("mode").is_none() {
+            if let Some(fields) = resolved.as_object_mut() {
+                fields.remove("mode");
+            }
+        }
+        Ok(resolved)
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {

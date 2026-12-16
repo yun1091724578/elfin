@@ -3,20 +3,8 @@
 //! Strictly Tier-0 within `elfin-host` (zero intra-crate dependencies).
 
 use corin::core::{set_method_allow_list_for, App, MethodAllowList};
-use elfin_ir::{
-    APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY,
-    PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
-};
-
-const FRONTEND_PERMISSION_METHODS: [&str; 7] = [
-    "get_mode",
-    "set_mode",
-    "cycle_mode",
-    "list_rules",
-    "grant_rule",
-    "clear_session_rules",
-    "audit_status",
-];
+use elfin_ir::{ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY, PROVIDER_SERVICE_KEY};
+use elfin_permission::interceptor::{build_core_method_allow_list, FRONTEND_PERMISSION_METHODS};
 
 /// Build the canonical Tier-aware L1 [`MethodAllowList`] for an `elfin` host [`App`].
 ///
@@ -35,20 +23,7 @@ const FRONTEND_PERMISSION_METHODS: [&str; 7] = [
 /// - `elfin-permission` → `approval@1::decide`, `provider@1::complete`
 /// - `elfin-approval`, `elfin-sandbox` → zero outbound plugin-to-plugin RPC grants (default-deny)
 pub fn build_default_method_allow_list() -> MethodAllowList {
-    MethodAllowList::new()
-        .allow_plugin_service("elfin-engine", PROVIDER_SERVICE_KEY)
-        .allow_plugin_service("elfin-engine", TOOLS_SERVICE_KEY)
-        .allow_plugin_service("elfin-engine", SESSION_SERVICE_KEY)
-        .allow_plugin_service("elfin-engine", CONTEXT_SERVICE_KEY)
-        .allow_plugin_service("elfin-engine", PERMISSION_SERVICE_KEY)
-        .allow_plugin_method("elfin-engine", APPROVAL_SERVICE_KEY, "decide")
-        .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
-        .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
-        .allow_plugin_methods(
-            "elfin-cli",
-            PERMISSION_SERVICE_KEY,
-            FRONTEND_PERMISSION_METHODS,
-        )
+    build_core_method_allow_list()
         .allow_plugin_service("elfin-eval", ENGINE_SERVICE_KEY)
         .allow_plugin_method("elfin-eval", PROVIDER_SERVICE_KEY, "list_models")
         .allow_plugin_methods(
@@ -56,17 +31,6 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
             PERMISSION_SERVICE_KEY,
             FRONTEND_PERMISSION_METHODS,
         )
-        .allow_plugin_method("elfin-context", PROVIDER_SERVICE_KEY, "complete")
-        .allow_plugin_method("elfin-context", SESSION_SERVICE_KEY, "put_artifact")
-        .allow_plugin_method("elfin-tools", SESSION_SERVICE_KEY, "read_artifact")
-        .allow_plugin_method(
-            "elfin-composite-tools",
-            SESSION_SERVICE_KEY,
-            "read_artifact",
-        )
-        .allow_plugin_method("elfin-tools-remote", SESSION_SERVICE_KEY, "read_artifact")
-        .allow_plugin_method("elfin-permission", APPROVAL_SERVICE_KEY, "decide")
-        .allow_plugin_method("elfin-permission", PROVIDER_SERVICE_KEY, "complete")
 }
 
 /// Install the canonical L1 [`MethodAllowList`] onto `app`.
@@ -78,6 +42,7 @@ pub fn install_default_rbac(app: &App) {
 mod tests {
     use super::*;
     use corin::core::CallerIdentity;
+    use elfin_ir::{APPROVAL_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY, WEB_SERVICE_KEY};
 
     fn plugin_caller(plugin: &str) -> CallerIdentity {
         CallerIdentity {
@@ -144,8 +109,24 @@ mod tests {
                 .is_err());
         }
 
-        // Approval and sandbox plugins have zero outbound grants.
-        for leaf in ["elfin-approval", "elfin-sandbox"] {
+        // Composite tools may call web@1; CLI may read web@1::capabilities only (never search/fetch).
+        let composite = plugin_caller("elfin-composite-tools");
+        assert!(list
+            .check(&composite, WEB_SERVICE_KEY, "capabilities")
+            .is_ok());
+        assert!(list.check(&composite, WEB_SERVICE_KEY, "search").is_ok());
+        assert!(list.check(&composite, WEB_SERVICE_KEY, "fetch").is_ok());
+        assert!(list
+            .check(&composite, WEB_SERVICE_KEY, "release_session")
+            .is_ok());
+
+        let cli = plugin_caller("elfin-cli");
+        assert!(list.check(&cli, WEB_SERVICE_KEY, "capabilities").is_ok());
+        assert!(list.check(&cli, WEB_SERVICE_KEY, "search").is_err());
+        assert!(list.check(&cli, WEB_SERVICE_KEY, "fetch").is_err());
+
+        // Approval, sandbox, and web plugins have zero outbound grants.
+        for leaf in ["elfin-approval", "elfin-sandbox", "elfin-web"] {
             let caller = plugin_caller(leaf);
             assert!(list.check(&caller, TOOLS_SERVICE_KEY, "execute").is_err());
             assert!(list.check(&caller, ENGINE_SERVICE_KEY, "run").is_err());

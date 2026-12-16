@@ -70,6 +70,7 @@ pub struct CliPluginConfig {
     pub sandbox_proxy_summary: Option<String>,
     pub commit_expected: bool,
     pub read_only: bool,
+    pub access_profile: elfin_ir::AccessProfile,
     pub settings_path: Option<String>,
     pub provider: Option<String>,
     pub api: Option<String>,
@@ -77,6 +78,7 @@ pub struct CliPluginConfig {
     pub api_key_env: Option<String>,
     pub ca_cert_path: Option<String>,
     pub continue_latest: bool,
+    pub resume_picker: bool,
 }
 
 impl Default for CliPluginConfig {
@@ -96,6 +98,7 @@ impl Default for CliPluginConfig {
             sandbox_proxy_summary: None,
             commit_expected: false,
             read_only: false,
+            access_profile: elfin_ir::AccessProfile::Standard,
             settings_path: None,
             provider: None,
             api: None,
@@ -103,6 +106,7 @@ impl Default for CliPluginConfig {
             api_key_env: None,
             ca_cert_path: None,
             continue_latest: false,
+            resume_picker: false,
         }
     }
 }
@@ -124,54 +128,7 @@ pub fn validate_cli_config(cfg: &CliPluginConfig) -> Result<(), Vec<String>> {
     }
 }
 
-pub fn cli_config_schema() -> String {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CliPluginConfig",
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-            "mode": {
-                "type": "string",
-                "enum": ["auto", "tui", "cli", "headless"]
-            },
-            "model": { "type": ["string", "null"] },
-            "session_id": { "type": "string" },
-            "show_thinking": { "type": "boolean" },
-            "show_metrics": { "type": "boolean" },
-            "color": { "type": "boolean" },
-            "json_output": { "type": "boolean" },
-            "workspace_label": { "type": ["string", "null"] },
-            "isolated_tools": { "type": "boolean" },
-            "sandboxed":{"type":"boolean"},
-            "sandbox_status": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "mode": { "type": "string", "enum": ["in_place_workspace", "offline_snapshot", "off"] },
-                    "backend": { "type": "string" },
-                    "enforcement": { "type": "string", "enum": ["full", "partial", "unconfined"] },
-                    "network_isolated": { "type": "boolean" },
-                    "sensitive_paths_masked": { "type": "boolean" },
-                    "memory_limit_bytes": { "type": ["integer", "null"] },
-                    "max_processes": { "type": ["integer", "null"] },
-                    "gaps": { "type": "array", "items": { "type": "string" } }
-                }
-            },
-            "sandbox_proxy_summary": { "type": ["string", "null"] },
-            "commit_expected": { "type": "boolean" },
-            "read_only": { "type": "boolean" },
-            "settings_path": { "type": ["string", "null"] },
-            "provider": { "type": ["string", "null"] },
-            "api": { "type": ["string", "null"] },
-            "base_url": { "type": ["string", "null"] },
-            "api_key_env": { "type": ["string", "null"] },
-            "ca_cert_path": { "type": ["string", "null"] },
-            "continue_latest": { "type": "boolean" }
-        }
-    })
-    .to_string()
-}
+pub use crate::help::cli_config_schema;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderPreset {
@@ -268,9 +225,11 @@ pub struct CliArgs {
     pub system_explicit: bool,
     pub workspace: Option<String>,
     pub extra_read_dirs: Vec<String>,
+    pub extra_write_dirs: Vec<String>,
     pub isolate_tools: bool,
     pub sandbox_root: Option<String>,
     pub sandbox_mode: elfin_ir::SandboxModeKind,
+    pub sandbox_mode_explicit: bool,
     pub sandbox_network: elfin_ir::SandboxNetworkMode,
     pub sandbox_memory_bytes: usize,
     pub sandbox_max_procs: u32,
@@ -279,17 +238,23 @@ pub struct CliArgs {
     pub sandbox_credentials: Vec<String>,
     pub sandbox_allow_advisory_proxy: bool,
     pub enable_shell: bool,
+    pub no_shell_explicit: bool,
     pub commit_base: Option<String>,
     pub read_only: bool,
+    pub read_only_explicit: bool,
+    pub access_profile: Option<elfin_ir::AccessProfile>,
     pub permission_mode: elfin_ir::PermissionMode,
+    pub permission_mode_explicit: bool,
     pub audit_log_path: Option<String>,
     pub no_audit_log: bool,
     pub session_dir: Option<String>,
     pub ephemeral_session: bool,
     pub session_id: String,
+    pub session_id_explicit: bool,
     pub repair_session: bool,
     pub import_legacy_session: Option<String>,
     pub resume: bool,
+    pub resume_picker: bool,
     pub continue_latest: bool,
     pub max_turns: Option<u32>,
     pub max_tool_calls: Option<u32>,
@@ -298,6 +263,8 @@ pub struct CliArgs {
     pub spill_dir: Option<String>,
     pub trace_jsonl: Option<String>,
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
+    pub no_web: bool,
+    pub web_config: Option<elfin_web::WebPluginConfig>,
     pub prompts: Vec<String>,
 }
 
@@ -347,9 +314,11 @@ impl Default for CliArgs {
             system_explicit: false,
             workspace: Some(".".to_string()),
             extra_read_dirs: Vec::new(),
+            extra_write_dirs: Vec::new(),
             isolate_tools: false,
             sandbox_root: None,
             sandbox_mode: elfin_ir::SandboxModeKind::InPlaceWorkspace,
+            sandbox_mode_explicit: false,
             sandbox_network: elfin_ir::SandboxNetworkMode::Disabled,
             sandbox_memory_bytes: elfin_sandbox::DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
             sandbox_max_procs: elfin_sandbox::DEFAULT_INPLACE_MAX_PROCESSES,
@@ -358,17 +327,23 @@ impl Default for CliArgs {
             sandbox_credentials: Vec::new(),
             sandbox_allow_advisory_proxy: false,
             enable_shell: true,
+            no_shell_explicit: false,
             commit_base: None,
             read_only: false,
+            read_only_explicit: false,
+            access_profile: None,
             permission_mode: elfin_ir::PermissionMode::Auto,
+            permission_mode_explicit: false,
             audit_log_path: None,
             no_audit_log: false,
             session_dir: None,
             ephemeral_session: false,
             session_id: DEFAULT_SESSION_ID.to_string(),
+            session_id_explicit: false,
             repair_session: false,
             import_legacy_session: None,
             resume: false,
+            resume_picker: false,
             continue_latest: false,
             max_turns: None,
             max_tool_calls: None,
@@ -377,93 +352,14 @@ impl Default for CliArgs {
             spill_dir: None,
             trace_jsonl: None,
             mcp_servers: Vec::new(),
+            no_web: false,
+            web_config: None,
             prompts: Vec::new(),
         }
     }
 }
 
-pub fn cli_help_text() -> String {
-    concat!(
-        "elfin — modular AI agent CLI/TUI powered by corin\n\n",
-        "USAGE:\n",
-        "  elfin [OPTIONS] [PROMPT...]\n",
-        "  elfin sandbox <SUBCOMMAND> [ARGS...]   (run `elfin sandbox --help` for cleanup / loopback / offline commands)\n\n",
-        "UI OPTIONS:\n",
-        "  --tui                      Force ANSI TUI mode\n",
-        "  --cli, --plain             Force plain line-oriented CLI mode\n",
-        "  --json                     Emit NDJSON AgentEventEnvelope stream (headless)\n",
-        "  --no-color                 Disable ANSI colors (also honors NO_COLOR)\n",
-        "  --no-thinking              Hide model thinking deltas\n",
-        "  --no-metrics               Hide per-turn latency/token summary\n",
-        "  --trace-jsonl <path>       Append Corin TraceRecord JSONL for every governed RPC\n\n",
-        "PROVIDER & MODEL OPTIONS:\n",
-        "  --settings <path>          Settings JSON path (default: ~/.elfin/settings.json)\n",
-        "  --provider <name>          deepseek (default) | openai | anthropic | openrouter | moonshot\n",
-        "  --api <wire>               openai-completions | openai-responses | anthropic-messages\n",
-        "  --base-url <url>           Override provider API base URL\n",
-        "  --api-key <key>            API key string or ${ENV_VAR}\n",
-        "  --api-key-env <VAR>        Environment variable name holding the API key\n",
-        "  --ca-cert <path>           Custom PEM CA bundle (also honors ELFIN_CA_CERT / SSL_CERT_FILE)\n",
-        "  --model <id>               Model alias / ID\n",
-        "  --system <prompt>          System prompt\n\n",
-        "WORKSPACE & PROCESS ISOLATION OPTIONS:\n",
-        "  --workspace <dir>          Mount tools@1 confined to <dir> (default: current directory '.')\n",
-        "  --add-read-dir <dir>       Add an extra read-only directory for read_file/list_dir/search_files (repeatable)\n",
-        "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
-        "  --sandbox-mode <mode>      OS sandbox mode: workspace (default) | off\n",
-        "  --no-sandbox               Disable OS sandbox (alias for --sandbox-mode off)\n",
-        "  --sandbox-allow-network    Allow host network inside workspace sandbox (reported as partial)\n",
-        "  --sandbox-allow-domain <D> Allow HTTPS egress domain/wildcard via host loopback proxy (repeatable)\n",
-        "  --sandbox-allow-preset <P> Allow ecosystem domains via host proxy: rust | node | python | github (repeatable)\n",
-        "  --sandbox-credential <S>   Zero-trust credential broker route: <preset>@<ENV> or <id>=<https://origin>@<ENV>[:<hdr>[:<scheme>]]\n",
-        "  --sandbox-allow-advisory-proxy  Allow advisory proxy mode on unelevated Windows without LoopbackExempt (reported as partial)\n",
-        "  --sandbox-enable-loopback [dir] Register Windows AppContainer loopback exemption for [dir] (default: '.')\n",
-        "  --sandbox-cleanup [dir]    Remove leftover Windows AppContainer ACLs for [dir] (alias: `elfin sandbox cleanup`)\n",
-        "  --sandbox-memory-mb <MB>   Override workspace sandbox memory limit in MiB (default: 6144)\n",
-        "  --sandbox-max-procs <N>    Override workspace sandbox max processes (default: 128)\n",
-        "  --mcp-repin <server>       Clear persisted MCP schema pins for <server> so next connect re-pins\n",
-        "  --init-sandbox <new-dir>   Create a dedicated offline workspace and install the tools worker\n",
-        "  --sandbox <dir>            Run offline tools (Windows AppContainer or Linux Bubblewrap)\n",
-        "  --sandbox-create DIR PROJECT FILE...     Provision a new workspace and import selected files\n",
-        "  --sandbox-status DIR                     Inspect worker, pending changes, conflicts and recovery token\n",
-        "  --sandbox-plan DIR [FILE...]             Review selected changes (default all changed tracked files)\n",
-        "  --sandbox-apply DIR [FILE] TOKEN         Apply a reviewed batch (or single FILE) after rechecking\n",
-        "  --sandbox-rollback DIR [FILE] TOKEN      Undo a batch / recover publication (or restore single FILE baseline)\n",
-        "  --sandbox-accept DIR TOKEN               Keep an applied batch as the new baseline, ending rollback\n",
-        "  --sandbox-import DIR PROJECT FILE...     Snapshot explicit relative paths, using / separators\n",
-        "  --sandbox-diff DIR [FILE]                List tracked changes or show the replacement hunk and token\n",
-        "  --sandbox-fetch DIR HTTPS_URL SHA256 FILE  Import one pinned artifact, never overwrite\n",
-        "  --isolate-tools            Run tools@1 in an isolated worker subprocess (fault-domain isolation)\n",
-        "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
-        "  --commit-base <hash>       Observe Git status for a requested commit (full starting hash)\n",
-        "  --no-shell                 Disable shell tool\n",
-        "  --read-only                Read-only inspection mode (hide write/shell tools)\n",
-        "  --permission-mode <mode>   Permission mode: auto (default) | accept-edits | bypass\n",
-        "  --audit-log <path>         Append permission audit JSONL to <path> (default: ~/.elfin/audit/permission.jsonl)\n",
-        "  --no-audit-log             Disable default permission audit JSONL logging\n",
-        "  --dangerously-skip-permissions\n",
-        "                             Skip approval prompts (alias for --permission-mode bypass)\n",
-        "  --approve-writes           Alias for --permission-mode accept-edits\n",
-        "  --dangerously-allow-all    Legacy alias for --permission-mode bypass\n\n",
-        "SESSION & EXECUTION OPTIONS:\n",
-        "  --import-legacy-session <id> Import text from a flat --session-dir into a new scoped session\n",
-        "  --session-dir <dir>        Mount persistent JSONL session@1 under <dir>\n",
-        "  --ephemeral, --no-session  Disable default interactive session persistence\n",
-        "  --session-id <id>          Session ID (default: default)\n",
-        "  --repair-session           Repair torn trailing JSONL line before running\n",
-        "  --resume                   Resume persisted session before prompting\n",
-        "  -c, --continue             Automatically continue the most recent saved session\n",
-        "  --spill-dir <dir>          Spill oversized tool outputs to <dir>\n",
-        "  --max-turns <N>            Optional hard limit on LLM turns per run (default: unlimited)\n",
-        "  --max-tool-calls <N>       Optional hard limit on tool calls per run (default: unlimited)\n",
-        "  --max-wall-time-ms <MS>    Optional hard wall-clock limit in milliseconds\n",
-        "  --max-cost-usd <USD>       Estimated per-run admission budget (requires pricing and usage, last call may exceed it)\n",
-        "  -p, --prompt <text>        Run a scripted prompt and exit (repeatable)\n",
-        "  -h, --help                 Print help\n",
-        "  -V, --version              Print version\n",
-    )
-    .to_string()
-}
+pub use crate::help::cli_help_text;
 
 fn next_flag_value<I: Iterator<Item = String>>(iter: &mut I, flag: &str) -> Result<String, String> {
     iter.next()
@@ -577,6 +473,7 @@ impl CliArgs {
         }
         let mut workspace_explicit = false;
         let mut sandbox_mode_explicit = false;
+        let mut requested_access = None;
         let mut sandbox_allow_network_explicit = false;
         let mut sandbox_limits_explicit = false;
         while let Some(arg) = it.next() {
@@ -645,29 +542,27 @@ impl CliArgs {
                     }
                     args.sandbox_root = Some(root);
                 }
-                "--sandbox-mode" => {
-                    let raw = next_flag_value(&mut it, "--sandbox-mode")?;
-                    match elfin_ir::SandboxModeKind::parse_cli(&raw) {
-                        Some(elfin_ir::SandboxModeKind::InPlaceWorkspace) => {
-                            args.sandbox_mode = elfin_ir::SandboxModeKind::InPlaceWorkspace;
-                            sandbox_mode_explicit = true;
-                        }
-                        Some(elfin_ir::SandboxModeKind::Off) => {
-                            args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
-                            sandbox_mode_explicit = true;
-                        }
+                "--sandbox-mode" | "--no-sandbox" => {
+                    let raw = if arg == "--no-sandbox" {
+                        "off".into()
+                    } else {
+                        next_flag_value(&mut it, "--sandbox-mode")?
+                    };
+                    let mode = match elfin_ir::SandboxModeKind::parse_cli(&raw) {
                         Some(elfin_ir::SandboxModeKind::OfflineSnapshot) => {
                             return Err("use `--sandbox <dir>` for offline snapshot mode (`--sandbox-mode` accepts `workspace` or `off`)".into());
                         }
+                        Some(mode) => mode,
                         None => {
                             return Err(format!(
                                 "invalid --sandbox-mode `{raw}` (expected: workspace, off)"
-                            ));
+                            ))
                         }
+                    };
+                    if sandbox_mode_explicit && args.sandbox_mode != mode {
+                        return Err("conflicting --sandbox-mode / --no-sandbox selections".into());
                     }
-                }
-                "--no-sandbox" => {
-                    args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
+                    args.sandbox_mode = mode;
                     sandbox_mode_explicit = true;
                 }
                 "--sandbox-allow-network" => {
@@ -722,14 +617,39 @@ impl CliArgs {
                 "--add-read-dir" => args
                     .extra_read_dirs
                     .push(next_flag_value(&mut it, "--add-read-dir")?),
+                "--add-write-dir" | "--sandbox-write-dir" => {
+                    args.extra_write_dirs.push(next_flag_value(&mut it, &arg)?)
+                }
+                "--access" | "--full-access" => {
+                    let profile = if arg == "--full-access" {
+                        elfin_ir::AccessProfile::FullAccess
+                    } else {
+                        let raw = next_flag_value(&mut it, "--access")?;
+                        elfin_ir::AccessProfile::parse_cli(&raw).ok_or_else(|| {
+                            format!("invalid --access `{raw}` (expected: read-only, standard, full, full-bypass)")
+                        })?
+                    };
+                    if requested_access
+                        .replace(profile)
+                        .is_some_and(|prev| prev != profile)
+                    {
+                        return Err("conflicting --access / --full-access selections".into());
+                    }
+                }
                 "--no-tools" | "--chat-only" => args.workspace = None,
+                "--no-web" => args.no_web = true,
                 "--isolate-tools" => args.isolate_tools = true,
-                "--enable-shell" => args.enable_shell = true,
+                "--enable-shell" | "--no-shell" => {
+                    args.no_shell_explicit = arg == "--no-shell";
+                    args.enable_shell = !args.no_shell_explicit;
+                }
                 "--commit-base" => {
                     args.commit_base = Some(next_flag_value(&mut it, "--commit-base")?)
                 }
-                "--no-shell" => args.enable_shell = false,
-                "--read-only" => args.read_only = true,
+                "--read-only" => {
+                    args.read_only = true;
+                    args.read_only_explicit = true;
+                }
                 "--permission-mode" => {
                     let raw = next_flag_value(&mut it, "--permission-mode")?;
                     let mode = elfin_ir::PermissionMode::parse_cli(&raw).ok_or_else(|| {
@@ -738,9 +658,11 @@ impl CliArgs {
                         )
                     })?;
                     args.permission_mode = mode;
+                    args.permission_mode_explicit = true;
                 }
                 "--approve-writes" => {
                     args.permission_mode = elfin_ir::PermissionMode::AcceptEdits;
+                    args.permission_mode_explicit = true;
                 }
                 "--audit-log" => {
                     args.audit_log_path = Some(next_non_empty_flag(&mut it, "--audit-log")?);
@@ -752,6 +674,7 @@ impl CliArgs {
                 }
                 "--dangerously-skip-permissions" | "--dangerously-allow-all" => {
                     args.permission_mode = elfin_ir::PermissionMode::BypassPermissions;
+                    args.permission_mode_explicit = true;
                 }
                 "--session-dir" => {
                     args.session_dir = Some(next_flag_value(&mut it, "--session-dir")?)
@@ -760,13 +683,25 @@ impl CliArgs {
                 "--spill-dir" => {
                     args.spill_dir = Some(next_non_empty_flag(&mut it, "--spill-dir")?)
                 }
-                "--session-id" => args.session_id = next_non_empty_flag(&mut it, "--session-id")?,
+                "--session-id" => {
+                    args.session_id = next_non_empty_flag(&mut it, "--session-id")?;
+                    args.session_id_explicit = true;
+                }
                 "--import-legacy-session" => {
                     args.import_legacy_session =
                         Some(next_flag_value(&mut it, "--import-legacy-session")?)
                 }
                 "--repair-session" => args.repair_session = true,
-                "--resume" => args.resume = true,
+                "--resume" | "-r" => args.resume = true,
+                s if s.starts_with("--resume=") || s.starts_with("-r=") => {
+                    let raw = s.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+                    if raw.is_empty() {
+                        return Err("option `--resume=<id>` requires a non-empty value".to_string());
+                    }
+                    args.session_id = raw.to_string();
+                    args.session_id_explicit = true;
+                    args.resume = true;
+                }
                 "--continue" | "-c" => args.continue_latest = true,
                 "--max-turns" => args.max_turns = Some(next_positive_u32(&mut it, "--max-turns")?),
                 "--max-tool-calls" => {
@@ -817,14 +752,41 @@ impl CliArgs {
             }
         }
 
+        if args.read_only_explicit
+            && sandbox_mode_explicit
+            && args.sandbox_mode == elfin_ir::SandboxModeKind::Off
+        {
+            return Err("--read-only conflicts with disabling the workspace sandbox".into());
+        }
+        // Resolve a preset once, after reading all independent restrictions, in either order.
+        if let Some(profile) = requested_access {
+            let sandbox_on = args.sandbox_mode == elfin_ir::SandboxModeKind::InPlaceWorkspace;
+            if (sandbox_mode_explicit && profile.uses_os_sandbox() != sandbox_on)
+                || (args.read_only_explicit && !profile.is_read_only())
+                || (args.permission_mode_explicit
+                    && args.permission_mode != profile.permission_mode())
+                || args.workspace.is_none()
+            {
+                return Err(
+                    "conflicting --access and sandbox, read-only, permission or tool flags".into(),
+                );
+            }
+            args.apply_access_profile(profile, true);
+            sandbox_mode_explicit = true;
+        }
+        args.sandbox_mode_explicit = sandbox_mode_explicit;
         let has_any_proxy_flags = !args.sandbox_allow_domains.is_empty()
             || !args.sandbox_allow_presets.is_empty()
             || !args.sandbox_credentials.is_empty()
             || args.sandbox_allow_advisory_proxy;
 
         if let Some(root) = args.sandbox_root.as_ref() {
-            if workspace_explicit || args.workspace.is_none() || !args.extra_read_dirs.is_empty() {
-                return Err("--sandbox owns its workspace and cannot be combined with --workspace, extra read directories or --no-tools".into());
+            if workspace_explicit
+                || args.workspace.is_none()
+                || !args.extra_read_dirs.is_empty()
+                || !args.extra_write_dirs.is_empty()
+            {
+                return Err("--sandbox owns its workspace and cannot be combined with --workspace, extra read/write directories or --no-tools".into());
             }
             if sandbox_mode_explicit
                 || sandbox_allow_network_explicit
@@ -878,6 +840,23 @@ impl CliArgs {
         Ok(CliParseOutcome::Run(Box::new(args)))
     }
 
+    pub fn apply_access_profile(&mut self, profile: elfin_ir::AccessProfile, set_permission: bool) {
+        self.access_profile = Some(profile);
+        self.read_only = profile.is_read_only();
+        self.read_only_explicit = true;
+        self.enable_shell &= !profile.is_read_only();
+        self.sandbox_mode = if profile.uses_os_sandbox() {
+            elfin_ir::SandboxModeKind::InPlaceWorkspace
+        } else {
+            elfin_ir::SandboxModeKind::Off
+        };
+        self.sandbox_mode_explicit = true;
+        if set_permission {
+            self.permission_mode = profile.permission_mode();
+            self.permission_mode_explicit = true;
+        }
+    }
+
     pub fn to_plugin_config(&self) -> CliPluginConfig {
         let workspace_label = match self.workspace.as_deref() {
             Some(".") => std::env::current_dir()
@@ -902,6 +881,13 @@ impl CliArgs {
             sandbox_proxy_summary: None,
             commit_expected: self.commit_base.is_some(),
             read_only: self.read_only,
+            access_profile: self.access_profile.unwrap_or_else(|| {
+                elfin_ir::AccessProfile::from_posture(
+                    self.read_only,
+                    self.sandbox_mode,
+                    self.permission_mode,
+                )
+            }),
             settings_path: self.settings_path.clone(),
             provider: Some(self.provider.name().to_string()),
             api: self.api.clone(),
@@ -909,6 +895,7 @@ impl CliArgs {
             api_key_env: self.api_key_env.clone(),
             ca_cert_path: self.ca_cert_path.clone(),
             continue_latest: self.continue_latest,
+            resume_picker: self.resume_picker,
         }
     }
 }

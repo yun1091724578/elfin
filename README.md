@@ -4,18 +4,23 @@
 
 # Elfin
 
-基于 **Corin 1.4.0**（由 Cargo 从 crates.io 获取）的模块化、安全优先 AI Agent 运行时与终端 CLI。
+Elfin 是一个基于 **Corin 1.4.0** 构建的开源 AI Agent 运行时与终端 CLI。它把大模型接入本地工作区：读写文件、执行命令、搜索网页、经 MCP 连接外部工具，并在长会话中持续保持上下文。默认开启工作区沙箱与权限治理，适合直接用于日常开发，也便于嵌入到自己的宿主程序里。
 
-- **默认内核级工作区沙箱**：开启工具时默认启用原地 OS 沙箱（Windows AppContainer + Job Object / Linux Bubblewrap / macOS Seatbelt），仅工作区与会话私有临时目录可写、默认断网、屏蔽 `.env`/私钥等敏感路径，并支持受控出站域名白名单与零信任凭据代理。
-- **三模式权限治理 + 宿主双层强执**：独立 Tier-1 `permission@1`（`auto` / `accept-edits` / `bypass`）+ L1 `MethodAllowList` + L2 `PermissionCallInterceptor` 防重放单次令牌，保留不可绕过的硬拒绝底线。
-- **KV-Cache 友好的长程上下文管理**：独立 Tier-1 `context@1` 插件提供 `CompactionCheckpoint` 投影、确定性 `microCompact` 折叠、Artifact 外部化与头尾结构化摘要。
-- **零重型依赖树 & 强工程门禁**：最小化依赖（`Cargo.lock` ~47 KB）、全仓生产零 `unwrap`/`expect`、`#![forbid(unsafe_code)]`（仅 3 处审计 OS FFI 白名单文件）、900+ 自动化测试与三平台 CI。
+## 特性
 
----
+- **本地工作区 Agent** 提供文件读写、检索、`argv` 命令执行与 Git 观察，默认将写入限制在工作区和授权目录。
+- **默认 OS 沙箱**：开启工具时默认启用原地沙箱（Windows AppContainer + Job Object / Linux Bubblewrap / macOS Seatbelt），仅工作区与会话临时目录可写、默认断网，敏感路径（`.env`、私钥等）默认屏蔽，支持出站域名白名单与凭据代理。
+- **访问控制** 支持 `read-only`、`standard`、`full` 和 `full-bypass` 四档访问范围，支持按项目保存。审批模式可单独调整。
+- **长程上下文**：面向 KV-Cache 的上下文压缩与折叠、大输出外部化为 Artifact、头尾结构化摘要，支持长时间会话不丢主线。
+- **多模型供应商**：兼容 OpenAI、Anthropic 以及 DeepSeek、OpenRouter、Moonshot 等兼容端点，支持流式输出、工具调用与离线回放。
+- **联网能力**：内置 `web_search` 与 `web_fetch`，带 SSRF 防护、缓存与 HTML→Markdown 转换。
+- **工具隔离与扩展**：工具可运行在独立子进程中，并可通过 MCP 挂载外部工具。
+- **会话管理**：JSONL 追加存储、断点续聊、会话分叉与修复。
+- **三种使用形态**：终端交互 TUI、纯文本 CLI、无头 `--json` NDJSON 事件流，方便脚本与自动化接入。
 
-## Quickstart
+## 快速开始
 
-前置条件：Rust `1.98.1`（见 `rust-toolchain.toml`；构建细节与 Windows 中文路径包装见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
+从源码运行需要 Rust `1.98.1`。使用 Windows GNU 工具链时，请先按[首次准备步骤](docs/release.md)安装 LLVM 工具并预取依赖。下方示例中的 `cargo` 命令请改用 `.\cargo.cmd`。
 
 ```powershell
 # 1. 设置 API Key（支持 deepseek / openai / anthropic / openrouter / moonshot）
@@ -26,10 +31,10 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 # 或直接通过 cargo 运行：
 cargo run --locked -p elfin-cli
 
-# 3. 纯对话模式（不挂载工具，关闭沙箱）
+# 3. 纯对话模式（不挂载工具、关闭沙箱）
 cargo run --locked -p elfin-cli -- --no-tools
 
-# 4. 指定工作区 + accept-edits 模式 + T3 工具子进程隔离
+# 4. 指定工作区 + accept-edits 模式 + 工具子进程隔离
 cargo build --locked -p elfin-tools --bin elfin-tools-worker
 cargo run --locked -p elfin-cli -- --workspace . --permission-mode accept-edits --isolate-tools
 
@@ -37,33 +42,22 @@ cargo run --locked -p elfin-cli -- --workspace . --permission-mode accept-edits 
 cargo run --locked -p elfin-cli -- --json -p "总结当前仓库结构"
 ```
 
-> 运行期可按 `Shift+Tab`、`/permissions` 实时切换权限模式，用 `/settings` 持久化 `base_url` / `api_key` / `model` 至 `~/.elfin/settings.json`。常用参数：`--provider`、`--model`、`--session-dir`、`--read-only`、`--no-shell`、`--no-sandbox`、`--sandbox-allow-preset <rust|node|python|github>`，完整列表见 `elfin --help`。
+## 使用说明
 
----
+默认使用 `--access standard`。只读检查可用 `--access read-only`。需要访问宿主工具链并保留审批时可用 `--access full`，选择 `full-bypass` 还会跳过常规审批。
 
-## 本地实测快照（DeepSWE 20 题 Python Heldout）
+在交互终端输入 `/permissions` 选择档位，输入 `/permissions save` 保存当前项目选择。`Shift+Tab` 用于切换审批模式。模型与供应商设置可通过 `/settings` 保存到 `~/.elfin/settings.json`。
 
-零 Docker 隔离验证环境、`deepseek-v4.1-flash`；脱敏快照提交在 [`docs/benchmarks/`](docs/benchmarks/README.md) 可直接核验。**当前端到端能力提升标记为 `UNVERIFIED`**（20 题样本偏小、P2P 抽样覆盖 `716/44,649 = 1.60%`、`approval_mode=allow_all`、`prod_stack=None`；12-12 与 12-15 原报有 15/20 题验收分母变化，唯一同口径比较为下表统一判题器重放）：
+常用参数：`--provider`、`--model`、`--session-dir`、`--read-only`、`--no-shell`、`--no-sandbox`、`--sandbox-allow-preset <rust|node|python|github>`。完整列表见 `elfin --help` 与 [docs/cli-reference.md](docs/cli-reference.md)。
 
-| 同口径重放 / 原始运行 | 可核验快照 | Patch Resolved | 近似完整交付 | Mean F2P | P2P 覆盖 | 说明 |
-|---|---|---:|---:|---:|---:|---|
-| 12-12 基线补丁（统一判题器重放） | [replay-old.json](docs/benchmarks/2026-12-15-deepswe20-replay-old.json) | 12/20 (60.0%) | — | 98.76% | 1.61% (720/44,649) | 同尺子对照组 |
-| 12-15 v2 补丁（统一判题器重放） | [replay-v2.json](docs/benchmarks/2026-12-15-deepswe20-replay-v2.json) | 14/20 (70.0%) | — | 98.74% | 1.60% (716/44,649) | 胜/负 `4/2`，`p=0.6875`（持平） |
-| Elfin v2 原报（不限轮次 900s） | [hardening-v2.json](docs/benchmarks/2026-12-15-deepswe20-elfin-hardening-v2.json) | 12/20 (60.0%) | **9/20** | 98.58% | 1.60% (716/44,649) | 自然结束 18/20，超时 2（已解仍超时 2） |
-
-- **已定位的三大工程瓶颈**：① 自测精度不足（末次编辑后绿灯 17/20，重放仅 12/17 通过，8/8 失败任务仍宣称完成）；② 端到端交付漏斗（自然结束+通过+Git 近似条件仅 9/20）；③ P2P 全量覆盖与跨版本固定尺子门禁；详见 [`docs/benchmarks/README.md`](docs/benchmarks/README.md)。
-
----
-
-## 文档导航
+## 文档
 
 | 主题 | 文档 |
 |---|---|
-| OS 沙箱、受控出站/凭据代理、离线快照审阅与冲突恢复 | [docs/sandbox-guide.md](docs/sandbox-guide.md) |
-| CLI 权限模式、会话边界、工程规则、`argv`/Git 观察与预算 | [docs/cli-reference.md](docs/cli-reference.md) |
-| Crate 分层（Tier-0..3）、ADR 索引与 Corin 契约锚点 | [docs/architecture.md](docs/architecture.md) |
-| 构建、一键门禁（`xtask ci`）、评测命令与 Windows 发布包 | [docs/release.md](docs/release.md) |
-| 贡献规范、独立构建与本地回归探针 | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| DeepSWE 脱敏基准快照与归因分析 | [docs/benchmarks/README.md](docs/benchmarks/README.md) |
-| 离线实测 harness 与原补丁复验说明 | [eval-harness/README.md](eval-harness/README.md) |
+| OS 沙箱、受控出站与凭据代理 | [docs/sandbox-guide.md](docs/sandbox-guide.md) |
+| CLI 权限模式、会话边界与参数参考 | [docs/cli-reference.md](docs/cli-reference.md) |
+| 分层架构、Crate 说明与 ADR 索引 | [docs/architecture.md](docs/architecture.md) |
+| 构建、门禁与发布 | [docs/release.md](docs/release.md) |
+| 变更记录与升级提示 | [CHANGELOG.md](CHANGELOG.md) |
+| 贡献规范与本地回归探针 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 安全边界与漏洞披露 | [SECURITY.md](SECURITY.md) |

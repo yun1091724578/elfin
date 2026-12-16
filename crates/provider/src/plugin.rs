@@ -37,21 +37,14 @@ pub struct ProviderPlugin {
 
 impl ProviderPlugin {
     pub fn new() -> Self {
-        Self {
-            transport: None,
-            default_transport: Arc::new(RwLock::new(None)),
-            mounted: Default::default(),
-            last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
-        }
+        Self::default()
     }
 
-    /// Inject a custom `HttpTransport` (e.g. `TapeRecorder`, `TapeReplayTransport`, or mock transport).
+    /// Inject a custom transport, such as a tape recorder, replay transport or mock.
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
         Self {
             transport: Some(transport),
-            default_transport: Arc::new(RwLock::new(None)),
-            mounted: Default::default(),
-            last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
+            ..Self::default()
         }
     }
 
@@ -119,83 +112,23 @@ impl Plugin for ProviderPlugin {
         let svc = self
             .service()
             .ok_or_else(|| -> corin::core::Error { "elfin-provider is not mounted".into() })?;
-        let mut candidate = self.last_config.read().clone();
-        for (path, val) in values {
-            match path.as_str() {
-                "providers" => {
-                    candidate.providers = if val.is_null() {
-                        Default::default()
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `providers`: {e}")
-                        })?
-                    };
-                }
-                "models" => {
-                    candidate.models = if val.is_null() {
-                        Default::default()
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `models`: {e}")
-                        })?
-                    };
-                }
-                "default_model" => {
-                    candidate.default_model = if val.is_null() {
-                        None
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `default_model`: {e}")
-                        })?
-                    };
-                }
-                "default_timeouts" => {
-                    candidate.default_timeouts = if val.is_null() {
-                        Default::default()
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `default_timeouts`: {e}")
-                        })?
-                    };
-                }
-                "default_retry" => {
-                    candidate.default_retry = if val.is_null() {
-                        Default::default()
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `default_retry`: {e}")
-                        })?
-                    };
-                }
-                "default_limits" => {
-                    candidate.default_limits = if val.is_null() {
-                        Default::default()
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `default_limits`: {e}")
-                        })?
-                    };
-                }
-                "extra_headers" => {
-                    candidate.extra_headers = if val.is_null() {
-                        Default::default()
-                    } else {
-                        serde_json::from_value(val.clone()).map_err(|e| {
-                            format!("invalid volatile provider config `extra_headers`: {e}")
-                        })?
-                    };
-                }
-                other => {
-                    return Err(format!("unknown volatile provider config path `{other}`").into());
-                }
+        // Unlike optional provider settings, omitted maps reset to empty objects.
+        // Hold one writer across validation and publish to prevent lost updates.
+        let mut current = self.last_config.write();
+        let mut candidate = current.clone();
+        let mut patch = values.to_vec();
+        for (key, value) in &mut patch {
+            if value.is_null() && matches!(key.as_str(), "providers" | "models" | "extra_headers") {
+                *value = serde_json::json!({});
             }
         }
+        elfin_contracts::config::apply_volatile(&mut candidate, &patch, PROVIDER_VOLATILE_PATHS)?;
         if let Err(issues) = validate_config_complete(&candidate) {
             return Err(format!("invalid elfin-provider config: {}", issues.join("; ")).into());
         }
         svc.replace_config(&candidate)
             .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
-        *self.last_config.write() = candidate;
+        *current = candidate;
         Ok(())
     }
 

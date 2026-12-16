@@ -4,13 +4,46 @@ use crate::config::{
 use elfin_fs::{atomic_write_bytes, sidecar_lock_path, AtomicWriteOptions, FileLockGuard};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SETTINGS_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Reusable named provider + model connection profile stored in `~/.elfin/settings.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Per-project access posture persisted inside host-owned `~/.elfin/settings.json` (never inside
+/// a repository). Elevated postures (`FullAccess` / `FullAccessBypass` / `extra_write_dirs`) are
+/// strictly gated on `trust.json` workspace trust at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectAccessSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_profile: Option<elfin_ir::AccessProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_read_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_write_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CliSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,9 +59,150 @@ pub struct CliSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ModelProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<elfin_ir::PermissionMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectAccessSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<elfin_web::WebPluginConfig>,
+}
+
+impl CliSettings {
+    /// Snapshot the active top-level provider/model fields as a [`ModelProfile`].
+    pub fn current_as_profile(&self) -> ModelProfile {
+        ModelProfile {
+            provider: self.provider.clone(),
+            api: self.api.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            api_key_env: self.api_key_env.clone(),
+            model: self.model.clone(),
+        }
+    }
+
+    fn has_flat_provider_config(&self) -> bool {
+        self.provider.is_some()
+            || self.api.is_some()
+            || self.base_url.is_some()
+            || self.api_key.is_some()
+            || self.api_key_env.is_some()
+            || self.model.is_some()
+    }
+
+    /// Preserve current top-level provider settings into `profiles` if they are not yet saved
+    /// under any profile, preventing accidental credential/relay loss when switching profiles.
+    pub fn preserve_current_profile_if_untracked(&mut self) {
+        if !self.has_flat_provider_config() {
+            return;
+        }
+        if let Some(active) = self.active_profile.clone() {
+            self.profiles.insert(active, self.current_as_profile());
+            return;
+        }
+        if self.profiles.is_empty() {
+            let base_name = self
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+            let snap = self.current_as_profile();
+            self.profiles.insert(base_name.clone(), snap);
+            self.active_profile = Some(base_name);
+        }
+    }
+
+    /// Keep `profiles[active_profile]` in sync after editing top-level fields.
+    pub fn sync_active_profile(&mut self) {
+        if let Some(active) = self.active_profile.clone() {
+            if self.profiles.contains_key(&active) {
+                self.profiles.insert(active, self.current_as_profile());
+            }
+        }
+    }
+
+    /// Save or overwrite a named [`ModelProfile`], preserving any untracked current config first.
+    pub fn upsert_profile(&mut self, name: String, profile: ModelProfile, activate: bool) {
+        self.preserve_current_profile_if_untracked();
+        self.profiles.insert(name.clone(), profile);
+        if activate {
+            let _ = self.apply_profile(&name);
+        }
+    }
+
+    /// Activate an existing named profile, syncing top-level fields so flat consumers stay aligned.
+    pub fn apply_profile(&mut self, name: &str) -> Result<(), String> {
+        let Some(profile) = self.profiles.get(name).cloned() else {
+            return Err(format!("profile `{name}` not found"));
+        };
+        if self.active_profile.as_deref() != Some(name) {
+            self.preserve_current_profile_if_untracked();
+        }
+        self.provider = profile.provider;
+        self.api = profile.api;
+        self.base_url = profile.base_url;
+        self.api_key = profile.api_key;
+        self.api_key_env = profile.api_key_env;
+        self.model = profile.model;
+        self.active_profile = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Remove a saved profile by name, clearing `active_profile` if it pointed to it.
+    pub fn delete_profile(&mut self, name: &str) -> bool {
+        let removed = self.profiles.remove(name).is_some();
+        if removed && self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
+        }
+        removed
+    }
+
+    /// Normalize a canonical workspace path into a stable cross-platform project map key.
+    pub fn normalize_project_key(workspace: &str) -> String {
+        let trimmed = workspace.trim().replace('\\', "/");
+        let trimmed = if trimmed.len() > 1 {
+            trimmed.trim_end_matches('/').to_string()
+        } else {
+            trimmed
+        };
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed
+        }
+    }
+
+    /// Look up saved per-project access settings for `canonical_workspace`.
+    pub fn project_access(&self, canonical_workspace: &str) -> Option<&ProjectAccessSettings> {
+        let target = Self::normalize_project_key(canonical_workspace);
+        self.projects
+            .iter()
+            .find(|(k, _)| Self::normalize_project_key(k) == target)
+            .map(|(_, v)| v)
+    }
+
+    /// Save or update per-project access settings for `canonical_workspace`.
+    pub fn set_project_access(&mut self, canonical_workspace: &str, entry: ProjectAccessSettings) {
+        let target = Self::normalize_project_key(canonical_workspace);
+        let existing_key = self
+            .projects
+            .keys()
+            .find(|k| Self::normalize_project_key(k) == target)
+            .cloned();
+        if let Some(old_k) = existing_key {
+            self.projects.remove(&old_k);
+        }
+        self.projects
+            .insert(canonical_workspace.trim().to_string(), entry);
+    }
 }
 
 fn default_home_elfin_dir_from(home_dir: Option<PathBuf>) -> Option<PathBuf> {
@@ -204,6 +378,37 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
     if args.mcp_servers.is_empty() && !settings.mcp_servers.is_empty() {
         args.mcp_servers = settings.mcp_servers.clone();
     }
+    if args.web_config.is_none() && settings.web.is_some() {
+        args.web_config = settings.web.clone();
+    }
+    if !args.permission_mode_explicit {
+        if let Some(saved_mode) = settings.permission_mode {
+            args.permission_mode = saved_mode;
+        }
+    }
+
+    let mut effective_settings = settings.clone();
+    if let Some(active) = settings.active_profile.as_deref() {
+        if let Some(prof) = settings.profiles.get(active) {
+            if effective_settings.provider.is_none() {
+                effective_settings.provider = prof.provider.clone();
+            }
+            if effective_settings.api.is_none() {
+                effective_settings.api = prof.api.clone();
+            }
+            if effective_settings.base_url.is_none() {
+                effective_settings.base_url = prof.base_url.clone();
+            }
+            if effective_settings.api_key.is_none() && effective_settings.api_key_env.is_none() {
+                effective_settings.api_key = prof.api_key.clone();
+                effective_settings.api_key_env = prof.api_key_env.clone();
+            }
+            if effective_settings.model.is_none() {
+                effective_settings.model = prof.model.clone();
+            }
+        }
+    }
+    let settings = &effective_settings;
 
     let explicit_provider = args.provider_explicit.then_some(args.provider);
     if !settings_match_target_scope(settings, explicit_provider, args.base_url.as_deref())? {
@@ -632,5 +837,67 @@ mod tests {
         .is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_profiles_preserve_existing_relay_and_roundtrip_permission_mode() {
+        let mut settings = CliSettings {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("http://relay.local:3000/v1".to_string()),
+            api_key: Some("sk-relay-123".to_string()),
+            model: Some("deepseek-v4.1-flash".to_string()),
+            permission_mode: Some(elfin_ir::PermissionMode::BypassPermissions),
+            ..Default::default()
+        };
+
+        // Adding a second profile automatically preserves the existing flat relay profile.
+        settings.upsert_profile(
+            "claude".to_string(),
+            ModelProfile {
+                provider: Some("anthropic".to_string()),
+                api: Some("anthropic-messages".to_string()),
+                base_url: Some("https://api.anthropic.com/v1".to_string()),
+                api_key: Some("sk-ant-999".to_string()),
+                api_key_env: None,
+                model: Some("claude-sonnet-4-5".to_string()),
+            },
+            true,
+        );
+        assert_eq!(settings.active_profile.as_deref(), Some("claude"));
+        assert_eq!(settings.provider.as_deref(), Some("anthropic"));
+        assert_eq!(settings.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(settings.profiles.contains_key("deepseek"));
+        assert_eq!(
+            settings.profiles["deepseek"].base_url.as_deref(),
+            Some("http://relay.local:3000/v1")
+        );
+
+        // Switching back restores the exact DeepSeek relay URL & key intact.
+        settings.apply_profile("deepseek").expect("switch back");
+        assert_eq!(settings.active_profile.as_deref(), Some("deepseek"));
+        assert_eq!(
+            settings.base_url.as_deref(),
+            Some("http://relay.local:3000/v1")
+        );
+        assert_eq!(settings.api_key.as_deref(), Some("sk-relay-123"));
+
+        // Persisted permission_mode applies unless explicitly overridden by CLI flags.
+        let mut args = CliArgs::default();
+        apply_settings_to_args(&mut args, &settings).expect("apply settings");
+        assert_eq!(
+            args.permission_mode,
+            elfin_ir::PermissionMode::BypassPermissions
+        );
+
+        let mut explicit_args = CliArgs {
+            permission_mode: elfin_ir::PermissionMode::AcceptEdits,
+            permission_mode_explicit: true,
+            ..Default::default()
+        };
+        apply_settings_to_args(&mut explicit_args, &settings).expect("apply settings");
+        assert_eq!(
+            explicit_args.permission_mode,
+            elfin_ir::PermissionMode::AcceptEdits
+        );
     }
 }

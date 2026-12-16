@@ -220,6 +220,7 @@ async fn p1_dynamic_approval_probing_and_with_dependencies_approval_mode() {
         current_mode: None,
         risk_reason: None,
         switchable_modes: Vec::new(),
+        sandbox_escalation: None,
     };
     assert_eq!(
         auto_policy
@@ -403,6 +404,7 @@ async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fall
                 current_mode: None,
                 risk_reason: None,
                 switchable_modes: Vec::new(),
+                sandbox_escalation: None,
             },
             ToolExecutionOutput::ok_text("z".repeat(4000)),
             CancelToken::new(),
@@ -740,6 +742,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
         current_mode: None,
         risk_reason: None,
         switchable_modes: Vec::new(),
+        sandbox_escalation: None,
     };
     let big = ToolExecutionOutput::ok_text("x".repeat(4096));
 

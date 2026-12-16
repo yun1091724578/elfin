@@ -619,10 +619,21 @@ pub fn append_history_sync(path: &Path, entry: &str) {
 }
 
 pub fn scan_workspace_files_sync(root: &Path, max_files: usize) -> Vec<String> {
+    scan_workspace_files_cancellable(root, max_files, &corin::core::CancelToken::new())
+}
+
+pub fn scan_workspace_files_cancellable(
+    root: &Path,
+    max_files: usize,
+    cancel: &corin::core::CancelToken,
+) -> Vec<String> {
     let mut files = Vec::new();
     let mut queue = VecDeque::new();
     queue.push_back(root.to_path_buf());
     while let Some(dir) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            return files;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };

@@ -19,8 +19,7 @@ use corin::core::sync::Mutex;
 use corin::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    ContentBlock, EnginePlugin, Message, RunRequest, RunStatus, SessionApprovalPlugin,
-    SessionApprovalService, TurnBudget, UserContent,
+    ContentBlock, EnginePlugin, Message, RunRequest, RunStatus, TurnBudget, UserContent,
 };
 use elfin_ir::PermissionMode;
 use elfin_provider::{
@@ -38,23 +37,62 @@ use std::time::Instant;
 
 static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone)]
-struct ScriptedEvalTransport(Arc<Mutex<VecDeque<String>>>);
+struct ScriptedEvalTransport {
+    queue: Mutex<VecDeque<String>>,
+    first_chunk: Arc<std::sync::OnceLock<Instant>>,
+}
 
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedEvalTransport {
     async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-        let sse = self.0.lock().pop_front().ok_or_else(|| {
+        let sse = self.queue.lock().pop_front().ok_or_else(|| {
             ProviderError::new(
                 ProviderErrorKind::Protocol,
                 "scripted eval SSE queue exhausted",
             )
         })?;
         let bytes = Bytes::from(sse);
+        let first_chunk = self.first_chunk.clone();
         Ok(HttpResponse {
             status: 200,
             headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
-            body: Box::pin(stream::once(async move { Ok(bytes) })),
+            body: Box::pin(stream::once(async move {
+                first_chunk.get_or_init(Instant::now);
+                Ok(bytes)
+            })),
+        })
+    }
+}
+
+/// Deterministic, stateless answers for scripted approval prompts. Session
+/// rule ownership remains with permission@1 when running the production stack.
+struct ScriptedApproval(Vec<String>);
+
+impl elfin_contracts::ApprovalProvider for ScriptedApproval {
+    fn approve(
+        &self,
+        req: elfin_ir::ApprovalRequest,
+        cancel: CancelToken,
+    ) -> corin::core::BoxFuture<Result<elfin_contracts::ApprovalDecision, corin::ErrorPayload>>
+    {
+        let allowed = req.session_id == "eval-session"
+            && self
+                .0
+                .iter()
+                .any(|name| name == "*" || *name == req.tool_name);
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(elfin_contracts::approval_cancelled_error(
+                    "approval cancelled",
+                ));
+            }
+            Ok(if allowed {
+                elfin_contracts::ApprovalDecision::Approve
+            } else {
+                elfin_contracts::ApprovalDecision::Deny {
+                    reason: "no approval rule or fallback provider (fail-closed)".into(),
+                }
+            })
         })
     }
 }
@@ -138,58 +176,38 @@ impl EvalRunner {
         let use_persistent = case.use_persistent_session
             || (self.prod_stack.enabled && self.prod_stack.enable_session);
 
+        let setup_failure = |reason| {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            EvalCaseResult {
+                id: case.id.clone(),
+                category: case.category.clone(),
+                elapsed_ms,
+                setup_ms: elapsed_ms,
+                failure_reasons: vec![reason],
+                ..Default::default()
+            }
+        };
         let (root_dir, ws_dir, session_dir) = match run_blocking_io(CancelToken::new(), move |_| {
             prepare_eval_dirs_sync(&case_id, &files, use_persistent)
         })
         .await
         {
             Ok(Ok(paths)) => paths,
-            Ok(Err(e)) => {
-                return EvalCaseResult {
-                    id: case.id.clone(),
-                    category: case.category.clone(),
-                    passed: false,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    turns: 0,
-                    tool_calls: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    trace_spans: 0,
-                    variant_sha256s: Vec::new(),
-                    prod_stack: None,
-                    failure_reasons: vec![format!("workspace setup failed: {e}")],
-                };
-            }
-            Err(e) => {
-                return EvalCaseResult {
-                    id: case.id.clone(),
-                    category: case.category.clone(),
-                    passed: false,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    turns: 0,
-                    tool_calls: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    trace_spans: 0,
-                    variant_sha256s: Vec::new(),
-                    prod_stack: None,
-                    failure_reasons: vec![format!("workspace setup blocking error: {e}")],
-                };
-            }
+            Ok(Err(e)) => return setup_failure(format!("workspace setup failed: {e}")),
+            Err(e) => return setup_failure(format!("workspace setup blocking error: {e}")),
         };
 
         let app = App::new();
         let traces = Arc::new(Mutex::new(Vec::new()));
         app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces))));
 
-        let transport = Arc::new(ScriptedEvalTransport(Arc::new(Mutex::new(VecDeque::from(
-            case.scripted_sse.clone(),
-        )))));
+        let transport = Arc::new(ScriptedEvalTransport {
+            queue: Mutex::new(case.scripted_sse.clone().into()),
+            first_chunk: Default::default(),
+        });
         if let Err(e) = app
             .plugin(
-                Arc::new(ProviderPlugin::with_transport(transport)),
+                Arc::new(ProviderPlugin::with_transport(transport.clone())),
                 json!({
                     "providers": {
                         "eval": {
@@ -213,17 +231,10 @@ impl EvalRunner {
             failure_reasons.push(format!("mount provider@1 failed: {e}"));
         }
 
-        let approval_svc = Arc::new(SessionApprovalService::new());
-        for tool in &case.pre_allowed_tools {
-            approval_svc.allow_session_tool_sync("eval-session", tool);
-        }
-        if let Err(e) = app
-            .plugin(
-                Arc::new(SessionApprovalPlugin::new(approval_svc)),
-                json!({}),
-            )
-            .await
-        {
+        let approval = elfin_permission::ApprovalPlugin::new(Arc::new(ScriptedApproval(
+            case.pre_allowed_tools.clone(),
+        )));
+        if let Err(e) = app.plugin(Arc::new(approval), json!({})).await {
             failure_reasons.push(format!("mount approval@1 failed: {e}"));
         }
 
@@ -232,6 +243,8 @@ impl EvalRunner {
             "approval_mode": case.approval_mode
         });
         let mut prod_guard: Option<ProdStackGuard> = None;
+        let tools_started = Instant::now();
+        let mut tools_mount_ms = 0;
         if self.prod_stack.enabled {
             let mut case_prod_opts = self.prod_stack.clone();
             if case.approval_mode == "fail_closed_writes"
@@ -261,6 +274,7 @@ impl EvalRunner {
                             failure_reasons.push(e);
                         }
                     }
+                    tools_mount_ms = guard.host_handle().tools_mount_ms;
                     prod_guard = Some(guard);
                 }
                 Err(e) => {
@@ -281,6 +295,7 @@ impl EvalRunner {
             {
                 failure_reasons.push(format!("mount tools@1 failed: {e}"));
             }
+            tools_mount_ms = tools_started.elapsed().as_millis() as u64;
 
             if let Some(sd) = session_dir.as_ref() {
                 if let Err(e) = app
@@ -302,6 +317,10 @@ impl EvalRunner {
             failure_reasons.push(format!("mount engine@1 failed: {e}"));
         }
 
+        let setup_ms = started.elapsed().as_millis() as u64;
+        let mut run_ms = 0;
+        let mut first_chunk_ms = None;
+        let mut tool_list_ms = 0;
         let mut turns = 0u32;
         let mut tool_calls = 0u32;
         let mut input_tokens = 0u64;
@@ -313,6 +332,7 @@ impl EvalRunner {
         if failure_reasons.is_empty() {
             let engine = EngineContractClient::new(&app.root);
             {
+                let runs_started = Instant::now();
                 for prompt in &case.prompts {
                     let mut req = RunRequest::user_text("eval-session", prompt);
                     req.budget = Some(TurnBudget {
@@ -329,12 +349,11 @@ impl EvalRunner {
                             output_tokens = output_tokens.saturating_add(res.usage.output);
                             cache_read_tokens =
                                 cache_read_tokens.saturating_add(res.usage.cache_read);
-                            if !matches!(
-                                res.status,
-                                RunStatus::Completed | RunStatus::BudgetExceeded
-                            ) {
-                                failure_reasons
-                                    .push(format!("unexpected run status: {:?}", res.status));
+                            if !matches!(res.status, RunStatus::Completed) {
+                                failure_reasons.push(format!(
+                                    "unexpected run status: {:?}, budget_reason={:?}",
+                                    res.status, res.budget_reason
+                                ));
                             }
                             if let Some(msg) = res.final_message {
                                 for blk in msg.content {
@@ -350,6 +369,11 @@ impl EvalRunner {
                     }
                 }
 
+                run_ms = runs_started.elapsed().as_millis() as u64;
+                first_chunk_ms = transport
+                    .first_chunk
+                    .get()
+                    .map(|at| at.saturating_duration_since(runs_started).as_millis() as u64);
                 let snap = engine
                     .get_session_with(
                         elfin_ir::SessionRequest {
@@ -359,6 +383,12 @@ impl EvalRunner {
                     )
                     .await;
                 let trace_snapshot = traces.lock().clone();
+                tool_list_ms = trace_snapshot
+                    .iter()
+                    .filter(|tr| tr.name.as_ref() == "tools@1.list")
+                    .map(|tr| tr.elapsed)
+                    .sum::<std::time::Duration>()
+                    .as_millis() as u64;
                 for tr in &trace_snapshot {
                     if let Some(sha) = tr.variant_sha256.as_deref() {
                         if !sha.is_empty() {
@@ -523,6 +553,11 @@ impl EvalRunner {
             category: case.category.clone(),
             passed: failure_reasons.is_empty(),
             elapsed_ms: started.elapsed().as_millis() as u64,
+            setup_ms,
+            tools_mount_ms,
+            run_ms,
+            first_chunk_ms,
+            tool_list_ms,
             turns,
             tool_calls,
             input_tokens,
@@ -607,12 +642,12 @@ impl EvalRunner {
             "data: {\"id\":\"b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\n",
             "data: [DONE]\n\n"
         );
-        let queue = Arc::new(Mutex::new(VecDeque::from(vec![sse.to_string(); iters])));
+        let queue = Mutex::new(VecDeque::from(vec![sse.to_string(); iters]));
         let app = App::new();
         let (app, _) = close_on_error(
             app.plugin(
                 Arc::new(ProviderPlugin::with_transport(Arc::new(
-                    ScriptedEvalTransport(queue),
+                    ScriptedEvalTransport { queue, first_chunk: Default::default() },
                 ))),
                 json!({
                     "providers": {

@@ -1,6 +1,7 @@
 //! Pure Tier-0 permission policy DTOs for `"permission@1"` (ADR 0005).
 
 use crate::engine::ToolAnnotations;
+use crate::sandbox_types::{SandboxBlockInfo, SandboxModeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -41,6 +42,9 @@ pub struct ApprovalRequest {
     /// Alternative modes `permission@1` permits the user to switch into from this approval prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub switchable_modes: Vec<PermissionMode>,
+    /// Optional structured sandbox-denial context when requesting an on-demand sandbox escalation retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_escalation: Option<SandboxBlockInfo>,
 }
 
 /// Wire response returned by `approval@1::decide` (engine treats missing/invalid/errored replies
@@ -204,6 +208,10 @@ pub struct PermissionCheckRequest {
     pub annotations: ToolAnnotations,
     #[serde(default)]
     pub consecutive_identical_calls: u32,
+    /// Optional structured sandbox-denial context when `engine@1` requests a user-approved
+    /// sandbox escalation retry for an already-blocked call (never bypasses L0 Hard Deny).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_escalation: Option<SandboxBlockInfo>,
 }
 
 /// Wire decision returned by `permission@1::evaluate`.
@@ -275,4 +283,174 @@ pub struct PermissionAuditStatus {
     pub written: u64,
     pub dropped: u64,
     pub write_errors: u64,
+}
+
+/// Unified 4-tier user-facing access preset composing workspace read-only mode, OS process
+/// sandbox boundary, host path boundary, and `permission@1` approval posture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessProfile {
+    #[serde(alias = "read-only", alias = "readonly", alias = "ro")]
+    ReadOnly,
+    #[default]
+    #[serde(alias = "standard-dev", alias = "workspace", alias = "default")]
+    Standard,
+    #[serde(alias = "full", alias = "full-access", alias = "unconfined")]
+    FullAccess,
+    #[serde(
+        alias = "full-bypass",
+        alias = "full-access-bypass",
+        alias = "danger-full-access",
+        alias = "yolo"
+    )]
+    FullAccessBypass,
+}
+
+impl AccessProfile {
+    pub const ALL: [Self; 4] = [
+        Self::ReadOnly,
+        Self::Standard,
+        Self::FullAccess,
+        Self::FullAccessBypass,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Standard => "standard",
+            Self::FullAccess => "full_access",
+            Self::FullAccessBypass => "full_access_bypass",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Standard => "standard",
+            Self::FullAccess => "full-access",
+            Self::FullAccessBypass => "full-bypass",
+        }
+    }
+
+    pub const fn display_title(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "只读 (read-only)",
+            Self::Standard => "标准开发 (standard, 推荐)",
+            Self::FullAccess => "完全访问 (full-access)",
+            Self::FullAccessBypass => "完全访问·免审批 (full-bypass)",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "仅读取项目，禁止修改与 Shell，OS 沙箱开启",
+            Self::Standard => "工作区读写 + OS 沙箱保护 + 智能审批 (auto)",
+            Self::FullAccess => "关闭 OS 沙箱，支持跨目录/完整工具链/网络/Git 提交，保留智能审批",
+            Self::FullAccessBypass => "关闭 OS 沙箱并跳过常规审批（仅保留灾难性硬拒绝护栏）",
+        }
+    }
+
+    pub const fn permission_mode(self) -> PermissionMode {
+        match self {
+            Self::ReadOnly | Self::Standard | Self::FullAccess => PermissionMode::Auto,
+            Self::FullAccessBypass => PermissionMode::BypassPermissions,
+        }
+    }
+
+    pub const fn uses_os_sandbox(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Standard)
+    }
+
+    pub const fn allows_host_paths(self) -> bool {
+        matches!(self, Self::FullAccess | Self::FullAccessBypass)
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+
+    pub const fn next_in_cycle(self) -> Self {
+        match self {
+            Self::ReadOnly => Self::Standard,
+            Self::Standard => Self::FullAccess,
+            Self::FullAccess => Self::FullAccessBypass,
+            Self::FullAccessBypass => Self::ReadOnly,
+        }
+    }
+
+    pub const fn from_posture(
+        read_only: bool,
+        sandbox_mode: SandboxModeKind,
+        permission_mode: PermissionMode,
+    ) -> Self {
+        if read_only {
+            Self::ReadOnly
+        } else if matches!(sandbox_mode, SandboxModeKind::Off) {
+            match permission_mode {
+                PermissionMode::BypassPermissions => Self::FullAccessBypass,
+                PermissionMode::Auto | PermissionMode::AcceptEdits => Self::FullAccess,
+            }
+        } else {
+            Self::Standard
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "read_only" | "readonly" | "ro" => Some(Self::ReadOnly),
+            "standard" | "standard-dev" | "standard_dev" | "workspace" | "default" => {
+                Some(Self::Standard)
+            }
+            "full" | "full-access" | "full_access" | "unconfined" => Some(Self::FullAccess),
+            "full-bypass" | "full_bypass" | "full-access-bypass" | "full_access_bypass"
+            | "danger-full-access" | "yolo" => Some(Self::FullAccessBypass),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_profile_parse_and_posture_mapping() {
+        for (raw, expected) in [
+            ("read-only", AccessProfile::ReadOnly),
+            ("ro", AccessProfile::ReadOnly),
+            ("standard", AccessProfile::Standard),
+            ("workspace", AccessProfile::Standard),
+            ("full", AccessProfile::FullAccess),
+            ("full-access", AccessProfile::FullAccess),
+            ("full-bypass", AccessProfile::FullAccessBypass),
+            ("danger-full-access", AccessProfile::FullAccessBypass),
+        ] {
+            assert_eq!(AccessProfile::parse_cli(raw), Some(expected), "{raw}");
+        }
+        assert_eq!(AccessProfile::parse_cli("unknown"), None);
+        assert!(AccessProfile::Standard.uses_os_sandbox());
+        assert!(!AccessProfile::Standard.allows_host_paths());
+        assert!(!AccessProfile::FullAccess.uses_os_sandbox());
+        assert!(AccessProfile::FullAccess.allows_host_paths());
+        assert_eq!(
+            AccessProfile::FullAccess.permission_mode(),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            AccessProfile::FullAccessBypass.permission_mode(),
+            PermissionMode::BypassPermissions
+        );
+        assert_eq!(
+            AccessProfile::from_posture(false, SandboxModeKind::Off, PermissionMode::Auto),
+            AccessProfile::FullAccess
+        );
+        assert_eq!(
+            AccessProfile::from_posture(
+                false,
+                SandboxModeKind::Off,
+                PermissionMode::BypassPermissions
+            ),
+            AccessProfile::FullAccessBypass
+        );
+    }
 }

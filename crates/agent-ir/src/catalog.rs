@@ -312,6 +312,17 @@ mod tests {
         }
 
         // TOP-14: Moonshot kimi-k2.5 thinking_format + explicit model spec.
+        let deepseek = lookup_provider_preset("deepseek").expect("deepseek");
+        let deepseek_compat = deepseek
+            .compat_by_api
+            .get("openai-completions")
+            .expect("deepseek openai-completions compat");
+        assert_eq!(
+            deepseek_compat
+                .get("thinking_enable_param")
+                .and_then(Value::as_str),
+            Some("thinking")
+        );
         let moonshot = lookup_provider_preset("moonshot").expect("moonshot");
         let moonshot_compat = moonshot
             .compat_by_api

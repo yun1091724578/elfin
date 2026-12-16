@@ -19,7 +19,7 @@ use crate::shell::{
     proc_start_spec, sandbox_seam::ShellExecutionBoundary, shell_spec, BackgroundProcessRegistry,
 };
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
-use corin::core::sync::RwLock;
+use corin::core::sync::{Mutex, RwLock};
 use corin::core::{run_blocking_io, BlockingError, BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_contracts::SessionContractClient;
 use elfin_ir::{
@@ -195,7 +195,11 @@ impl ToolHandler for ShellBuiltin {
         args: Value,
         cancel: CancelToken,
     ) -> BoxFuture<ToolExecOutcome> {
-        let shell_sandbox = self.shell_sandbox.read().clone();
+        let shell_sandbox = if ctx.one_shot_unconfined {
+            None
+        } else {
+            self.shell_sandbox.read().clone()
+        };
         Box::pin(async move {
             crate::verification::execute(
                 &ctx.sandbox,
@@ -246,7 +250,11 @@ impl ToolHandler for BgProcBuiltin {
     ) -> BoxFuture<ToolExecOutcome> {
         let kind = self.kind;
         let bg_procs = Arc::clone(&self.bg_procs);
-        let shell_sandbox = self.shell_sandbox.read().clone();
+        let shell_sandbox = if ctx.one_shot_unconfined {
+            None
+        } else {
+            self.shell_sandbox.read().clone()
+        };
         Box::pin(async move {
             let owner = ctx.resource_owner();
             let sid = owner.as_deref();
@@ -264,7 +272,7 @@ impl ToolHandler for BgProcBuiltin {
                     .await
                 }
                 BgProcKind::Poll => {
-                    exec_proc_poll(&ctx.config, &bg_procs, sid, args, &cancel).await
+                    exec_proc_poll(&ctx.config, &bg_procs, sid, args, ctx.timeout_ms, &cancel).await
                 }
                 BgProcKind::Kill => {
                     exec_proc_kill(&ctx.config, &bg_procs, sid, args, &cancel).await
@@ -586,7 +594,43 @@ async fn run_blocking_write_tool<F>(cancel: CancelToken, f: F) -> ToolExecOutcom
 where
     F: FnOnce(&CancelToken) -> ToolExecOutcome + Send + 'static,
 {
-    match corin::core::run_tracked_blocking_io(cancel, f).await {
+    let not_started = || ToolExecOutcome::Cancelled {
+        certainty: "not_executed",
+        message: "file mutation cancelled before start".to_string(),
+    };
+    if cancel.is_cancelled() {
+        return not_started();
+    }
+
+    // Only one side may take the queued operation. Cancelling before the
+    // worker claims it is conclusive, even when the blocking pool is busy.
+    let pending = Arc::new(Mutex::new(Some(f)));
+    let worker_slot = Arc::clone(&pending);
+    let worker_cancel = cancel.clone();
+    // A cancelled join loses the receipt of an already committed write.
+    // Keep the join alive, but pass the original cancellation to the operation.
+    let job = corin::core::run_tracked_blocking_io(CancelToken::new(), move |_| {
+        let Some(work) = worker_slot.lock().take() else {
+            return not_started();
+        };
+        if worker_cancel.is_cancelled() {
+            return not_started();
+        }
+        work(&worker_cancel)
+    });
+    tokio::pin!(job);
+    let result = tokio::select! {
+        biased;
+        outcome = &mut job => outcome,
+        _ = cancel.cancelled() => {
+            if pending.lock().take().is_some() {
+                return not_started();
+            }
+            // Already running. The RPC deadline and engine grace still bound this wait.
+            job.await
+        }
+    };
+    match result {
         Ok(outcome) => outcome,
         Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
             certainty: "not_executed",
@@ -599,5 +643,124 @@ where
         Err(BlockingError::Failed(m)) => {
             ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
         }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_pre_cancelled_write_never_starts() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let outcome = run_blocking_write_tool(cancel, |_| panic!("pre-cancelled write ran")).await;
+        assert!(matches!(
+            outcome,
+            ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cancelling_while_queued_returns_before_the_blocking_thread_is_available() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ready, started) = tokio::sync::oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                let hold = run_blocking_io(CancelToken::new(), move |_| {
+                    ready.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+                tokio::pin!(hold);
+                tokio::select! {
+                    _ = &mut hold => panic!("pool blocker returned early"),
+                    ready = started => ready.unwrap(),
+                }
+                let cancel = CancelToken::new();
+                let (probe, ran) = tokio::sync::oneshot::channel();
+                let write = run_blocking_write_tool(cancel.clone(), move |_| {
+                    let _ = probe.send(());
+                    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text("unexpected write"))
+                });
+                tokio::pin!(write);
+                tokio::select! {
+                    biased;
+                    _ = &mut write => panic!("write was not queued"),
+                    _ = std::future::ready(()) => {}
+                }
+                cancel.cancel();
+                let result = tokio::select! {
+                    biased;
+                    result = &mut write => Some(result),
+                    _ = std::future::ready(()) => None,
+                };
+                release.send(()).unwrap();
+                hold.await.unwrap();
+                assert!(
+                    matches!(
+                        result,
+                        Some(ToolExecOutcome::Cancelled {
+                            certainty: "not_executed",
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+                assert!(
+                    ran.await.is_err(),
+                    "queued operation ran after cancellation"
+                );
+            });
+    }
+
+    #[tokio::test]
+    async fn a_committed_blocking_write_can_still_deliver_its_result_after_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("committed.txt");
+        let path = file.clone();
+        let cancel = CancelToken::new();
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let write = run_blocking_write_tool(cancel.clone(), move |task_cancel| {
+            std::fs::write(path, "once").unwrap();
+            committed_tx.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                task_cancel.is_cancelled(),
+                "worker must still observe cancellation"
+            );
+            ToolExecOutcome::Completed(ToolExecutionOutput::ok_text("write complete"))
+        });
+        tokio::pin!(write);
+        tokio::select! {
+            result = &mut write => panic!("unexpected early return: {result:?}"),
+            committed = committed_rx => committed.unwrap(),
+        }
+        cancel.cancel();
+        // Poll cancellation while the worker is still holding its receipt. The
+        // worker cannot finish until we have observed the state of the waiter.
+        let early = tokio::select! {
+            biased;
+            result = &mut write => Some(result),
+            _ = std::future::ready(()) => None,
+        };
+        release.send(()).unwrap();
+        assert!(early.is_none(), "lost the in-flight write: {early:?}");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .unwrap();
+        let ToolExecOutcome::Completed(output) = outcome else {
+            panic!("missing write receipt")
+        };
+        assert_eq!(output, ToolExecutionOutput::ok_text("write complete"));
+        assert_eq!(std::fs::read(file).unwrap(), b"once");
     }
 }

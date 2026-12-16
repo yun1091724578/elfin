@@ -1,0 +1,30 @@
+[package]
+name = "elfin-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tier-1 Corin web@1 plugin providing SSRF-hardened web_search and web_fetch for elfin"
+
+[dependencies]
+elfin-ir.workspace = true
+elfin-contracts.workspace = true
+corin.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+url = "2"
+idna = "1"
+encoding_rs = "0.8"
+percent-encoding = "2"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+http = "1"
+
+[lints]
+workspace = true

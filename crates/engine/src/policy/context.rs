@@ -4,51 +4,13 @@
 use crate::config::{ContextBackendMode, EnginePluginConfig};
 use crate::error::{preserve_remote_error, EngineError, EngineResult};
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
-use elfin_ir::{
-    CompactionCheckpoint, ContentBlock, Context, ContextOverflowRequest, ContextPrepareRequest,
-    ContextPrepareResponse, Message, ToolChoice, ToolDefinition, UserContent,
-};
+use elfin_ir::{ContentBlock, Context, ContextOverflowRequest, Message, UserContent};
 use std::sync::Arc;
 
 pub use elfin_ir::{CompactionDecision, CompactionStage, UsageCheckpoint, CONTEXT_SERVICE_KEY};
 
-/// Result of projecting authoritative session history into a wire [`Context`].
-#[derive(Debug, Clone)]
-pub struct PreparedContext {
-    pub context: Context,
-    pub new_checkpoint: Option<CompactionCheckpoint>,
-    pub decision: CompactionDecision,
-    pub summarizer_usage: Option<elfin_ir::Usage>,
-}
-
-impl PreparedContext {
-    pub fn summarizer_degraded(&self) -> bool {
-        self.decision.summarizer_degraded
-    }
-}
-
-/// Immutable input snapshot handed to [`ContextPolicy`] before each `provider@1` turn.
-pub struct ContextView<'a> {
-    pub session_id: &'a str,
-    pub run_id: &'a str,
-    pub turn: u32,
-    pub model_alias: Option<&'a str>,
-    pub model_context_window: Option<u32>,
-    pub model_max_output_tokens: Option<u32>,
-    pub model_reasoning: bool,
-    pub summarizer_model: Option<&'a str>,
-    pub system_prompt: Option<&'a str>,
-    pub messages: &'a [Message],
-    pub compaction_checkpoint: Option<&'a CompactionCheckpoint>,
-    pub tools: &'a [ToolDefinition],
-    pub tool_choice: Option<&'a ToolChoice>,
-    pub compaction_level: u32,
-    pub usage_checkpoint: Option<&'a UsageCheckpoint>,
-    pub strip_images: bool,
-    pub strip_reasoning: bool,
-    pub ctx: &'a Ctx,
-    pub cancel: &'a CancelToken,
-}
+pub use elfin_contracts::context::ContextView;
+pub use elfin_ir::ContextPrepareResponse as PreparedContext;
 
 /// Decision trait controlling how authoritative session history is projected into the per-turn
 /// [`Context`] sent to `provider@1` and how `ContextLengthExceeded` overflows are recovered.
@@ -140,37 +102,6 @@ pub(crate) fn resolve_context_policy(
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CorinContextPolicy;
 
-fn build_prepare_request(view: &ContextView<'_>) -> ContextPrepareRequest {
-    ContextPrepareRequest {
-        session_id: view.session_id.to_string(),
-        run_id: view.run_id.to_string(),
-        turn: view.turn,
-        model_alias: view.model_alias.map(str::to_string),
-        model_context_window: view.model_context_window,
-        model_max_output_tokens: view.model_max_output_tokens,
-        model_reasoning: view.model_reasoning,
-        summarizer_model: view.summarizer_model.map(str::to_string),
-        system_prompt: view.system_prompt.map(str::to_string),
-        messages: view.messages.to_vec(),
-        compaction_checkpoint: view.compaction_checkpoint.cloned(),
-        tools: view.tools.to_vec(),
-        tool_choice: view.tool_choice.cloned(),
-        compaction_level: view.compaction_level,
-        usage_checkpoint: view.usage_checkpoint.cloned(),
-        strip_images: view.strip_images,
-        strip_reasoning: view.strip_reasoning,
-    }
-}
-
-fn from_prepare_response(resp: ContextPrepareResponse) -> PreparedContext {
-    PreparedContext {
-        context: resp.context,
-        new_checkpoint: resp.new_checkpoint,
-        decision: resp.decision,
-        summarizer_usage: resp.summarizer_usage,
-    }
-}
-
 fn map_context_rpc_error(err: corin::core::Error, cancel: &CancelToken) -> EngineError {
     let payload = corin::core::to_error_payload(err.as_ref());
     if payload.category == "cancel"
@@ -200,17 +131,16 @@ impl ContextPolicy for CorinContextPolicy {
         if cancel.is_cancelled() {
             return Box::pin(async { Err(EngineError::cancelled("context@1::prepare cancelled")) });
         }
-        let req = build_prepare_request(&view);
+        let req = view.to_request();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("context@1::prepare cancelled"));
             }
-            let resp = elfin_contracts::ContextContractClient::new(&ctx)
+            elfin_contracts::ContextContractClient::new(&ctx)
                 .with_options(CallOptions::new().with_cancel(cancel.clone()))
                 .prepare(req)
                 .await
-                .map_err(|e| map_context_rpc_error(e, &cancel))?;
-            Ok(from_prepare_response(resp))
+                .map_err(|e| map_context_rpc_error(e, &cancel))
         })
     }
 
@@ -227,7 +157,7 @@ impl ContextPolicy for CorinContextPolicy {
             });
         }
         let req = ContextOverflowRequest {
-            prepare: build_prepare_request(&view),
+            prepare: view.to_request(),
             attempt,
         };
         Box::pin(async move {
@@ -239,7 +169,7 @@ impl ContextPolicy for CorinContextPolicy {
                 .on_overflow(req)
                 .await
                 .map_err(|e| map_context_rpc_error(e, &cancel))?;
-            Ok(resp.prepared.map(from_prepare_response))
+            Ok(resp.prepared)
         })
     }
 
@@ -252,7 +182,7 @@ impl ContextPolicy for CorinContextPolicy {
         if cancel.is_cancelled() {
             return Box::pin(async { Err(EngineError::cancelled("context@1::compact cancelled")) });
         }
-        let req = build_prepare_request(&view);
+        let req = view.to_request();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("context@1::compact cancelled"));
@@ -262,7 +192,7 @@ impl ContextPolicy for CorinContextPolicy {
                 .compact(req)
                 .await
                 .map_err(|e| map_context_rpc_error(e, &cancel))?;
-            Ok(resp.prepared.map(from_prepare_response))
+            Ok(resp.prepared)
         })
     }
 }

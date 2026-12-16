@@ -30,8 +30,9 @@ use elfin_sandbox::{
 use elfin_session::SessionPlugin;
 use elfin_tools::{
     validate_mcp_plugin_config, CompositeToolsPlugin, McpServerConfig, McpToolsPluginConfig,
-    RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
+    RemoteToolsPlugin, RemoteToolsService, ToolsPlugin, ToolsPluginConfig, ToolsService,
 };
+use elfin_web::{WebPlugin, WebPluginConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -113,6 +114,9 @@ pub struct HostStackConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     /// Optional default cross-restart MCP schema pin store path (must stay outside workspace).
     pub mcp_pin_store_path: Option<PathBuf>,
+    /// Optional Tier-1 `web@1` configuration (`WebPlugin`). Defaults to `None` so offline evals
+    /// and embedded hosts keep deterministic tool catalogs unless explicitly enabled.
+    pub web_config: Option<WebPluginConfig>,
     /// Mount `context@1` ([`ContextPlugin`]; default `true`).
     pub mount_context: bool,
     /// Configuration JSON passed to [`ContextPlugin`] when `mount_context` is `true`.
@@ -138,6 +142,7 @@ impl Default for HostStackConfig {
             isolate_tools: false,
             mcp_servers: Vec::new(),
             mcp_pin_store_path: None,
+            web_config: None,
             mount_context: true,
             context_config: json!({}),
             session_dir: None,
@@ -168,8 +173,14 @@ pub struct HostStackHandle {
     pub canonical_workspace: Option<PathBuf>,
     pub proxy_summary: Option<String>,
     pub tools_fiber: Option<Arc<Fiber>>,
+    pub local_tools: Option<Arc<ToolsService>>,
+    pub remote_tools: Option<Arc<RemoteToolsService>>,
+    pub web_fiber: Option<Arc<Fiber>>,
+    /// Includes isolated worker staging and handshake when eager startup is enabled.
+    pub tools_mount_ms: u64,
     rbac_enforced: bool,
-    permission_mode: PermissionMode,
+    initial_permission_mode: PermissionMode,
+    permission: Arc<PermissionPlugin>,
     context_service_required: bool,
     session_enabled: bool,
     ephemeral_session_dir: Arc<SyncMutex<Option<PathBuf>>>,
@@ -185,7 +196,10 @@ impl HostStackHandle {
     pub fn report(&self) -> HostStackReport {
         HostStackReport {
             rbac_enforced: self.rbac_enforced,
-            permission_mode: self.permission_mode,
+            permission_mode: self
+                .permission
+                .mode()
+                .unwrap_or(self.initial_permission_mode),
             context_service_required: self.context_service_required,
             session_enabled: self.session_enabled,
             sandbox_status: self.boundary.status_report(),
@@ -282,25 +296,46 @@ pub async fn mount_host_stack(
         false
     };
 
-    // 5. Mount tools@1 only when tools_config is Some (--no-tools mounts neither local nor MCP).
-    let tools_fiber = if let Some(mut tools_cfg) = cfg.tools_config.take() {
-        if let Some(ws) = canonical_workspace_str.as_ref() {
-            tools_cfg.workspace_root = Some(ws.clone());
-        }
-        let fiber = mount_tools_plugin(
-            app,
-            &boundary,
-            tools_cfg,
-            cfg.isolate_tools,
-            cfg.mcp_servers,
-            cfg.mcp_pin_store_path.as_deref(),
-            canonical_workspace_str.as_deref(),
-        )
-        .await?;
+    // 4.5. Mount web@1 (WebPlugin) BEFORE tools@1 so CompositeToolsPlugin's optional_inject("web@1")
+    //      resolves cleanly in acyclic topological order.
+    let web_fiber = if let Some(web_cfg) = cfg.web_config.take() {
+        let web_cfg_val = serde_json::to_value(&web_cfg)
+            .map_err(|e| HostStackError::Config(format!("serialize web@1 config: {e}")))?;
+        let fiber = app
+            .plugin(Arc::new(WebPlugin::new()), web_cfg_val)
+            .await
+            .map_err(|e| HostStackError::Runtime(format!("mount web@1: {e}")))?;
         Some(fiber)
     } else {
         None
     };
+
+    // 5. Mount tools@1 only when tools_config is Some (--no-tools mounts neither local nor MCP).
+    let tools_started = std::time::Instant::now();
+    let (tools_fiber, local_tools, remote_tools) =
+        if let Some(mut tools_cfg) = cfg.tools_config.take() {
+            if let Some(ws) = canonical_workspace_str.as_ref() {
+                tools_cfg.workspace_root = Some(ws.clone());
+            }
+            let (fiber, local_svc, remote_svc) = mount_tools_plugin(
+                app,
+                ToolsMountSpec {
+                    boundary: &boundary,
+                    tools_cfg,
+                    isolate_tools: cfg.isolate_tools,
+                    web_enabled: web_fiber.is_some(),
+                    mcp_servers: cfg.mcp_servers,
+                    mcp_pin_store_path: cfg.mcp_pin_store_path.as_deref(),
+                    canonical_workspace_str: canonical_workspace_str.as_deref(),
+                },
+            )
+            .await?;
+            (Some(fiber), local_svc, remote_svc)
+        } else {
+            (None, None, None)
+        };
+
+    let tools_mount_ms = tools_started.elapsed().as_millis() as u64;
 
     // 6. Mount Tier-1 stateless approval@1 + L2 permission@1 + PermissionCallInterceptor.
     match cfg.approval_provider {
@@ -344,8 +379,13 @@ pub async fn mount_host_stack(
         canonical_workspace,
         proxy_summary,
         tools_fiber,
+        local_tools,
+        remote_tools,
+        web_fiber,
+        tools_mount_ms,
         rbac_enforced: cfg.rbac_enforced,
-        permission_mode: cfg.permission_mode,
+        initial_permission_mode: cfg.permission_mode,
+        permission: perm_plugin,
         context_service_required: cfg.mount_context,
         session_enabled,
         ephemeral_session_dir,
@@ -421,92 +461,124 @@ async fn open_host_boundary(
     }
 }
 
-async fn mount_tools_plugin(
-    app: &App,
-    boundary: &Arc<ToolBoundary>,
+struct ToolsMountSpec<'a> {
+    boundary: &'a Arc<ToolBoundary>,
     tools_cfg: ToolsPluginConfig,
     isolate_tools: bool,
-    mut mcp_servers: Vec<McpServerConfig>,
-    mcp_pin_store_path: Option<&std::path::Path>,
-    canonical_workspace_str: Option<&str>,
-) -> Result<Arc<Fiber>, HostStackError> {
-    if !mcp_servers.is_empty() {
-        let default_pin = mcp_pin_store_path.map(|p| p.to_string_lossy().into_owned());
-        for server in &mut mcp_servers {
-            let has_explicit = server
-                .pin_store_path
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if !has_explicit {
-                server.pin_store_path = default_pin.clone();
+    web_enabled: bool,
+    mcp_servers: Vec<McpServerConfig>,
+    mcp_pin_store_path: Option<&'a std::path::Path>,
+    canonical_workspace_str: Option<&'a str>,
+}
+
+async fn mount_tools_plugin(
+    app: &App,
+    mut spec: ToolsMountSpec<'_>,
+) -> Result<
+    (
+        Arc<Fiber>,
+        Option<Arc<ToolsService>>,
+        Option<Arc<RemoteToolsService>>,
+    ),
+    HostStackError,
+> {
+    if !spec.mcp_servers.is_empty() || spec.web_enabled {
+        let mut composite = CompositeToolsPlugin::new(vec![]);
+        if !spec.mcp_servers.is_empty() {
+            let default_pin = spec
+                .mcp_pin_store_path
+                .map(|p| p.to_string_lossy().into_owned());
+            for server in &mut spec.mcp_servers {
+                let has_explicit = server
+                    .pin_store_path
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_explicit {
+                    server.pin_store_path = default_pin.clone();
+                }
             }
-        }
-        let validate_cfg = McpToolsPluginConfig {
-            servers: mcp_servers.clone(),
-            pin_store_path: None,
-            workspace_root: canonical_workspace_str.map(str::to_owned),
-        };
-        let validation = run_blocking_io(CancelToken::new(), move |_| {
-            validate_mcp_plugin_config(&validate_cfg)
-        })
-        .await
-        .map_err(|e| HostStackError::Runtime(format!("validate mcp_servers config: {e}")))?;
-        if let Err(issues) = validation {
-            return Err(HostStackError::Config(format!(
-                "invalid mcp_servers config: {}",
-                issues.join("; ")
-            )));
+            let validate_cfg = McpToolsPluginConfig {
+                servers: spec.mcp_servers.clone(),
+                pin_store_path: None,
+                workspace_root: spec.canonical_workspace_str.map(str::to_owned),
+            };
+            let validation = run_blocking_io(CancelToken::new(), move |_| {
+                validate_mcp_plugin_config(&validate_cfg)
+            })
+            .await
+            .map_err(|e| HostStackError::Runtime(format!("validate mcp_servers config: {e}")))?;
+            if let Err(issues) = validation {
+                return Err(HostStackError::Config(format!(
+                    "invalid mcp_servers config: {}",
+                    issues.join("; ")
+                )));
+            }
+
+            let mcp_service = spec
+                .boundary
+                .mcp(spec.mcp_servers)
+                .map_err(HostStackError::Config)?;
+            composite = composite.with_mcp_service(mcp_service);
         }
 
-        let initial_shell_enabled = tools_cfg.enable_shell;
-        let mcp_service = boundary.mcp(mcp_servers).map_err(HostStackError::Config)?;
-        let mut composite = CompositeToolsPlugin::new(vec![]).with_mcp_service(mcp_service);
-        if isolate_tools {
-            composite = composite.with_remote_tools_config(boundary.remote(tools_cfg));
-            if let Some(backend) = boundary.launcher() {
+        let initial_shell_enabled = spec.tools_cfg.enable_shell;
+        let local_handle = if spec.isolate_tools {
+            composite = composite.with_remote_tools_config(spec.boundary.remote(spec.tools_cfg));
+            if let Some(backend) = spec.boundary.launcher() {
                 composite = composite.with_launcher(backend);
             }
+            None
         } else {
+            let tools_cfg = spec.tools_cfg;
             let local_svc =
                 run_blocking_io(CancelToken::new(), move |_| ToolsService::new(tools_cfg))
                     .await
                     .map_err(|e| HostStackError::Runtime(format!("init local tools@1: {e}")))?
                     .map_err(|e| HostStackError::Config(format!("init local tools@1: {e}")))?;
-            composite = composite.with_local_service(Arc::new(local_svc));
-            if let Some(sbx) = boundary.shell_sandbox() {
+            let local_arc = Arc::new(local_svc);
+            composite = composite.with_local_service(Arc::clone(&local_arc));
+            if let Some(sbx) = spec.boundary.shell_sandbox() {
                 composite = composite.with_shell_sandbox(sbx);
             }
-        }
-        return app
+            Some(local_arc)
+        };
+        let composite = Arc::new(composite);
+        let fiber = app
             .plugin(
-                Arc::new(composite),
+                composite.clone(),
                 json!({ "enable_shell": initial_shell_enabled }),
             )
             .await
-            .map_err(|e| HostStackError::Runtime(format!("mount tools@1: {e}")));
+            .map_err(|e| HostStackError::Runtime(format!("mount tools@1: {e}")))?;
+        return Ok((fiber, local_handle, composite.remote_service()));
     }
 
-    if isolate_tools {
+    if spec.isolate_tools {
         let mut plugin = RemoteToolsPlugin::new();
-        if let Some(backend) = boundary.launcher() {
+        if let Some(backend) = spec.boundary.launcher() {
             plugin = plugin.with_launcher(backend);
         }
-        let remote_cfg = serde_json::to_value(boundary.remote(tools_cfg))
+        let remote_cfg = serde_json::to_value(spec.boundary.remote(spec.tools_cfg))
             .map_err(|e| HostStackError::Config(format!("serialize remote tools@1 config: {e}")))?;
-        return app
-            .plugin(Arc::new(plugin), remote_cfg)
+        let plugin = Arc::new(plugin);
+        let fiber = app
+            .plugin(plugin.clone(), remote_cfg)
             .await
-            .map_err(|e| HostStackError::Runtime(format!("mount tools@1: {e}")));
+            .map_err(|e| HostStackError::Runtime(format!("mount tools@1: {e}")))?;
+        return Ok((fiber, None, plugin.service()));
     }
 
     let mut plugin = ToolsPlugin::new();
-    if let Some(sbx) = boundary.shell_sandbox() {
+    if let Some(sbx) = spec.boundary.shell_sandbox() {
         plugin = plugin.with_shell_sandbox(sbx);
     }
-    let tools_cfg_val = serde_json::to_value(tools_cfg)
+    let plugin = Arc::new(plugin);
+    let tools_cfg_val = serde_json::to_value(spec.tools_cfg)
         .map_err(|e| HostStackError::Config(format!("serialize tools@1 config: {e}")))?;
-    app.plugin(Arc::new(plugin), tools_cfg_val)
+    let fiber = app
+        .plugin(Arc::clone(&plugin) as Arc<dyn Plugin>, tools_cfg_val)
         .await
-        .map_err(|e| HostStackError::Runtime(format!("mount tools@1: {e}")))
+        .map_err(|e| HostStackError::Runtime(format!("mount tools@1: {e}")))?;
+    Ok((fiber, plugin.service(), None))
 }

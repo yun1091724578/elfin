@@ -5,7 +5,7 @@ use crate::prompt::{
     build_dynamic_workspace_system_prompt_with_trust, build_root_project_guidance_block,
     workspace_has_project_guidance_file,
 };
-use crate::service::{ProviderConfigUpdater, ShellToggleFn};
+use crate::service::{ProviderConfigUpdater, WebToggleFn};
 use crate::settings::{default_mcp_pins_path, validate_host_state_path_outside_workspace};
 use crate::trust::{default_trust_path, is_workspace_trusted_sync, trust_workspace_sync};
 use corin::core::{run_blocking_io, App, CancelToken, Outcome, Plugin, TraceRecord, TraceSink};
@@ -155,18 +155,36 @@ async fn resolve_workspace_trust(
     }
 
     let ws_for_guidance = PathBuf::from(canonical_workspace);
-    let has_guidance = run_blocking_io(cancel.clone(), move |_| {
+    let settings_path = args.settings_path.clone();
+    let (has_guidance, saved_access) = run_blocking_io(cancel.clone(), move |_| {
         let dir = std::fs::canonicalize(&ws_for_guidance).unwrap_or(ws_for_guidance);
-        workspace_has_project_guidance_file(&dir)
+        let saved_access = settings_path
+            .as_deref()
+            .and_then(|path| crate::settings::load_settings_sync(Path::new(path)).ok())
+            .and_then(|settings| {
+                let key = elfin_fs::strip_verbatim_prefix(&dir);
+                let entry = settings.project_access(key.to_str()?)?;
+                crate::access::requires_trust(entry).then(|| {
+                    format!(
+                        "saved access {} and {} extra writable directories",
+                        entry.access_profile.unwrap_or_default().label(),
+                        entry.extra_write_dirs.len()
+                    )
+                })
+            });
+        (workspace_has_project_guidance_file(&dir), saved_access)
     })
     .await
     .map_err(|e| e.to_string())?;
-    if !has_guidance {
+    if !has_guidance && saved_access.is_none() {
         return Ok(false);
     }
 
+    let access = saved_access
+        .map(|s| format!(" and permit {s}"))
+        .unwrap_or_default();
     io.write_out_sanitized(&format!(
-        "\n  [trust?] Untrusted workspace `{canonical_workspace}` contains repository instructions (AGENTS.md / CLAUDE.md).\n  Trust this workspace and load repository instructions? [y=trust / n=skip]: "
+        "\n  [trust?] Untrusted workspace `{canonical_workspace}`.\n  Trust this workspace, load repository instructions (AGENTS.md / CLAUDE.md){access}? [y=trust / n=skip]: "
     ));
     io.flush();
     match io.read_approval_key(cancel.clone()).await {
@@ -239,8 +257,29 @@ async fn bootstrap_app_with_provider_and_trust(
     cancel: CancelToken,
 ) -> Result<App, String> {
     let app = App::new();
-    let res = bootstrap_app_inner(args, io, provider_plugin, &app, trust_path, cancel).await;
+    let res = wait_for_startup(
+        bootstrap_app_inner(args, io, provider_plugin, &app, trust_path, cancel.clone()),
+        &cancel,
+    )
+    .await;
     close_app_on_error(app, res).await
+}
+
+// Keep the owning App outside the cancellable mount future. Even if a plugin
+// ignores cancellation, its predecessors still get their Corin disposers.
+async fn wait_for_startup(
+    mount: impl std::future::Future<Output = Result<(), String>>,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    tokio::pin!(mount);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut mount).await;
+            Err("startup cancelled".into())
+        }
+        result = &mut mount => result,
+    }
 }
 
 async fn bootstrap_app_inner(
@@ -255,8 +294,6 @@ async fn bootstrap_app_inner(
         let sink = JsonlTraceSink::attach(app, trace_path).await?;
         app.set_trace_sink(sink);
     }
-
-    let sandbox_spec = crate::sandbox::build_host_sandbox_spec(args)?;
 
     let provider_cfg = build_provider_config(args);
     let provider_fiber = app
@@ -314,14 +351,35 @@ async fn bootstrap_app_inner(
 
     let workspace_trusted = match canonical_workspace_str.as_deref() {
         Some(ws) if !args.system_explicit => {
-            resolve_workspace_trust(ws, args, &io, trust_path, cancel.clone()).await?
+            resolve_workspace_trust(ws, args, &io, trust_path.clone(), cancel.clone()).await?
         }
         _ => false,
     };
 
+    // Apply per-project saved access posture AFTER workspace trust verification (never auto-elevate
+    // an untrusted repository, and never override explicit CLI access/sandbox flags).
+    let startup_args = args.clone();
+    let workspace_key = canonical_workspace_str.clone();
+    let (effective_args, notice) = run_blocking_io(cancel.clone(), move |_| {
+        crate::access::resolve_startup_access(
+            startup_args,
+            workspace_key.as_deref(),
+            workspace_trusted,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let args = &effective_args;
+    if let Some(notice) = notice.filter(|_| !args.json_output) {
+        io.write_err_sanitized(&format!("  [access] {notice}\n"));
+        io.flush();
+    }
+    let effective_profile = args.access_profile.unwrap_or_default();
+    let sandbox_spec = crate::sandbox::build_host_sandbox_spec(args)?;
+
     let root_project_guidance = if workspace_trusted && !args.system_explicit {
         if let Some(ws) = canonical_workspace_str.clone() {
-            run_blocking_io(cancel, move |_| {
+            run_blocking_io(cancel.clone(), move |_| {
                 build_root_project_guidance_block(&ws, true)
             })
             .await
@@ -352,7 +410,10 @@ async fn bootstrap_app_inner(
         let tools = ToolsPluginConfig {
             workspace_root: Some(ws.to_owned()),
             extra_read_roots: args.extra_read_dirs.clone(),
+            extra_write_roots: args.extra_write_dirs.clone(),
+            host_full_access: effective_profile.allows_host_paths(),
             enable_shell: initial_shell_enabled,
+            enable_write: !args.read_only,
             commit_base: args.commit_base.clone(),
             project_instructions: !args.system_explicit && workspace_trusted,
             ..Default::default()
@@ -374,29 +435,52 @@ async fn bootstrap_app_inner(
         (None, Vec::new())
     };
 
+    let web_config = if tools_config.is_some() && !args.no_web {
+        let mut candidate = args.web_config.clone().unwrap_or_default();
+        if candidate.egress.ca_cert_path.is_none() {
+            candidate.egress.ca_cert_path =
+                crate::config::resolve_ca_cert_path(args.ca_cert_path.as_deref());
+        }
+        crate::web::apply_cli_default_egress(&mut candidate, cancel.clone()).await;
+        match elfin_web::preflight_web_config(&candidate, cancel.clone()).await {
+            Ok(()) => Some(candidate),
+            Err(err) => {
+                io.write_err_sanitized(&format!(
+                    "  [web warning] Web tools unavailable and disabled for this session: {err}\n"
+                ));
+                io.flush();
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let permission_config = PermissionPluginConfig {
         mode: args.permission_mode,
         workspace_root: canonical_workspace_str.clone(),
         audit_jsonl_path: args.audit_log_path.clone(),
         ..Default::default()
     };
-    let approval_provider: Arc<dyn ApprovalProvider> = Arc::new(
-        TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output),
-    );
+    let approval_provider = Arc::new(TerminalApprovalProvider::new_with_json(
+        Arc::clone(&io),
+        args.json_output,
+    ));
 
     let host_handle = mount_host_stack(
         app,
         HostStackConfig {
-            workspace: canonical_workspace,
+            workspace: canonical_workspace.clone(),
             sandbox: sandbox_spec,
             rbac_enforced: true,
             permission_mode: args.permission_mode,
             permission_config,
-            approval_provider: Some(approval_provider),
+            approval_provider: Some(Arc::clone(&approval_provider) as Arc<dyn ApprovalProvider>),
             tools_config,
             isolate_tools: args.isolate_tools,
             mcp_servers,
             mcp_pin_store_path: None,
+            web_config,
             mount_context: true,
             context_config: json!({}),
             session_dir: resolved_session_dir,
@@ -455,31 +539,21 @@ async fn bootstrap_app_inner(
         }
     }
 
-    let shell_toggle: Option<ShellToggleFn> = if args.read_only {
-        None
-    } else {
-        host_handle.tools_fiber.clone().map(|fiber| {
-            let toggle: ShellToggleFn = Arc::new(move || {
-                let fiber = Arc::clone(&fiber);
-                Box::pin(async move {
-                    let mut cfg = fiber.config();
-                    let current = cfg
-                        .get("enable_shell")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let next = !current;
-                    if let Some(obj) = cfg.as_object_mut() {
-                        obj.insert("enable_shell".to_string(), json!(next));
-                    } else {
-                        cfg = json!({ "enable_shell": next });
-                    }
-                    fiber.update(cfg).await.map_err(|e| e.to_string())?;
-                    Ok(next)
-                })
-            });
-            toggle
-        })
-    };
+    let web_toggle: Option<WebToggleFn> = host_handle.web_fiber.clone().map(|fiber| {
+        let toggle: WebToggleFn = Arc::new(move |action: String| {
+            let fiber = Arc::clone(&fiber);
+            Box::pin(async move {
+                let mut cfg: elfin_web::WebPluginConfig =
+                    serde_json::from_value(fiber.config()).unwrap_or_default();
+                let summary = crate::web::apply_web_toggle_action(&mut cfg, &action)?;
+                let raw = serde_json::to_value(&cfg)
+                    .map_err(|e| format!("serialize web@1 config: {e}"))?;
+                fiber.update(raw).await.map_err(|e| e.to_string())?;
+                Ok(summary)
+            })
+        });
+        toggle
+    });
 
     let workspace = canonical_workspace_str.filter(|_| !args.system_explicit);
     let extras = args.extra_read_dirs.clone();
@@ -516,11 +590,43 @@ async fn bootstrap_app_inner(
         },
         "approval_mode": "fail_closed_writes",
     });
-    app.plugin(Arc::new(engine), engine_cfg)
+    let engine = Arc::new(engine);
+    let engine_fiber = app
+        .plugin(engine.clone(), engine_cfg)
         .await
         .map_err(|e| format!("mount engine@1: {e}"))?;
 
+    let fallback_sandbox_cfg = canonical_workspace
+        .as_deref()
+        .filter(|_| args.sandbox_root.is_none())
+        .map(|ws| crate::sandbox::build_in_place_sandbox_config(args, ws));
+    let access_controller = Arc::new(
+        crate::access::AccessController::new(crate::access::AccessControllerInit {
+            app_root: app.root_fiber(),
+            ctx: app.root.clone(),
+            initial_profile: effective_profile,
+            initial_permission_mode: args.permission_mode,
+            initial_boundary: Arc::clone(&host_handle.boundary),
+            fallback_sandbox_cfg,
+            local_tools: host_handle.local_tools.clone(),
+            tools_fiber: host_handle.tools_fiber.clone(),
+            isolate_tools: args.isolate_tools,
+            extra_read_dirs: args.extra_read_dirs.clone(),
+            extra_write_dirs: args.extra_write_dirs.clone(),
+        })
+        .with_runtime(
+            (engine_fiber, engine),
+            host_handle.remote_tools.clone(),
+            !args.mcp_servers.is_empty(),
+            args.no_shell_explicit,
+        ),
+    );
+    let gate = app.add_call_interceptor(access_controller.gate.clone());
+    app.root_fiber().effect(move |_| gate);
+    access_controller.checked_snapshot().await?;
+    approval_provider.attach_access_controller(&access_controller);
     let mut plugin_cfg = args.to_plugin_config();
+    plugin_cfg.access_profile = effective_profile;
     plugin_cfg.sandbox_status = host_handle.sandbox_status();
     plugin_cfg.sandbox_proxy_summary = host_handle.proxy_summary.clone();
     let cli_cfg =
@@ -534,7 +640,8 @@ async fn bootstrap_app_inner(
             CliPlugin::with_io(io)
                 .with_runtime_api_key(runtime_api_key)
                 .with_provider_config_updater(provider_config_updater)
-                .with_shell_toggle(shell_toggle)
+                .with_web_toggle(web_toggle)
+                .with_access_controller(Some(access_controller))
                 .with_root_project_guidance(root_project_guidance),
         ),
         cli_cfg,
@@ -576,6 +683,28 @@ mod tests {
         Arc::new(ProviderPlugin::with_transport(Arc::new(
             TapeReplayTransport::new(Vec::new()),
         )))
+    }
+
+    #[tokio::test]
+    async fn interrupted_bootstrap_disposes_once_even_when_mount_finishes_during_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let app = App::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&count);
+        let _ = app.root.effect(move |_| {
+            corin::core::Disposable::sync(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let cancel = CancelToken::new();
+        let mount = async {
+            cancel.cancel();
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        let result = wait_for_startup(mount, &cancel).await;
+        assert!(close_app_on_error(app, result).await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use elfin_ir::{
     ToolExecutionRequest, ToolSpec,
 };
 use elfin_permission::{
-    build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
+    interceptor::build_core_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
     PERMISSION_TOKEN_META_KEY,
 };
 use serde_json::{json, Value};
@@ -112,6 +112,7 @@ fn edit_check_req() -> PermissionCheckRequest {
             ..ToolAnnotations::default()
         },
         consecutive_identical_calls: 0,
+        sandbox_escalation: None,
     }
 }
 
@@ -130,7 +131,7 @@ fn edit_exec_req(id: &str) -> ToolExecutionRequest {
 #[tokio::test]
 async fn permission_interceptor_tracks_full_plugin_reload_and_fails_closed_when_unmounted() {
     let app = App::new();
-    corin::core::set_method_allow_list_for(&app, Some(build_default_method_allow_list()));
+    corin::core::set_method_allow_list_for(&app, Some(build_core_method_allow_list()));
 
     let perm_plugin = Arc::new(PermissionPlugin::new());
     let _interceptor = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::from_handle(

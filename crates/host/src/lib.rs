@@ -113,6 +113,10 @@ mod tests {
             .await
             .expect("get_mode");
         assert_eq!(mode, PermissionMode::AcceptEdits);
+        let permission = PermissionContractClient::new(&app.root);
+        permission.set_mode(PermissionMode::Auto).await.unwrap();
+        assert_eq!(handle.report().permission_mode, PermissionMode::Auto);
+        permission.set_mode(mode).await.unwrap();
 
         // Verify ApprovalPlugin is stateless (decide delegates to provider; legacy rule RPC fails explicitly).
         let approval_client = ApprovalContractClient::new(&app.root);
@@ -132,6 +136,7 @@ mod tests {
                 current_mode: Some(PermissionMode::AcceptEdits),
                 risk_reason: None,
                 switchable_modes: Vec::new(),
+                sandbox_escalation: None,
             })
             .await
             .expect("approval decide");
@@ -239,6 +244,7 @@ mod tests {
                 current_mode: None,
                 risk_reason: None,
                 switchable_modes: Vec::new(),
+                sandbox_escalation: None,
             })
             .await
             .expect("deny_all decide");

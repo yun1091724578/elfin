@@ -1,11 +1,14 @@
+use crate::access::AccessController;
 use crate::config::{resolve_ui_mode, CliPluginConfig, ResolvedUiMode};
 use crate::io::TerminalIo;
-use crate::render::{Renderer, TurnStats};
+use crate::render::{Renderer, TurnRenderer, TurnStats};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
     to_error_payload, AsyncStream, BoxFuture, CallOptions, CancelToken, Ctx, ResolveError,
 };
-use elfin_contracts::{EngineContractClient, PermissionContractClient, ProviderContractClient};
+use elfin_contracts::{
+    EngineContractClient, PermissionContractClient, ProviderContractClient, WebContractClient,
+};
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
 use elfin_ir::{
     ClearSessionRulesRequest, ContentBlock, Message, PermissionAuditStatus, PermissionRuleSummary,
@@ -19,6 +22,7 @@ use std::sync::Arc;
 pub type ProviderConfigUpdater =
     Arc<dyn Fn(ProviderPluginConfig) -> BoxFuture<Result<(), String>> + Send + Sync>;
 pub type ShellToggleFn = Arc<dyn Fn() -> BoxFuture<Result<bool, String>> + Send + Sync>;
+pub type WebToggleFn = Arc<dyn Fn(String) -> BoxFuture<Result<String, String>> + Send + Sync>;
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
@@ -42,11 +46,22 @@ pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
 
 async fn consume_engine_stream(
     stream: &mut AsyncStream,
-    mut on_event: impl FnMut(AgentEventEnvelope),
+    renderer: &mut TurnRenderer<'_>,
 ) -> Result<RunResult, String> {
     let mut terminal = None;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let value = match stream.next().await {
+        // Keep one Corin receive in flight across repaints. No independent worker or poll loop.
+        let next = stream.next();
+        tokio::pin!(next);
+        let received = loop {
+            tokio::select! {
+                _ = tick.tick(), if renderer.progress_enabled() => renderer.tick_progress(),
+                value = &mut next => break value,
+            }
+        };
+        let value = match received {
             Ok(Some(value)) => value,
             Ok(None) => break,
             Err(err) => return Err(engine_error_message(&err)),
@@ -59,7 +74,7 @@ async fn consume_engine_stream(
             }
             terminal = Some(result.clone());
         }
-        on_event(envelope);
+        renderer.on_event(&envelope);
     }
     terminal.ok_or_else(|| "Protocol: engine run stream closed without a terminal result".into())
 }
@@ -106,12 +121,16 @@ pub(crate) fn classify_session_resume_state(messages: &[Message]) -> SessionResu
 pub use elfin_ir::PermissionMode;
 
 pub struct CliService {
+    pub(crate) plugin_ctx: Option<Ctx>,
     pub(crate) engine: EngineContractClient,
     pub(crate) lifecycle_cancel: CancelToken,
     pub(crate) provider_client: Option<ProviderContractClient>,
     pub(crate) permission_client: Option<PermissionContractClient>,
+    pub(crate) web_client: Option<WebContractClient>,
     pub(crate) provider_config_updater: Option<ProviderConfigUpdater>,
     pub(crate) shell_toggle: Option<ShellToggleFn>,
+    pub(crate) web_toggle: Option<WebToggleFn>,
+    pub(crate) access_controller: Option<Arc<AccessController>>,
     pub(crate) config: CliPluginConfig,
     pub(crate) io: Arc<dyn TerminalIo>,
     pub(crate) runtime_api_key: Option<String>,
@@ -127,18 +146,27 @@ impl CliService {
         io: Arc<dyn TerminalIo>,
     ) -> Self {
         Self {
+            plugin_ctx: None,
             engine,
             lifecycle_cancel,
             provider_client: None,
             permission_client: None,
+            web_client: None,
             provider_config_updater: None,
             shell_toggle: None,
+            web_toggle: None,
+            access_controller: None,
             config,
             io,
             runtime_api_key: None,
             root_project_guidance: None,
             delivered_guidance_sessions: SyncMutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn with_plugin_ctx(mut self, ctx: Ctx) -> Self {
+        self.plugin_ctx = Some(ctx);
+        self
     }
 
     pub fn with_provider_client(mut self, client: Option<ProviderContractClient>) -> Self {
@@ -161,6 +189,21 @@ impl CliService {
         self
     }
 
+    pub fn with_web_client(mut self, client: Option<WebContractClient>) -> Self {
+        self.web_client = client;
+        self
+    }
+
+    pub fn with_web_toggle(mut self, toggle: Option<WebToggleFn>) -> Self {
+        self.web_toggle = toggle;
+        self
+    }
+
+    pub fn with_access_controller(mut self, controller: Option<Arc<AccessController>>) -> Self {
+        self.access_controller = controller;
+        self
+    }
+
     pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
         self.runtime_api_key = key.filter(|k| !k.trim().is_empty());
         self
@@ -179,6 +222,9 @@ impl CliService {
     pub(crate) async fn current_permission_mode(
         &self,
     ) -> corin::core::Result<Option<PermissionMode>> {
+        if let Some(ctrl) = &self.access_controller {
+            return Ok(Some(ctrl.checked_snapshot().await?.permission_mode));
+        }
         let Some(client) = &self.permission_client else {
             return Ok(None);
         };
@@ -195,6 +241,9 @@ impl CliService {
         &self,
         mode: PermissionMode,
     ) -> Result<PermissionMode, String> {
+        if let Some(ctrl) = &self.access_controller {
+            return ctrl.change_mode(Some(mode), None).await;
+        }
         let Some(client) = &self.permission_client else {
             return Err("permission@1 service is not mounted".to_string());
         };
@@ -208,6 +257,9 @@ impl CliService {
 
     /// Cycle to the next [`PermissionMode`] via `permission@1::cycle_mode`.
     pub(crate) async fn cycle_permission_mode_rpc(&self) -> Result<PermissionMode, String> {
+        if let Some(ctrl) = &self.access_controller {
+            return ctrl.change_mode(None, None).await;
+        }
         let Some(client) = &self.permission_client else {
             return Err("permission@1 service is not mounted".to_string());
         };
@@ -332,6 +384,27 @@ impl CliService {
         mut req: RunRequest,
         cancel: Option<CancelToken>,
     ) -> CliRunSummary {
+        let _session = if let Some(ctrl) = &self.access_controller {
+            match ctrl.enter_session(&req.session_id).await {
+                Ok(guard) => {
+                    renderer.set_sandbox_status(ctrl.snapshot().sandbox_status);
+                    Some(guard)
+                }
+                Err(msg) => {
+                    renderer.render_error(&msg);
+                    return CliRunSummary {
+                        unconsumed_steers: Vec::new(),
+                        status: None,
+                        exit_code: 1,
+                        assistant_text: String::new(),
+                        stats: TurnStats::default(),
+                        error: Some(msg),
+                    };
+                }
+            }
+        } else {
+            None
+        };
         if req.model.is_none() {
             req.model = model
                 .map(str::to_string)
@@ -397,10 +470,7 @@ impl CliService {
             let stop_after = Arc::clone(&watch_stop);
             let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let stream_fut = async {
-                let result = consume_engine_stream(&mut stream, |envelope| {
-                    turn_renderer.on_event(&envelope);
-                })
-                .await;
+                let result = consume_engine_stream(&mut stream, &mut turn_renderer).await;
                 stop_after.store(true, Ordering::Release);
                 result
             };
@@ -421,10 +491,7 @@ impl CliService {
             let (result, _, _) = tokio::join!(stream_fut, watch_fut, steer_fut);
             result
         } else {
-            consume_engine_stream(&mut stream, |envelope| {
-                turn_renderer.on_event(&envelope);
-            })
-            .await
+            consume_engine_stream(&mut stream, &mut turn_renderer).await
         };
         let (assistant_text, stats, last_error) = turn_renderer.finish();
 
@@ -529,7 +596,6 @@ impl CliService {
         cancel: CancelToken,
     ) -> CliRunSummary {
         let renderer = self.build_renderer(true);
-        renderer.render_headless_sandbox_warning();
         let mut last = CliRunSummary {
             unconsumed_steers: Vec::new(),
             status: Some(RunStatus::Completed),
@@ -549,6 +615,19 @@ impl CliService {
                 return last;
             }
         };
+        if let Some(ctrl) = &self.access_controller {
+            match ctrl.enter_session(&session_id).await {
+                Ok(_guard) => renderer.set_sandbox_status(ctrl.snapshot().sandbox_status),
+                Err(err) => {
+                    renderer.render_error(&err);
+                    last.exit_code = 1;
+                    last.status = None;
+                    last.error = Some(err);
+                    return last;
+                }
+            }
+        }
+        renderer.render_headless_sandbox_warning();
         if resume {
             let resume_state = match self.inspect_session_resume_state(&session_id).await {
                 Ok(st) => st,

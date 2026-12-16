@@ -19,8 +19,8 @@ An unknown outcome requires checking actual state before replay.
 ## Local Development Workflow
 
 - **Interactive dev launcher (Windows)**: run `.\dev` (`cargo run --locked -p elfin-cli --bin elfin`) to build and launch the CLI without producing release artifacts.
-- **Toolchain & Cargo wrapper**: this workspace pins Rust `1.98.1` via `rust-toolchain.toml`. Standard environments run `cargo ... --locked` directly; on Windows GNU with non-ASCII workspace paths, `.\cargo.cmd` is provided as an optional wrapper (override cache root via `CORIN_CACHE_BASE`, add `--offline` when using a pre-warmed cache).
-- **Dependency lock hygiene (`windows-sys < 0.61` sunset policy)**: never run an unfiltered `cargo update` against `Cargo.lock` (keep `windows-sys <= 0.59` and `parking_lot_core 0.9.10` compatible with self-contained Windows GNU linking). **Sunset criteria**: drop this pin once `x86_64-pc-windows-gnu` self-contained import libraries support `windows-sys >= 0.61` or Windows GNU is retired; **review trigger**: every `rust-toolchain.toml` channel bump.
+- **Toolchain and wrapper**  Use Rust `1.98.1` and Cargo's `--locked` flag. On Windows GNU, run `rustup component add llvm-tools --toolchain 1.98.1-x86_64-pc-windows-gnu` once and build with `.\cargo.cmd`. The wrapper exposes the Rust distribution's `llvm-ar` as `dlltool.exe` in a toolchain-specific cache for raw DLL imports. A full MinGW installation with GNU `as.exe` also works with the bundled GNU `dlltool`. Set `CORIN_CACHE_BASE` to relocate the cache. Run `.\cargo.cmd fetch --locked` after a lockfile change before using the offline launcher.
+- **Dependency updates**  Use targeted `cargo update -p <crate> --precise <version>` commands. Keep `parking_lot_core` at `0.9.10`. For `windows-sys` versions starting with 0.61, the lockfile guard accepts only the tested `0.61.2` release. Recheck both binaries with the Windows GNU launcher on each toolchain or import library upgrade.
 
 ## Windows offline integration
 

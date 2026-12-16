@@ -11,22 +11,28 @@ use crate::sandbox::WorkspaceSandbox;
 use crate::shell::sandbox_seam::ShellExecutionBoundary;
 use crate::shell::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
-use corin::core::sync::RwLock;
+use corin::core::sync::{Mutex as SyncMutex, RwLock};
 use corin::core::{
     run_blocking_io, CallContext, CancelToken, Ctx, Disposable, ErrorPayload, StreamSink,
 };
 use elfin_contracts::ToolsContract;
 pub use elfin_ir::TOOLS_SERVICE_KEY;
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY};
+use std::collections::BTreeSet;
+
+// A provider may reuse tool-call IDs across turns or sessions.
+type RetryKey = (String, String, String, String);
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`], a shared
 /// `ReadLedger`, and a unified `ToolRegistry` covering both built-in and custom tools.
 pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
-    sandbox: Arc<WorkspaceSandbox>,
+    sandbox: Arc<RwLock<Arc<WorkspaceSandbox>>>,
     bg_procs: Arc<BackgroundProcessRegistry>,
     shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
+    one_shot_unconfined: Arc<SyncMutex<BTreeSet<RetryKey>>>,
     reads: Arc<ReadLedger>,
     checks: crate::checks::CheckHistory,
     instructions: Arc<crate::instructions::InstructionLedger>,
@@ -38,11 +44,17 @@ impl ToolsService {
     pub fn new(config: ToolsPluginConfig) -> ToolsResult<Self> {
         validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let root = config.resolve_workspace_root()?;
-        let sandbox = WorkspaceSandbox::with_extra_read_roots(root, &config.extra_read_roots)?
-            .with_extra_deny_paths(config.extra_deny_paths.clone());
+        let sandbox = WorkspaceSandbox::with_roots(
+            root,
+            &config.extra_read_roots,
+            &config.extra_write_roots,
+            config.host_full_access,
+        )?
+        .with_extra_deny_paths(config.extra_deny_paths.clone());
         let read_ledger = Arc::new(ReadLedger::default());
         let bg_procs = Arc::new(BackgroundProcessRegistry::default());
         let shell_sandbox = Arc::new(RwLock::new(None));
+        let one_shot_unconfined = Arc::new(SyncMutex::new(BTreeSet::new()));
         let plugin_ctx = Arc::new(RwLock::new(None));
         let mut registry = ToolRegistry::default();
         let instructions = Arc::new(crate::instructions::InstructionLedger::default());
@@ -60,9 +72,10 @@ impl ToolsService {
         );
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
-            sandbox: Arc::new(sandbox),
+            sandbox: Arc::new(RwLock::new(Arc::new(sandbox))),
             bg_procs,
             shell_sandbox,
+            one_shot_unconfined,
             reads: read_ledger,
             checks: Default::default(),
             instructions,
@@ -196,8 +209,140 @@ impl ToolsService {
         self.plugin_ctx.read().is_some()
     }
 
-    pub fn sandbox(&self) -> &WorkspaceSandbox {
-        &self.sandbox
+    pub fn sandbox(&self) -> Arc<WorkspaceSandbox> {
+        Arc::clone(&self.sandbox.read())
+    }
+
+    pub fn authorize_one_shot_unconfined(
+        &self,
+        session: String,
+        run: String,
+        call: String,
+        tool: String,
+    ) {
+        let mut permits = self.one_shot_unconfined.lock();
+        if permits.len() >= 128 {
+            permits.clear();
+        }
+        permits.insert((session, run, call, tool));
+    }
+
+    fn take_one_shot_unconfined(&self, req: &ToolExecutionRequest) -> bool {
+        let (Some(session), Some(run)) = (&req.session_id, &req.run_id) else {
+            return false;
+        };
+        self.one_shot_unconfined.lock().remove(&(
+            session.clone(),
+            run.clone(),
+            req.tool_call_id.clone(),
+            req.name.clone(),
+        ))
+    }
+
+    pub fn has_running_background_processes(&self) -> bool {
+        self.bg_procs.has_running()
+    }
+
+    /// Restore a validated project snapshot without resolving paths against a new cwd.
+    pub fn restore_access_roots(
+        &self,
+        roots: &WorkspaceSandbox,
+        reads: &[String],
+        writes: &[String],
+    ) {
+        let mut cfg = self.config.write();
+        cfg.extra_read_roots = reads.to_vec();
+        cfg.extra_write_roots = writes.to_vec();
+        *self.sandbox.write() = Arc::new(roots.clone().with_host_full_access(cfg.host_full_access));
+    }
+
+    pub fn clear_session_permits(&self) {
+        self.one_shot_unconfined.lock().clear();
+    }
+
+    /// Host-only live update toggling Full Access path confinement (`host_full_access`) plus
+    /// `enable_write` and `enable_shell` without restarting the process.
+    pub fn set_access_posture(
+        &self,
+        host_full_access: bool,
+        enable_write: bool,
+        enable_shell: bool,
+    ) {
+        {
+            let mut cfg = self.config.write();
+            cfg.host_full_access = host_full_access;
+            cfg.enable_write = enable_write;
+            cfg.enable_shell = enable_shell;
+        }
+        let next = self
+            .sandbox()
+            .as_ref()
+            .clone()
+            .with_host_full_access(host_full_access);
+        *self.sandbox.write() = Arc::new(next);
+    }
+
+    /// Host-only runtime grant adding an existing non-sensitive directory to `extra_read_roots`
+    /// or `extra_write_roots` and hot-swapping the active [`WorkspaceSandbox`].
+    pub fn grant_extra_root(&self, dir: &Path, writable: bool) -> ToolsResult<PathBuf> {
+        let (path, roots) = self.prepare_extra_root(dir, writable)?;
+        let mut cfg = self.config.write();
+        let target = if writable {
+            &mut cfg.extra_write_roots
+        } else {
+            &mut cfg.extra_read_roots
+        };
+        let entry = path.to_string_lossy().into_owned();
+        if !target.contains(&entry) {
+            target.push(entry);
+        }
+        *self.sandbox.write() = Arc::new(roots.with_host_full_access(cfg.host_full_access));
+        Ok(path)
+    }
+
+    /// Validate a proposed grant without making it visible to file tools.
+    pub fn prepare_extra_root(
+        &self,
+        dir: &Path,
+        writable: bool,
+    ) -> ToolsResult<(PathBuf, WorkspaceSandbox)> {
+        let canon = std::fs::canonicalize(dir).map_err(|e| {
+            ToolsError::Config(format!("cannot canonicalize `{}`: {e}", dir.display()))
+        })?;
+        if !canon.is_dir() {
+            return Err(ToolsError::Config(format!(
+                "`{}` is not a directory",
+                dir.display()
+            )));
+        }
+        let stripped = elfin_fs::strip_verbatim_prefix(&canon);
+        let entry = stripped.to_string_lossy().into_owned();
+        if self.sandbox().sensitive_policy().is_sensitive(&entry) {
+            return Err(ToolsError::SandboxViolation(format!(
+                "refusing to grant sensitive directory `{entry}`"
+            )));
+        }
+        let next_cfg = {
+            let mut cfg = self.config();
+            let target = if writable {
+                &mut cfg.extra_write_roots
+            } else {
+                &mut cfg.extra_read_roots
+            };
+            if !target.iter().any(|p| p == &entry) {
+                target.push(entry);
+            }
+            cfg
+        };
+        let root = next_cfg.resolve_workspace_root()?;
+        let rebuilt = WorkspaceSandbox::with_roots(
+            root,
+            &next_cfg.extra_read_roots,
+            &next_cfg.extra_write_roots,
+            next_cfg.host_full_access,
+        )?
+        .with_extra_deny_paths(next_cfg.extra_deny_paths);
+        Ok((stripped, rebuilt))
     }
 
     pub fn config(&self) -> ToolsPluginConfig {
@@ -217,18 +362,38 @@ impl ToolsService {
     where
         F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
-        let mut guard = self.config.write();
-        let mut next = guard.clone();
-        update(&mut next)?;
-        if next.workspace_root != guard.workspace_root {
-            return Err(Box::new(ToolsError::Config(
-                "workspace_root is immutable at runtime".to_string(),
-            )));
+        let (next_host_full, rebuild_sandbox) = {
+            let mut guard = self.config.write();
+            let mut next = guard.clone();
+            update(&mut next)?;
+            if next.workspace_root != guard.workspace_root {
+                return Err(Box::new(ToolsError::Config(
+                    "workspace_root is immutable at runtime".to_string(),
+                )));
+            }
+            validate_config(&next).map_err(|issues| -> corin::core::Error {
+                Box::new(ToolsError::Config(issues.join("; ")))
+            })?;
+            if ((guard.enable_shell && !next.enable_shell)
+                || (guard.host_full_access && !next.host_full_access)
+                || (guard.enable_write && !next.enable_write))
+                && self.has_running_background_processes()
+            {
+                return Err("stop active background processes before reducing access".into());
+            }
+            let host_changed = next.host_full_access != guard.host_full_access;
+            let host_val = next.host_full_access;
+            *guard = next;
+            (host_val, host_changed)
+        };
+        if rebuild_sandbox {
+            let next_sb = self
+                .sandbox()
+                .as_ref()
+                .clone()
+                .with_host_full_access(next_host_full);
+            *self.sandbox.write() = Arc::new(next_sb);
         }
-        validate_config(&next).map_err(|issues| -> corin::core::Error {
-            Box::new(ToolsError::Config(issues.join("; ")))
-        })?;
-        *guard = next;
         Ok(())
     }
 
@@ -281,20 +446,43 @@ impl ToolsService {
         let spec = handler.spec(&cfg);
         let schema = spec.definition.parameters;
         req.arguments = coerce_arguments_against_schema(&schema, req.arguments);
+        let one_shot_unconfined = self.take_one_shot_unconfined(&req);
+        let base_sandbox = self.sandbox();
+        let effective_sandbox = if one_shot_unconfined && !base_sandbox.host_full_access() {
+            Arc::new(base_sandbox.as_ref().clone().with_host_full_access(true))
+        } else {
+            Arc::clone(&base_sandbox)
+        };
+        let mut effective_cfg = cfg;
+        if one_shot_unconfined {
+            effective_cfg.host_full_access = true;
+        }
         let hctx = ToolHandlerContext {
             scope: req.scope,
-            sandbox: Arc::clone(&self.sandbox),
-            config: cfg,
+            sandbox: effective_sandbox,
+            config: effective_cfg,
             session_id: req.session_id,
             run_id: req.run_id,
             timeout_ms: req.timeout_ms,
             sink,
+            one_shot_unconfined,
         };
         // Read-only polls can settle a previously started process.
         let scope = hctx.resource_owner().zip(hctx.run_id.clone());
         let check_key = crate::checks::scope_key(&req.arguments);
+        let args_for_diag = req.arguments.clone();
         let mut outcome = handler.execute(hctx, req.arguments, cancel).await;
         if let ToolExecOutcome::Completed(out) = &mut outcome {
+            if !one_shot_unconfined {
+                let shell_report = self.shell_sandbox_report();
+                crate::shell::diagnostics::attach_sandbox_block_metadata(
+                    &req.name,
+                    &args_for_diag,
+                    &base_sandbox,
+                    &shell_report,
+                    out,
+                );
+            }
             if let Some(observation) = crate::checks::classify(out) {
                 out.set_check_observation(observation);
             }
@@ -380,6 +568,9 @@ impl ToolsContract for ToolsService {
         call_ctx: CallContext,
         session_id: String,
     ) -> std::result::Result<(), ErrorPayload> {
+        self.one_shot_unconfined
+            .lock()
+            .retain(|(session, ..)| session != &session_id);
         self.reads.release_session(&session_id);
         self.instructions.release_session(&session_id);
         self.checks.release_session(&session_id);

@@ -256,10 +256,13 @@ pub(crate) fn write_stderr_coordinated(text: &str) {
     write_raw_aware(true, text);
 }
 
+pub(crate) fn steer_prompt_active() -> bool {
+    steer_output_gate().lock().steer_active
+}
+
 /// Flush stdout/stderr when no steer prompt currently owns the live line.
 pub(crate) fn flush_coordinated() {
-    let active = steer_output_gate().lock().steer_active;
-    if active {
+    if steer_prompt_active() {
         return;
     }
     let _ = io::stdout().flush();

@@ -134,37 +134,3 @@ pub fn permission_config_schema() -> String {
     })
     .to_string()
 }
-
-pub(crate) fn apply_volatile_permission_config(
-    cfg: &mut PermissionPluginConfig,
-    values: &[(String, corin::core::Config)],
-) -> corin::core::Result<()> {
-    for (path, val) in values {
-        match path.as_str() {
-            "mode" => {
-                cfg.mode = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile permission mode: {e}"))?;
-            }
-            "auto_allow_readonly_shell" => {
-                cfg.auto_allow_readonly_shell = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile auto_allow_readonly_shell: {e}"))?;
-            }
-            "doom_loop_threshold" => {
-                cfg.doom_loop_threshold = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile doom_loop_threshold: {e}"))?;
-            }
-            "classifier_model" => {
-                cfg.classifier_model = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile classifier_model: {e}"))?;
-            }
-            "classifier_timeout_ms" => {
-                cfg.classifier_timeout_ms = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile classifier_timeout_ms: {e}"))?;
-            }
-            other => {
-                return Err(format!("unknown volatile permission config path `{other}`").into());
-            }
-        }
-    }
-    Ok(())
-}

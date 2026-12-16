@@ -49,7 +49,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -> ToolSpec {
     let description = match resolve_shell_program(cfg) {
@@ -452,6 +453,7 @@ pub(crate) async fn execute_shell_with_internal_env(
     };
 
     let mut stream_cursor = ShellStreamCursor::new(max_output_bytes);
+    let mut poll_interval = INITIAL_POLL_INTERVAL;
 
     loop {
         if let Some(stream_sink) = sink {
@@ -586,7 +588,9 @@ pub(crate) async fn execute_shell_with_internal_env(
                     }),
                 );
             }
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            _ = tokio::time::sleep(poll_interval) => {
+                poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
+            }
         }
     }
 }
@@ -711,7 +715,7 @@ async fn stream_new_shell_deltas(
     let slice_deadline = if is_final {
         deadline.min(Instant::now() + Duration::from_secs(5))
     } else {
-        deadline.min(Instant::now() + POLL_INTERVAL)
+        deadline.min(Instant::now() + MAX_POLL_INTERVAL)
     };
 
     for (bytes, new_off, offset_slot, kind) in [
@@ -800,15 +804,12 @@ pub(crate) fn compute_effective_timeout_ms(
         None => default_ms.min(cap_ms),
     };
     if let Some(req) = request_ms {
-        // Reserve bounded cleanup headroom under `request_ms` so the internal shell timeout fires
-        // before the outer RPC/worker deadline drops the future, preserving partial stdout/stderr.
-        let capped_req = if req > 500 {
-            let headroom = (req / 10).min(1_500);
-            req.saturating_sub(headroom).max(1)
+        // Preserve the existing short, explicit shell timeout semantics.
+        ms = ms.min(if req > 500 {
+            platform::wait_budget_ms(req)
         } else {
             req
-        };
-        ms = ms.min(capped_req);
+        });
     }
     ms.clamp(1, MAX_SAFE_TIMEOUT_MS)
 }

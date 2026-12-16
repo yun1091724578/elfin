@@ -19,6 +19,7 @@ pub const DEFAULT_INPLACE_MAX_PROCESSES: u32 = 128;
 pub struct InPlaceSandboxConfig {
     pub workspace_root: PathBuf,
     pub extra_read_dirs: Vec<PathBuf>,
+    pub extra_write_dirs: Vec<PathBuf>,
     pub extra_deny_paths: Vec<String>,
     pub network_mode: SandboxNetworkMode,
     pub memory_limit_bytes: Option<usize>,
@@ -31,6 +32,9 @@ pub struct InPlaceSandboxConfig {
     pub proxy_env_vars: Vec<(String, String)>,
     /// Explicitly opt into advisory proxy mode on Windows when AppContainer loopback exemption is unavailable (default `false` — strict fail-closed).
     pub allow_windows_advisory_proxy: bool,
+    /// Copy private Python/Git runtimes for the Windows worker. Keep enabled
+    /// whenever shell may be enabled later, or other processes share the sandbox.
+    pub stage_windows_shell_runtimes: bool,
 }
 
 impl InPlaceSandboxConfig {
@@ -43,6 +47,7 @@ impl InPlaceSandboxConfig {
         Self {
             workspace_root,
             extra_read_dirs: Vec::new(),
+            extra_write_dirs: Vec::new(),
             extra_deny_paths: Vec::new(),
             network_mode: SandboxNetworkMode::Disabled,
             memory_limit_bytes: Some(DEFAULT_INPLACE_MEMORY_LIMIT_BYTES),
@@ -51,11 +56,22 @@ impl InPlaceSandboxConfig {
             proxy_bridge_binary: None,
             proxy_env_vars: Vec::new(),
             allow_windows_advisory_proxy: false,
+            stage_windows_shell_runtimes: true,
         }
+    }
+
+    pub fn with_windows_shell_runtimes(mut self, enabled: bool) -> Self {
+        self.stage_windows_shell_runtimes = enabled;
+        self
     }
 
     pub fn with_extra_read_dirs(mut self, extra_read_dirs: Vec<PathBuf>) -> Self {
         self.extra_read_dirs = extra_read_dirs;
+        self
+    }
+
+    pub fn with_extra_write_dirs(mut self, extra_write_dirs: Vec<PathBuf>) -> Self {
+        self.extra_write_dirs = extra_write_dirs;
         self
     }
 
@@ -138,11 +154,14 @@ impl InPlaceSandboxConfig {
 
     /// Build the strict Corin [`SandboxPolicy`] matching this in-place configuration.
     pub fn sandbox_policy(&self, canonical_workspace: &Path) -> SandboxPolicy {
+        let mut writable = Vec::with_capacity(1 + self.extra_write_dirs.len());
+        writable.push(canonical_workspace.to_path_buf());
+        writable.extend(self.extra_write_dirs.iter().cloned());
         SandboxPolicy::strict()
             .with_deny_network(matches!(self.network_mode, SandboxNetworkMode::Disabled))
             .with_deny_ui_access(cfg!(windows))
             .with_deny_privilege_escalation(cfg!(target_os = "linux"))
-            .with_writable_paths([canonical_workspace.to_path_buf()])
+            .with_writable_paths(writable)
     }
 }
 

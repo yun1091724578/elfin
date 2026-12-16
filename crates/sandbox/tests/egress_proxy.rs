@@ -589,6 +589,7 @@ fn cross_os_linux_bwrap_and_macos_sbpl_loopback_proxy_specs() {
         home_dir: Some(PathBuf::from("/home/dev")),
         toolchain_dirs: vec![PathBuf::from("/home/dev/.cargo")],
         extra_read_dirs: Vec::new(),
+        extra_write_dirs: Vec::new(),
         sensitive_targets: vec![SensitiveTarget {
             lexical_path: PathBuf::from("/home/dev/ws/.env"),
             canonical_path: Some(PathBuf::from("/home/dev/ws/.env")),
@@ -641,6 +642,7 @@ fn cross_os_linux_bwrap_and_macos_sbpl_loopback_proxy_specs() {
         home_dir: Some(PathBuf::from("/Users/dev")),
         toolchain_dirs: vec![PathBuf::from("/Users/dev/.cargo")],
         extra_read_dirs: Vec::new(),
+        extra_write_dirs: Vec::new(),
         sensitive_targets: vec![SensitiveTarget {
             lexical_path: PathBuf::from("/Users/dev/ws/.env"),
             canonical_path: Some(PathBuf::from("/Users/dev/ws/.env")),

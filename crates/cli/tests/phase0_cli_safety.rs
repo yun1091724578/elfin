@@ -192,6 +192,7 @@ async fn e2e_sanitizes_prompt_prefix_scripted_echo_and_approval_bidi_osc52() {
                 current_mode: Some(elfin_ir::PermissionMode::Auto),
                 risk_reason: Some("risk \u{202E}spoof\x1b[31m".to_string()),
                 switchable_modes: Vec::new(),
+                sandbox_escalation: None,
             },
             CancelToken::new(),
         )
@@ -403,9 +404,15 @@ fn e2e_workspace_trust_and_prompt_xml_breakout_escaping() {
 #[tokio::test]
 async fn e2e_local_quick_shell_output_is_sanitized_against_csi_and_osc52() {
     #[cfg(windows)]
-    let cmd = "!!powershell -NoProfile -NonInteractive -Command \"Write-Output ('ok' + [char]27 + ']52;c;YWJj' + [char]7 + [char]0x202E + 'end')\"";
+    // Windows PowerShell 5.1 otherwise replaces U+202E with '?' on code page 936.
+    // Write the same bytes as printf without changing the shared console's encoding.
+    let cmd = concat!(
+        r#"!!powershell -NoProfile -NonInteractive -Command ""#,
+        r#"$bytes = [Text.Encoding]::UTF8.GetBytes('ok' + [char]27 + '[31m' + [char]27 + ']52;c;YWJj' + [char]7 + [char]0x202E + 'end' + [char]10); "#,
+        r#"[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)""#,
+    );
     #[cfg(not(windows))]
-    let cmd = "!!printf 'ok\\033]52;c;YWJj\\007\\342\\200\\256end\\n'";
+    let cmd = "!!printf 'ok\\033[31m\\033]52;c;YWJj\\007\\342\\200\\256end\\n'";
 
     let io = Arc::new(RecordingIo::new(false, &[cmd, "/exit"]));
     let app = App::new();
@@ -435,8 +442,8 @@ async fn e2e_local_quick_shell_output_is_sanitized_against_csi_and_osc52() {
     assert_eq!(code, 0);
     let out = io.out.lock().unwrap().clone();
     assert!(
-        !out.contains("\x1b]52;") && !out.contains('\u{202E}'),
-        "LocalShell output must strip OSC-52 and Bidi overrides: {out:?}"
+        !out.contains("\x1b[31m") && !out.contains("\x1b]52;") && !out.contains('\u{202E}'),
+        "LocalShell output must strip CSI, OSC-52 and Bidi overrides: {out:?}"
     );
     assert!(out.contains("okend"), "expected sanitized output: {out:?}");
     app.close().await;

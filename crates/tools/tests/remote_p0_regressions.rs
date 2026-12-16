@@ -61,13 +61,15 @@ fn fake_shell_worker(script: &str) -> (String, Vec<String>) {
     }
 }
 
+#[path = "support/staged_worker.rs"]
+mod staged_worker;
+
 fn fake_staged_worker(
     ws: &TempWorkspace,
     prefix: &str,
     stages: &[Vec<Value>],
     exit_after: bool,
 ) -> (String, Vec<String>) {
-    let mut parts = Vec::new();
     for (idx, lines) in stages.iter().enumerate() {
         let name = format!("{prefix}_{idx}.jsonl");
         let mut body = lines
@@ -77,30 +79,8 @@ fn fake_staged_worker(
             .join("\n");
         body.push('\n');
         std::fs::write(ws.path().join(&name), body).unwrap();
-        if idx > 0 {
-            if cfg!(windows) {
-                parts.push("set /p _in=".to_string());
-            } else {
-                parts.push("read _in".to_string());
-            }
-        }
-        if cfg!(windows) {
-            parts.push(format!("type {name}"));
-        } else {
-            parts.push(format!("cat {name}"));
-        }
     }
-    if exit_after {
-        if cfg!(windows) {
-            parts.push("set /p _in=".to_string());
-            parts.push("exit 1".to_string());
-        } else {
-            parts.push("read _in".to_string());
-            parts.push("exit 1".to_string());
-        }
-    }
-    let sep = if cfg!(windows) { " && " } else { "; " };
-    fake_shell_worker(&parts.join(sep))
+    staged_worker::command(prefix, stages.len(), exit_after, 0)
 }
 
 #[tokio::test]
@@ -198,7 +178,7 @@ async fn worker_missing_scope_is_refused_before_configure() {
             Arc::new(RemoteToolsPlugin::new()),
             json!({
                 "workspace_root":ws.path_str(),"worker_path":bin,"worker_args":args,
-                "eager_start":true,"handshake_timeout_ms":2000
+                "eager_start":true
             }),
         )
         .await
@@ -242,8 +222,7 @@ async fn p0_worker_panic_aborts_fault_domain_and_recovers_on_next_call() {
             "worker_path": bin,
             "worker_args": args,
             "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"],
-            "eager_start": true,
-            "handshake_timeout_ms": 2000
+            "eager_start": true
         }),
     )
     .await
@@ -478,5 +457,167 @@ async fn concurrent_apply_volatile_serializes_updates_without_lost_fields() {
         "max_search_results update was lost under concurrent apply_volatile"
     );
 
+    app.close().await;
+}
+
+#[tokio::test]
+async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
+    let ws = TempWorkspace::new("rejected_access");
+    let (bin, args) = fake_staged_worker(
+        &ws,
+        "negative_ack",
+        &[
+            vec![
+                json!({"type":"hello","proto":"tools-wire/1","worker_version":"0.1.0","pid":1,
+                    "capabilities":["release_session","elfin.execution_scope.v1"]}),
+            ],
+            vec![json!({"type":"res","id":1,"ok":null})],
+            vec![
+                json!({"type":"res","id":2,"err":{"code":"tools.config","category":"business",
+                    "certainty":"not_executed","retry":"never","message":"fixture rejected shell"}}),
+            ],
+            vec![json!({"type":"res","id":3,"ok":null})],
+        ],
+        true,
+    );
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    let fiber = app
+        .plugin(
+            plugin.clone(),
+            json!({
+                "workspace_root": ws.path_str(), "worker_path": bin, "worker_args": args,
+                "enable_shell":false, "eager_start":false,
+                "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"]
+            }),
+        )
+        .await
+        .unwrap();
+    let service = plugin.service().unwrap();
+    assert!(service.worker_pid().is_none());
+    let err = service
+        .configure_access(true, true, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("fixture rejected shell"), "{err}");
+    assert!(!service.config().enable_shell);
+    assert_eq!(fiber.resolved()["enable_shell"], false);
+    service.configure_access(true, false, false).await.unwrap();
+    app.close().await;
+}
+
+#[tokio::test]
+async fn access_update_is_confirmed_by_the_worker_before_the_fiber_commit() {
+    let ws = TempWorkspace::new("ack_access");
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    let mut cfg = json!({"workspace_root":ws.path_str(), "worker_path":WORKER_BIN, "enable_shell":false, "enable_write":true});
+    let fiber = app.plugin(plugin.clone(), cfg.clone()).await.unwrap();
+    let svc = plugin.service().unwrap();
+    let pid = svc.configure_access(false, false, false).await.unwrap();
+    assert_eq!(svc.worker_pid(), Some(pid));
+    assert_eq!(fiber.resolved()["enable_write"], true);
+    cfg["enable_write"] = json!(false);
+    fiber.try_update_volatile(&cfg).await.unwrap().unwrap();
+    assert_eq!(fiber.resolved()["enable_write"], false);
+    let specs = elfin_contracts::ToolsContractClient::new(&app.root)
+        .list()
+        .await
+        .unwrap();
+    assert!(specs.iter().any(|s| s.definition.name == "read_file"));
+    assert!(!specs.iter().any(|s| s.definition.name == "write_file"));
+    assert_eq!(svc.worker_pid(), Some(pid));
+    app.close().await;
+}
+
+#[tokio::test]
+async fn rejected_reconfigure_preserves_both_service_and_fiber() {
+    let app = App::new();
+    let ws = TempWorkspace::new("rejected");
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    let cfg =
+        json!({"workspace_root":ws.path_str(), "worker_path":WORKER_BIN, "enable_shell":false});
+    let fiber = app.plugin(plugin.clone(), cfg.clone()).await.unwrap();
+    let service = plugin.service().unwrap();
+    let mut changed_root = service.config();
+    changed_root.workspace_root = None;
+    assert!(service.apply_tools_config(changed_root).is_err());
+    service.shutdown().await;
+    let mut candidate = cfg.clone();
+    candidate["enable_shell"] = json!(true);
+    let err = fiber.update(candidate).await.unwrap_err();
+    assert!(err.to_string().contains("draining"), "{err}");
+    assert_eq!(fiber.config(), cfg);
+    assert!(!service.config().enable_shell);
+    let mut direct = service.config();
+    direct.enable_shell = true;
+    assert!(service.apply_tools_config(direct).is_err());
+    assert!(!service.config().enable_shell);
+    app.close().await;
+}
+
+#[tokio::test]
+async fn local_and_remote_removals_restore_identical_tool_defaults() {
+    let ws = TempWorkspace::new("volatile_reset");
+    let raw = json!({"workspace_root":ws.path_str(), "enable_shell":true, "max_read_lines":12});
+    let app = App::new();
+    let local = Arc::new(ToolsPlugin::new());
+    let fiber = app.plugin(local.clone(), raw.clone()).await.unwrap();
+    let service = local.service().unwrap();
+    let reset = json!({"workspace_root":ws.path_str()});
+    fiber.update(reset.clone()).await.unwrap();
+    assert!(Arc::ptr_eq(&service, &local.service().unwrap()));
+    assert!(!service.config().enable_shell);
+    assert_eq!(
+        service.config().max_read_lines,
+        ToolsPluginConfig::default().max_read_lines
+    );
+    app.close().await;
+
+    let app = App::new();
+    let remote = Arc::new(RemoteToolsPlugin::new());
+    let mut config = raw;
+    config["worker_path"] = json!(WORKER_BIN);
+    let fiber = app.plugin(remote.clone(), config).await.unwrap();
+    let proxy = remote.service().unwrap();
+    let mut config = reset;
+    config["worker_path"] = json!(WORKER_BIN);
+    fiber.update(config).await.unwrap();
+    assert!(Arc::ptr_eq(&proxy, &remote.service().unwrap()));
+    assert!(!proxy.config().enable_shell);
+    assert_eq!(
+        proxy.config().max_read_lines,
+        service.config().max_read_lines
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn rejected_live_frame_keeps_catalog_and_next_update_usable() {
+    let app = App::new();
+    let ws = TempWorkspace::new("live_frame");
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    let initial = json!({"workspace_root":ws.path_str(), "worker_path":WORKER_BIN,
+        "eager_start":true, "max_frame_bytes":65536, "enable_shell":false});
+    let fiber = app.plugin(plugin.clone(), initial.clone()).await.unwrap();
+    let service = plugin.service().unwrap();
+    let pid = service.worker_pid().unwrap();
+    let client = elfin_contracts::ToolsContractClient::new(&app.root);
+    let has_shell =
+        |tools: &[elfin_ir::ToolSpec]| tools.iter().any(|tool| tool.definition.name == "shell");
+    assert!(!has_shell(&client.list().await.unwrap()));
+    let mut oversized = service.config();
+    oversized.ignore_dirs.push("x".repeat(70_000));
+    oversized.enable_shell = true;
+    assert!(service.apply_tools_config(oversized).is_err());
+    assert!(!service.config().enable_shell);
+    assert_eq!(fiber.config(), initial);
+    assert!(!has_shell(&client.list().await.unwrap()));
+    let mut update = initial;
+    update["enable_shell"] = json!(true);
+    fiber.update(update).await.unwrap();
+    assert!(service.config().enable_shell);
+    assert!(has_shell(&client.list().await.unwrap()));
+    assert_eq!(service.worker_pid(), Some(pid));
     app.close().await;
 }

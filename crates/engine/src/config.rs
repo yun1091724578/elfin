@@ -102,7 +102,6 @@ pub struct EnginePluginConfig {
     pub max_tool_image_bytes: usize,
     /// Default per-tool timeout in milliseconds (`None` disables per-tool timeout unless
     /// overridden by `RunRequest::tool_timeout_ms` or `TurnBudget::max_wall_time_ms`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tool_timeout_ms: Option<u64>,
     /// Bounded grace window (in milliseconds) to wait for cancelled/timed-out in-flight tools to
     /// finish cooperative cleanup before dropping their futures and releasing the session lock

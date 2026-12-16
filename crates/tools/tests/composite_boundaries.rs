@@ -233,3 +233,35 @@ async fn composite_value_and_stream_compat_report_same_unknown_certainty_on_deco
     let _ = std::any::type_name::<CompositeToolsService>();
     app.close().await;
 }
+
+#[tokio::test]
+async fn composite_removal_restores_delegate_settings_and_preserves_workspace() {
+    let ws = TempWorkspace::new("reload");
+    let local = Arc::new(
+        ToolsService::new(ToolsPluginConfig {
+            workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+            max_read_lines: 42,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let app = App::new();
+    let plugin = Arc::new(CompositeToolsPlugin::new(Vec::new()).with_local_service(local.clone()));
+    let fiber = app
+        .plugin(plugin.clone(), json!({"max_read_lines":17}))
+        .await
+        .unwrap();
+    assert_eq!(local.config().max_read_lines, 17);
+    fiber.update(json!({"enable_shell":true})).await.unwrap();
+    assert_eq!(local.config().max_read_lines, 42);
+    assert_eq!(plugin.enable_shell(), Some(true));
+    assert!(fiber.update(json!({"enable_shell":null})).await.is_err());
+    assert_eq!(plugin.enable_shell(), Some(true));
+    fiber.update(json!({})).await.unwrap();
+    assert_eq!(plugin.enable_shell(), Some(false));
+    assert_eq!(
+        local.config().workspace_root,
+        Some(ws.path().to_string_lossy().into_owned())
+    );
+    app.close().await;
+}

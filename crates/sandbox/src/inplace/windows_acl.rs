@@ -462,19 +462,10 @@ fn ensure_readonly_carveout_ace_with_inherit(
 }
 
 /// Apply an idempotent AppContainer isolation carve-out on a sensitive workspace target:
-/// 1. Strips any inherited or explicit `AppContainerSid` Allow ACE while preserving every other
-///    trustee ACE (Owner, Users, Authenticated Users, Administrators, SYSTEM) verbatim;
-/// 2. Adds an explicit `DENY_ACCESS` (`FILE_ALL_ACCESS | GENERIC_ALL`) ACE for `AppContainerSid`;
-/// 3. Marks the DACL `PROTECTED_DACL_SECURITY_INFORMATION` so the workspace root's `OICI` Allow
-///    ACE for `AppContainerSid` cannot re-inherit into the sensitive file or directory.
-///
-/// Why `PROTECTED_DACL_SECURITY_INFORMATION` is required on Windows: Windows `SeAccessCheck`'s
-/// AppContainer pass does NOT let an `ACCESS_DENIED_ACE` override an inherited `ACCESS_ALLOWED_ACE`
-/// for the same Package SID in all configurations; stripping the Package SID's Allow ACE while
-/// protecting inheritance guarantees the kernel denies the AppContainer with `ERROR_ACCESS_DENIED`
-/// while leaving normal host user processes 100% unaffected.
-///
-/// Returns `Ok(true)` if the DACL was modified, `Ok(false)` on O(1) fast-path skip.
+/// strips any `AppContainerSid` Allow ACE (preserving all host trustee ACEs verbatim), adds an
+/// explicit `DENY_ACCESS` (`FILE_ALL_ACCESS`) ACE, and marks `PROTECTED_DACL_SECURITY_INFORMATION`
+/// so workspace root `OICI` Allow ACEs cannot re-inherit (Windows `SeAccessCheck` AppContainer
+/// pass requires stripping Package SID Allow ACEs alongside Deny). Returns O(1) no-op if already set.
 pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMutation> {
     if is_drive_or_fs_root(path) {
         return Err(io::Error::new(
@@ -518,8 +509,9 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMu
         }
     }
 
-    // Add explicit `DENY_ACCESS` (`FILE_ALL_ACCESS | GENERIC_ALL`) for `AppContainerSid` ONLY.
-    let ea = build_explicit_access(sid, FILE_ALL_ACCESS | GENERIC_ALL, DENY_ACCESS, inherit);
+    // Add explicit `DENY_ACCESS` (`FILE_ALL_ACCESS`) for `AppContainerSid` ONLY (avoiding
+    // `GENERIC_ALL` split-ACE churn so subsequent checks hit the O(1) fast-path skip).
+    let ea = build_explicit_access(sid, FILE_ALL_ACCESS, DENY_ACCESS, inherit);
     apply_explicit_access_with_info(
         &wide_path,
         dacl,
@@ -972,6 +964,7 @@ fn dacl_has_allow(
         unsafe {
             let header = &*ace_ptr.cast::<ACE_HEADER>();
             if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+                || (header.AceFlags & (INHERIT_ONLY_ACE as u8)) != 0
                 || (!allow_inherited && (header.AceFlags & (INHERITED_ACE as u8)) != 0)
                 || (header.AceFlags & required_inherit) != required_inherit
             {
@@ -991,10 +984,14 @@ fn dacl_has_allow(
 }
 
 fn dacl_has_write_or_delete_allow_for_sid(dacl: *const ACL, sid: PSID) -> bool {
-    const WRITE_OR_DELETE_MASK: u32 = FILE_GENERIC_WRITE
+    // Exclude `READ_CONTROL | SYNCHRONIZE` shared with `TOOLCHAIN_RX_MASK` so pure RX carve-outs
+    // hit the O(1) fast-path skip instead of re-propagating `.git` ACLs on every child launch.
+    const FILE_WRITE_ONLY_BITS: u32 = FILE_GENERIC_WRITE & !TOOLCHAIN_RX_MASK;
+    const WRITE_OR_DELETE_MASK: u32 = FILE_WRITE_ONLY_BITS
         | DELETE
         | FILE_DELETE_CHILD
         | FORBIDDEN_APPCONTAINER_ALLOW_BITS
+        | GENERIC_WRITE
         | GENERIC_ALL;
     let count = get_acl_ace_count(dacl);
     for idx in 0..count {
@@ -1032,6 +1029,7 @@ fn dacl_has_explicit_deny(dacl: *const ACL, sid: PSID, required_inherit: u8) -> 
         unsafe {
             let header = &*ace_ptr.cast::<ACE_HEADER>();
             if header.AceType != ACCESS_DENIED_ACE_TYPE
+                || (header.AceFlags & (INHERIT_ONLY_ACE as u8)) != 0
                 || (header.AceFlags & (INHERITED_ACE as u8)) != 0
                 || (header.AceFlags & required_inherit) != required_inherit
             {
@@ -1039,7 +1037,8 @@ fn dacl_has_explicit_deny(dacl: *const ACL, sid: PSID, required_inherit: u8) -> 
             }
             let ace = ace_ptr.cast::<ACCESS_DENIED_ACE>();
             let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-            if EqualSid(ace_sid, sid) != 0 && ((*ace).Mask & required_bits) == required_bits {
+            let norm_mask = normalize_file_rights_mask((*ace).Mask);
+            if EqualSid(ace_sid, sid) != 0 && (norm_mask & required_bits) == required_bits {
                 return true;
             }
         }

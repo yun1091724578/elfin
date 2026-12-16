@@ -391,6 +391,21 @@ async fn async_main() -> ExitCode {
         || args.json_output
         || !io.is_tty()
         || (args.resume && !io.is_tty());
+    // Like Claude Code / Codex / pi, bare `elfin` starts a fresh session by default instead of
+    // silently piling onto a static `default` session. `-c` continues the latest session,
+    // `-r`/`--resume` opens the session picker (or resumes `--resume=<id>`), and `--session-id`
+    // pins an explicit session ID.
+    if !args.session_id_explicit
+        && !args.continue_latest
+        && !args.resume
+        && !args.repair_session
+        && args.import_legacy_session.is_none()
+    {
+        args.session_id = elfin_cli::session_ux::generate_fresh_session_id();
+    }
+    if args.resume && !args.session_id_explicit && !args.continue_latest && !is_scripted {
+        args.resume_picker = true;
+    }
     let home_elfin_dir = default_home_elfin_dir();
     let state_base_dir =
         resolve_default_state_base_dir(settings_path.as_deref(), home_elfin_dir.as_deref());
@@ -433,24 +448,24 @@ async fn async_main() -> ExitCode {
     let boot_cancel = CancelToken::new();
     let boot_fut = bootstrap_app_with_cancel(&args, Arc::clone(&io), boot_cancel.clone());
     tokio::pin!(boot_fut);
-    let app = tokio::select! {
-        res = &mut boot_fut => match res {
-            Ok(app) => app,
-            Err(err) => {
-                io.write_err_sanitized(&format!("startup error: {err}\n"));
-                io.flush();
-                return ExitCode::from(1);
-            }
-        },
-        _ = fatal_signals.recv() => {
-            boot_cancel.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut boot_fut).await;
-            restore_terminal_state();
-            return ExitCode::from(130);
+    let boot_result = tokio::select! {
+        res = &mut boot_fut => Some(res),
+        _ = fatal_signals.recv() => None,
+        _ = ctrl_c.recv() => None,
+    };
+    let app = match boot_result {
+        Some(Ok(app)) => app,
+        Some(Err(err)) => {
+            io.write_err_sanitized(&format!("startup error: {err}\n"));
+            io.flush();
+            return ExitCode::from(1);
         }
-        _ = ctrl_c.recv() => {
+        None => {
             boot_cancel.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut boot_fut).await;
+            // The mount has its own grace period. Never drop a closing App.
+            if let Ok(app) = boot_fut.await {
+                app.close().await;
+            }
             restore_terminal_state();
             return ExitCode::from(130);
         }

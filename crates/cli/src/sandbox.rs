@@ -80,6 +80,9 @@ pub(crate) fn format_sandbox_badge(
     proxy_summary: Option<&str>,
 ) -> String {
     let base = status.summary_badge();
+    if status.mode == elfin_ir::SandboxModeKind::Off {
+        return base;
+    }
     match proxy_summary.map(str::trim).filter(|s| !s.is_empty()) {
         Some(proxy) => format!("{base} [{proxy}]"),
         None => base,
@@ -157,11 +160,29 @@ pub async fn run_internal_proxy_bridge(
     Ok(exit_u8)
 }
 
+/// Construct the validated [`InPlaceSandboxConfig`] for `workspace` from CLI flags (shared by
+/// initial startup and lazy downgrade from `FullAccess` -> `Standard`).
+pub(crate) fn build_in_place_sandbox_config(
+    args: &CliArgs,
+    workspace: &Path,
+) -> InPlaceSandboxConfig {
+    InPlaceSandboxConfig::new(workspace.to_path_buf())
+        .with_windows_shell_runtimes(!args.read_only || !args.mcp_servers.is_empty())
+        .with_extra_read_dirs(args.extra_read_dirs.iter().map(PathBuf::from).collect())
+        .with_extra_write_dirs(args.extra_write_dirs.iter().map(PathBuf::from).collect())
+        .with_network_mode(args.sandbox_network.clone())
+        .with_memory_limit_bytes(Some(args.sandbox_memory_bytes))
+        .with_active_process_limit(Some(args.sandbox_max_procs))
+        .with_allow_windows_advisory_proxy(args.sandbox_allow_advisory_proxy)
+        .with_proxy_bridge_binary(std::env::current_exe().ok())
+}
+
 /// Translate parsed [`CliArgs`] into a validated [`HostSandboxSpec`] for `elfin_host::mount_host_stack`.
 pub(crate) fn build_host_sandbox_spec(args: &CliArgs) -> Result<HostSandboxSpec, String> {
     if let Some(root) = &args.sandbox_root {
         if !args.isolate_tools
             || !args.extra_read_dirs.is_empty()
+            || !args.extra_write_dirs.is_empty()
             || args.workspace.as_deref().map(Path::new) != Some(&Path::new(root).join("work"))
             || args.sandbox_mode == SandboxModeKind::Off
             || args.sandbox_network != SandboxNetworkMode::Disabled
@@ -176,13 +197,7 @@ pub(crate) fn build_host_sandbox_spec(args: &CliArgs) -> Result<HostSandboxSpec,
 
     if let Some(ws) = args.workspace.as_deref() {
         if args.sandbox_mode == SandboxModeKind::InPlaceWorkspace {
-            let cfg = InPlaceSandboxConfig::new(PathBuf::from(ws))
-                .with_extra_read_dirs(args.extra_read_dirs.iter().map(PathBuf::from).collect())
-                .with_network_mode(args.sandbox_network.clone())
-                .with_memory_limit_bytes(Some(args.sandbox_memory_bytes))
-                .with_active_process_limit(Some(args.sandbox_max_procs))
-                .with_allow_windows_advisory_proxy(args.sandbox_allow_advisory_proxy)
-                .with_proxy_bridge_binary(std::env::current_exe().ok());
+            let cfg = build_in_place_sandbox_config(args, Path::new(ws));
             let policy = build_proxy_policy(args)?;
             if !args.isolate_tools && args.mcp_servers.is_empty() {
                 return Ok(HostSandboxSpec::in_place_deferred(cfg, policy));
@@ -201,6 +216,10 @@ pub(crate) fn format_host_stack_error(err: HostStackError) -> String {
         HostStackError::Sandbox(ref sbx_err) => format_sandbox_error(sbx_err),
         other => other.to_string(),
     }
+}
+
+pub(crate) fn format_host_stack_error_from_sandbox(err: SandboxError) -> String {
+    format_sandbox_error(&err)
 }
 
 fn format_sandbox_error(err: &SandboxError) -> String {

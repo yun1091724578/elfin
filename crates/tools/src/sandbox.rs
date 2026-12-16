@@ -22,7 +22,43 @@ pub struct WorkspaceSandbox {
     canonical_root: PathBuf,
     is_git_root: bool,
     extra_read_roots: Vec<PathBuf>,
+    extra_write_roots: Vec<PathBuf>,
+    host_full_access: bool,
     sensitive_policy: SensitivePathPolicy,
+}
+
+fn canonicalize_extra_roots(
+    label: &str,
+    workspace_canon: &Path,
+    roots: &[String],
+) -> ToolsResult<Vec<PathBuf>> {
+    if roots.len() > MAX_EXTRA_READ_ROOTS {
+        return Err(ToolsError::Config(format!(
+            "{label} has {} entries, exceeding maximum of {MAX_EXTRA_READ_ROOTS}",
+            roots.len()
+        )));
+    }
+    let mut canonical_extras = Vec::with_capacity(roots.len());
+    for extra in roots {
+        let trimmed = extra.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(ToolsError::Config(format!(
+                "{label} entries must be non-empty paths without NUL bytes"
+            )));
+        }
+        let canon = std::fs::canonicalize(trimmed).map_err(|e| {
+            ToolsError::Config(format!("failed to canonicalize {label} `{trimmed}`: {e}"))
+        })?;
+        if !canon.is_dir() {
+            return Err(ToolsError::Config(format!(
+                "{label} `{trimmed}` is not a directory"
+            )));
+        }
+        if canon != workspace_canon && !canonical_extras.contains(&canon) {
+            canonical_extras.push(canon);
+        }
+    }
+    Ok(canonical_extras)
 }
 
 impl WorkspaceSandbox {
@@ -33,6 +69,15 @@ impl WorkspaceSandbox {
     pub fn with_extra_read_roots(
         workspace_root: impl AsRef<Path>,
         extra_roots: &[String],
+    ) -> ToolsResult<Self> {
+        Self::with_roots(workspace_root, extra_roots, &[], false)
+    }
+
+    pub fn with_roots(
+        workspace_root: impl AsRef<Path>,
+        extra_read_roots: &[String],
+        extra_write_roots: &[String],
+        host_full_access: bool,
     ) -> ToolsResult<Self> {
         let raw = workspace_root.as_ref();
         let canonical = std::fs::canonicalize(raw).map_err(|e| {
@@ -47,42 +92,34 @@ impl WorkspaceSandbox {
                 raw.display()
             )));
         }
-        if extra_roots.len() > MAX_EXTRA_READ_ROOTS {
-            return Err(ToolsError::Config(format!(
-                "extra_read_roots has {} entries, exceeding maximum of {MAX_EXTRA_READ_ROOTS}",
-                extra_roots.len()
-            )));
-        }
-        let mut canonical_extras = Vec::with_capacity(extra_roots.len());
-        for extra in extra_roots {
-            let trimmed = extra.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') {
-                return Err(ToolsError::Config(
-                    "extra_read_roots entries must be non-empty paths without NUL bytes"
-                        .to_string(),
-                ));
-            }
-            let canon = std::fs::canonicalize(trimmed).map_err(|e| {
-                ToolsError::Config(format!(
-                    "failed to canonicalize extra_read_root `{trimmed}`: {e}"
-                ))
-            })?;
-            if !canon.is_dir() {
-                return Err(ToolsError::Config(format!(
-                    "extra_read_root `{trimmed}` is not a directory"
-                )));
-            }
-            if canon != canonical && !canonical_extras.contains(&canon) {
-                canonical_extras.push(canon);
-            }
-        }
+        let canonical_reads =
+            canonicalize_extra_roots("extra_read_roots", &canonical, extra_read_roots)?;
+        let canonical_writes =
+            canonicalize_extra_roots("extra_write_roots", &canonical, extra_write_roots)?;
         let is_git_root = canonical.join(".git").exists();
         Ok(Self {
             canonical_root: canonical,
             is_git_root,
-            extra_read_roots: canonical_extras,
+            extra_read_roots: canonical_reads,
+            extra_write_roots: canonical_writes,
+            host_full_access,
             sensitive_policy: SensitivePathPolicy::builtin(),
         })
+    }
+
+    /// Enable or disable unrestricted host path resolution (Full Access mode) while preserving
+    /// sensitive-path, NUL/ADS, UNC, and Windows device-name protections.
+    pub fn with_host_full_access(mut self, enabled: bool) -> Self {
+        self.host_full_access = enabled;
+        self
+    }
+
+    pub fn host_full_access(&self) -> bool {
+        self.host_full_access
+    }
+
+    pub fn extra_write_roots(&self) -> &[PathBuf] {
+        &self.extra_write_roots
     }
 
     /// Whether the canonical workspace root directly hosts a `.git` directory or worktree pointer
@@ -149,11 +186,18 @@ impl WorkspaceSandbox {
         &self.extra_read_roots
     }
 
-    /// Returns the owning sandbox root (`workspace_root` or an `extra_read_root`) containing
-    /// `canonical_path`, if any.
+    /// Returns the owning sandbox root (`workspace_root`, an `extra_write_root`, or an
+    /// `extra_read_root`) containing `canonical_path`, if any.
     pub fn owning_root_for(&self, canonical_path: &Path) -> Option<&Path> {
         if canonical_path.starts_with(&self.canonical_root) {
             return Some(self.canonical_root.as_path());
+        }
+        if let Some(root) = self
+            .extra_write_roots
+            .iter()
+            .find(|r| canonical_path.starts_with(r))
+        {
+            return Some(root.as_path());
         }
         self.extra_read_roots
             .iter()
@@ -161,10 +205,21 @@ impl WorkspaceSandbox {
             .map(PathBuf::as_path)
     }
 
-    /// Returns `true` if `canonical_path` resides inside `workspace_root` or any configured
-    /// read-only `extra_read_root`.
+    /// Returns `true` if `canonical_path` is writable (inside `workspace_root`, an
+    /// `extra_write_root`, or any non-sensitive host path under `host_full_access`).
+    pub fn is_writable_canonical(&self, canonical_path: &Path) -> bool {
+        self.host_full_access
+            || canonical_path.starts_with(&self.canonical_root)
+            || self
+                .extra_write_roots
+                .iter()
+                .any(|r| canonical_path.starts_with(r))
+    }
+
+    /// Returns `true` if `canonical_path` resides inside `workspace_root`, any configured extra
+    /// root, or any host path when `host_full_access` is active.
     pub fn is_readable_canonical(&self, canonical_path: &Path) -> bool {
-        self.owning_root_for(canonical_path).is_some()
+        self.host_full_access || self.owning_root_for(canonical_path).is_some()
     }
 
     /// Return a `/` path relative to whichever sandbox root (`workspace_root` or an
@@ -203,13 +258,13 @@ impl WorkspaceSandbox {
         Ok(canonical)
     }
 
-    /// Resolve an existing file or directory path strictly inside `workspace_root` (used by
-    /// mutating tools and `shell`/`proc_start` `cwd` — never permits `extra_read_roots`).
+    /// Resolve an existing file or directory path strictly inside `workspace_root` or any
+    /// configured `extra_write_roots` (or anywhere non-sensitive under `host_full_access`).
     pub fn resolve_existing(&self, raw: &str) -> ToolsResult<PathBuf> {
         let candidate = self.prepare_candidate(raw, false)?;
         let canonical = std::fs::canonicalize(&candidate)
             .map_err(|e| ToolsError::Io(format!("cannot access `{raw}`: {e}")))?;
-        if !canonical.starts_with(&self.canonical_root) {
+        if !self.is_writable_canonical(&canonical) {
             return Err(ToolsError::SandboxViolation(format!(
                 "path `{raw}` escapes workspace sandbox `{}`",
                 self.canonical_root.display()
@@ -238,7 +293,7 @@ impl WorkspaceSandbox {
                 let ancestor_canon = std::fs::canonicalize(cur).map_err(|e| {
                     ToolsError::Io(format!("cannot access ancestor of `{raw}`: {e}"))
                 })?;
-                if !ancestor_canon.starts_with(&self.canonical_root) {
+                if !self.is_writable_canonical(&ancestor_canon) {
                     return Err(ToolsError::SandboxViolation(format!(
                         "path `{raw}` escapes workspace sandbox `{}`",
                         self.canonical_root.display()
@@ -299,7 +354,7 @@ impl WorkspaceSandbox {
         })?;
         let parent_canon = std::fs::canonicalize(parent)
             .map_err(|e| ToolsError::Io(format!("cannot access parent of `{raw}`: {e}")))?;
-        if !parent_canon.starts_with(&self.canonical_root) {
+        if !self.is_writable_canonical(&parent_canon) {
             return Err(ToolsError::SandboxViolation(format!(
                 "path `{raw}` escapes workspace sandbox `{}`",
                 self.canonical_root.display()
@@ -395,7 +450,12 @@ impl WorkspaceSandbox {
             self.canonical_root.join(p)
         };
         let normalized = normalize_lexical(&joined);
-        let within_allowed = lexical_within_root(&normalized, &self.canonical_root)
+        let within_allowed = self.host_full_access
+            || lexical_within_root(&normalized, &self.canonical_root)
+            || self
+                .extra_write_roots
+                .iter()
+                .any(|r| lexical_within_root(&normalized, r))
             || (allow_extra_read
                 && self
                     .extra_read_roots
@@ -551,6 +611,63 @@ mod tests {
                 "`{ok_name}` must NOT be flagged as a Windows reserved device name"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extra_write_roots_and_host_full_access_preserve_sensitive_and_device_guards() {
+        let base =
+            std::env::temp_dir().join(format!("corin_sandbox_full_test_{}", std::process::id()));
+        let ws = base.join("ws");
+        let cache = base.join("cache");
+        let sibling = base.join("sibling");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("note.txt"), "hello").unwrap();
+        std::fs::write(sibling.join(".env"), "SECRET=1").unwrap();
+
+        // 1. extra_write_roots allows writing/reading/deleting inside `cache`, blocks `sibling`.
+        let sb_write =
+            WorkspaceSandbox::with_roots(&ws, &[], &[cache.to_string_lossy().into_owned()], false)
+                .unwrap();
+        let cache_out = sb_write
+            .resolve_for_write(&cache.join("artifact.bin").to_string_lossy())
+            .expect("extra_write_root allows write");
+        assert!(cache_out.ends_with("artifact.bin"));
+        assert!(
+            sb_write
+                .resolve_existing_for_read(&sibling.join("note.txt").to_string_lossy())
+                .is_err(),
+            "ungranted sibling dir must stay blocked"
+        );
+
+        // 2. host_full_access allows non-sensitive host paths, still blocks `.env` & UNC.
+        let sb_full = sb_write.with_host_full_access(true);
+        let ok_note = sb_full
+            .resolve_existing_for_read(&sibling.join("note.txt").to_string_lossy())
+            .expect("host_full_access allows sibling read");
+        assert!(ok_note.ends_with("note.txt"));
+        let ok_write = sb_full
+            .resolve_for_write(&sibling.join("new.txt").to_string_lossy())
+            .expect("host_full_access allows sibling write");
+        assert!(ok_write.ends_with("new.txt"));
+        assert!(
+            matches!(
+                sb_full.resolve_existing_for_read(&sibling.join(".env").to_string_lossy()),
+                Err(ToolsError::SandboxViolation(_))
+            ),
+            "host_full_access must still block `.env`"
+        );
+        assert!(
+            matches!(
+                sb_full.resolve_existing(r"\\attacker.example\share\file.txt"),
+                Err(ToolsError::SandboxViolation(_))
+            ),
+            "host_full_access must still block UNC paths"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

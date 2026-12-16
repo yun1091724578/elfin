@@ -1,15 +1,29 @@
 use crate::config::UiMode;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsField {
+    Profile,
+    Provider,
+    Model,
+    Api,
+    BaseUrl,
+    ApiKey,
+    PermissionMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsCommand {
     Menu,
     Show,
     Setup,
+    EditField(SettingsField),
+    UseProfile(String),
     SetBaseUrl(String),
     SetApiKey(String),
     SetModel(String),
     SetProvider(String),
     SetApi(String),
+    SetPermissionMode(String),
     ClearApiKey,
 }
 
@@ -17,14 +31,15 @@ pub enum SettingsCommand {
 pub enum SlashCommand {
     Help,
     Exit,
-    New,
+    New(Option<String>),
     Sessions,
     Resume(Option<String>),
-    Switch(String),
-    Fork(String),
+    Switch(Option<String>),
+    Fork(Option<String>),
     Delete(String),
     Compact,
     Shell,
+    Web(Option<String>),
     Copy,
     LocalShell { cmd: String, inject_context: bool },
     Reasoning(Option<String>),
@@ -59,29 +74,32 @@ slash_commands! {
     ("/settings", "/settings", "Interactive settings menu"),
     ("/settings show", "/settings show", "Print current settings"),
     ("/settings setup", "/settings setup", "Interactive wizard (base_url, api_key, model)"),
-    ("/settings base_url ", "/settings base_url <url>", "Set and persist base_url"),
-    ("/settings api_key ", "/settings api_key <key>", "Set and persist api_key (or ${ENV_VAR})"),
-    ("/settings model ", "/settings model <id>", "Set and persist default model"),
-    ("/settings provider ", "/settings provider <name>", "Set provider (deepseek|openai|anthropic|openrouter|moonshot)"),
-    ("/settings api ", "/settings api <wire>", "Set wire api"),
+    ("/settings profile", "/settings profile [name]", "Manage or switch saved model profiles"),
+    ("/settings base_url ", "/settings base_url [url]", "Set and persist base_url"),
+    ("/settings api_key ", "/settings api_key [key]", "Set and persist api_key (or ${ENV_VAR})"),
+    ("/settings model ", "/settings model [id]", "Pick or set default model"),
+    ("/settings provider ", "/settings provider [name]", "Pick or set provider (deepseek|openai|anthropic|openrouter|moonshot)"),
+    ("/settings api ", "/settings api [wire]", "Pick or set wire api (openai-completions|openai-responses|anthropic-messages)"),
+    ("/settings permission_mode ", "/settings permission_mode [mode]", "Pick or set default permission mode (auto|accept-edits|bypass)"),
     ("/settings clear_key", "/settings clear_key", "Clear saved api_key"),
-    ("/permissions", "/permissions [mode|rules|clear]", "Switch mode (auto|accept-edits|bypass), inspect rules/audit, or clear session rules"),
-    ("/model", "/model [id]", "Open model selector or switch to <id>"),
-    ("/resume", "/resume [id]", "Open session selector or switch to <id>"),
+    ("/permissions", "/permissions [tier|mode|save|rules|clear]", "Switch access tier (read-only|standard|full|full-bypass), save for project, or inspect rules"),
+    ("/model", "/model [id|profile]", "Open model/profile selector or switch immediately"),
+    ("/resume", "/resume [id]", "Open interactive session picker or resume <id>"),
     ("/copy", "/copy", "Copy last assistant reply to clipboard"),
     ("/expand", "/expand [id|all]", "Open clickable thinking/tool inspector (or Ctrl+O) or print item"),
     ("/thinking", "/thinking", "Toggle inline thinking expansion (collapsed by default)"),
     ("/mode ", "/mode <tui|cli|auto>", "Switch UI mode"),
-    ("/clear", "/clear", "Clear screen and redraw header"),
+    ("/clear", "/clear", "Clear screen only (use /new for a fresh session)"),
     ("/image ", "/image <path> [text]", "Attach a local image with optional prompt"),
-    ("/sessions", "/sessions", "List sessions"),
-    ("/switch ", "/switch <id>", "Switch active session"),
-    ("/fork ", "/fork <new_id>", "Fork current session"),
+    ("/sessions", "/sessions", "Browse and switch saved sessions"),
+    ("/switch", "/switch [id]", "Open session picker or switch to <id>"),
+    ("/fork", "/fork [new_id]", "Fork current session (auto-named if omitted)"),
     ("/delete ", "/delete <id>", "Delete a session"),
     ("/compact", "/compact", "Compact current session history"),
     ("/shell", "/shell", "Toggle workspace shell tool"),
+    ("/web", "/web [status|on|off|search|fetch]", "Inspect web status or toggle web search/fetch"),
     ("/reasoning ", "/reasoning [off|low|med|high]", "Inspect or set reasoning effort"),
-    ("/new", "/new", "Start a fresh task and keep the old session"),
+    ("/new", "/new [name]", "Start a fresh session (clears screen & resets context)"),
     ("/exit", "/exit, /quit", "Exit elfin"),
 }
 
@@ -117,7 +135,13 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
         return Some(SlashCommand::Exit);
     }
     if trimmed == "/new" {
-        return Some(SlashCommand::New);
+        return Some(SlashCommand::New(None));
+    }
+    if let Some(name) = trimmed.strip_prefix("/new ") {
+        let name = name.trim();
+        return Some(SlashCommand::New(
+            (!name.is_empty()).then(|| name.to_string()),
+        ));
     }
     if trimmed == "/sessions" {
         return Some(SlashCommand::Sessions);
@@ -140,6 +164,15 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/shell" {
         return Some(SlashCommand::Shell);
+    }
+    if trimmed == "/web" {
+        return Some(SlashCommand::Web(None));
+    }
+    if let Some(arg) = trimmed.strip_prefix("/web ") {
+        let arg = arg.trim();
+        return Some(SlashCommand::Web(
+            (!arg.is_empty()).then(|| arg.to_ascii_lowercase()),
+        ));
     }
     if trimmed == "/permissions" || trimmed == "/perm" {
         return Some(SlashCommand::Permissions(None));
@@ -164,12 +197,14 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
         }
         return Some(SlashCommand::Reasoning(None));
     }
+    if trimmed == "/switch" {
+        return Some(SlashCommand::Switch(None));
+    }
     if let Some(target_id) = trimmed.strip_prefix("/switch ") {
         let target_id = target_id.trim();
-        if !target_id.is_empty() {
-            return Some(SlashCommand::Switch(target_id.to_string()));
-        }
-        return Some(SlashCommand::Unknown("usage: /switch <id>".to_string()));
+        return Some(SlashCommand::Switch(
+            (!target_id.is_empty()).then(|| target_id.to_string()),
+        ));
     }
     if trimmed == "/thinking" {
         return Some(SlashCommand::ToggleThinking);
@@ -198,12 +233,14 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     {
         return Some(parse_settings_command(rest));
     }
+    if trimmed == "/fork" {
+        return Some(SlashCommand::Fork(None));
+    }
     if let Some(target_id) = trimmed.strip_prefix("/fork ") {
         let target_id = target_id.trim();
-        if !target_id.is_empty() {
-            return Some(SlashCommand::Fork(target_id.to_string()));
-        }
-        return Some(SlashCommand::Unknown("usage: /fork <new_id>".to_string()));
+        return Some(SlashCommand::Fork(
+            (!target_id.is_empty()).then(|| target_id.to_string()),
+        ));
     }
     if let Some(del_id) = trimmed.strip_prefix("/delete ") {
         let del_id = del_id.trim();
@@ -265,6 +302,8 @@ pub fn parse_reasoning_level(raw: &str) -> Result<Option<elfin_ir::ReasoningEffo
     }
 }
 
+const SETTINGS_USAGE: &str = "usage: /settings [show|setup|profile [name]|provider [name]|model [id]|api [wire]|base_url [url]|api_key [key]|permission_mode [mode]|clear_key]";
+
 fn parse_settings_command(rest: &str) -> SlashCommand {
     let trimmed = rest.trim();
     if trimmed.is_empty() || trimmed == "show" {
@@ -280,6 +319,9 @@ fn parse_settings_command(rest: &str) -> SlashCommand {
         let val = val.trim();
         if !val.is_empty() {
             return match key.to_ascii_lowercase().as_str() {
+                "profile" | "profiles" => {
+                    SlashCommand::Settings(SettingsCommand::UseProfile(val.to_string()))
+                }
                 "base_url" | "baseurl" | "url" => {
                     SlashCommand::Settings(SettingsCommand::SetBaseUrl(val.to_string()))
                 }
@@ -287,21 +329,33 @@ fn parse_settings_command(rest: &str) -> SlashCommand {
                     SlashCommand::Settings(SettingsCommand::SetApiKey(val.to_string()))
                 }
                 "model" => SlashCommand::Settings(SettingsCommand::SetModel(val.to_string())),
-                "provider" => {
-                    SlashCommand::Settings(SettingsCommand::SetProvider(val.to_string()))
-                }
+                "provider" => SlashCommand::Settings(SettingsCommand::SetProvider(val.to_string())),
                 "api" => SlashCommand::Settings(SettingsCommand::SetApi(val.to_string())),
-                _ => SlashCommand::Unknown(
-                    "usage: /settings [show|setup|base_url <url>|api_key <key>|model <id>|provider <name>|api <wire>|clear_key]"
-                        .to_string(),
-                ),
+                "perm" | "permission" | "permission_mode" | "permission-mode" | "permissions" => {
+                    SlashCommand::Settings(SettingsCommand::SetPermissionMode(val.to_string()))
+                }
+                _ => SlashCommand::Unknown(SETTINGS_USAGE.to_string()),
             };
         }
     }
-    SlashCommand::Unknown(
-        "usage: /settings [show|setup|base_url <url>|api_key <key>|model <id>|provider <name>|api <wire>|clear_key]"
-            .to_string(),
-    )
+    match trimmed.to_ascii_lowercase().as_str() {
+        "profile" | "profiles" => {
+            SlashCommand::Settings(SettingsCommand::EditField(SettingsField::Profile))
+        }
+        "provider" => SlashCommand::Settings(SettingsCommand::EditField(SettingsField::Provider)),
+        "model" => SlashCommand::Settings(SettingsCommand::EditField(SettingsField::Model)),
+        "api" => SlashCommand::Settings(SettingsCommand::EditField(SettingsField::Api)),
+        "base_url" | "baseurl" | "url" => {
+            SlashCommand::Settings(SettingsCommand::EditField(SettingsField::BaseUrl))
+        }
+        "api_key" | "apikey" | "key" => {
+            SlashCommand::Settings(SettingsCommand::EditField(SettingsField::ApiKey))
+        }
+        "perm" | "permission" | "permission_mode" | "permission-mode" | "permissions" => {
+            SlashCommand::Settings(SettingsCommand::EditField(SettingsField::PermissionMode))
+        }
+        _ => SlashCommand::Unknown(SETTINGS_USAGE.to_string()),
+    }
 }
 
 fn parse_image_cmd_args(rest: &str) -> (&str, &str) {
@@ -414,6 +468,30 @@ mod tests {
             Some(SlashCommand::Settings(SettingsCommand::ClearApiKey))
         );
         assert_eq!(
+            parse_slash_command("/settings model"),
+            Some(SlashCommand::Settings(SettingsCommand::EditField(
+                SettingsField::Model
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/settings profile"),
+            Some(SlashCommand::Settings(SettingsCommand::EditField(
+                SettingsField::Profile
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/settings profile relay"),
+            Some(SlashCommand::Settings(SettingsCommand::UseProfile(
+                "relay".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/settings perm bypass"),
+            Some(SlashCommand::Settings(SettingsCommand::SetPermissionMode(
+                "bypass".to_string()
+            )))
+        );
+        assert_eq!(
             parse_slash_command("/image \"my dir/a.png\" inspect this"),
             Some(SlashCommand::Image {
                 path: "my dir/a.png".to_string(),
@@ -427,9 +505,23 @@ mod tests {
                 prompt: "Describe this image.".to_string()
             })
         );
+        assert_eq!(parse_slash_command("/new"), Some(SlashCommand::New(None)));
+        assert_eq!(
+            parse_slash_command("/new fix-auth"),
+            Some(SlashCommand::New(Some("fix-auth".to_string())))
+        );
+        assert_eq!(
+            parse_slash_command("/switch"),
+            Some(SlashCommand::Switch(None))
+        );
         assert_eq!(
             parse_slash_command("/switch sess-2"),
-            Some(SlashCommand::Switch("sess-2".to_string()))
+            Some(SlashCommand::Switch(Some("sess-2".to_string())))
+        );
+        assert_eq!(parse_slash_command("/fork"), Some(SlashCommand::Fork(None)));
+        assert_eq!(
+            parse_slash_command("/fork exp-1"),
+            Some(SlashCommand::Fork(Some("exp-1".to_string())))
         );
         assert_eq!(parse_slash_command("/compact"), Some(SlashCommand::Compact));
         assert_eq!(parse_slash_command("/shell"), Some(SlashCommand::Shell));

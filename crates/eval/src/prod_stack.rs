@@ -475,7 +475,9 @@ pub async fn mount_prod_stack_on_app(
 
     let sandbox = match options.sandbox_mode {
         SandboxModeKind::InPlaceWorkspace => {
+            // Golden cases have a fixed tool set and no interactive shell toggle.
             let sandbox_cfg = InPlaceSandboxConfig::new(workspace.to_path_buf())
+                .with_windows_shell_runtimes(tools_config.enable_shell)
                 .with_extra_read_dirs(
                     tools_config
                         .extra_read_roots

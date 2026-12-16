@@ -126,6 +126,7 @@ fn prop_sandbox_policy_renderers_and_secret_redaction_handle_adversarial_inputs(
             home_dir: Some(PathBuf::from("/Users/test")),
             toolchain_dirs: vec![],
             extra_read_dirs: vec![PathBuf::from(format!("/opt/{seg}"))],
+            extra_write_dirs: vec![],
             sensitive_targets: vec![],
             network_mode: if (rng.next_u64() & 1) == 0 {
                 SandboxNetworkMode::Disabled
@@ -155,6 +156,7 @@ fn prop_sandbox_policy_renderers_and_secret_redaction_handle_adversarial_inputs(
             home_dir: Some(PathBuf::from("/home/test")),
             toolchain_dirs: vec![],
             extra_read_dirs: vec![],
+            extra_write_dirs: vec![],
             sensitive_targets: vec![],
             network_mode: SandboxNetworkMode::Disabled,
             proxy_unix_socket: None,

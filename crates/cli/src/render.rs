@@ -9,38 +9,8 @@ use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, Compac
 use std::sync::Arc;
 use std::time::Instant;
 
-const ELFIN_LOGO_ROWS: &[(&str, &str)] = &[
-    ("   ⣰⣚⣛⡳⢦⣄     ⣠⢞⠳⣄", "   BBBBBB     BBBB"),
-    ("   ⢿ ⠈⠑⠢⡈⠓⢦⡀ ⣰⢇⠈⡆⢹⡄", "   B BBBBBBB BBBBBB"),
-    ("   ⠸⣯⡑⠒⠤⣈⠢⡑⠳⣴⠣⡌⠆⢱⢸⡇", "   BBBBBBBGBBBBBBBB"),
-    (
-        "    ⡿⡏⠉⠒⠮⣑⠜⠮⣜⣆⠘⡞⠉⢧⡇     ⣀⣀⣀⣀⣀⣀ ⠠⣴⡆  ⢀⡴⠒⢶⡆",
-        "    BBBBBBGGGBBBBBB     TTTTTT TTT  TTTTT",
-    ),
-    (
-        "   ⢀⡏⣏⠑⠒⠢⢬⣃ ⠈⠞⣧⡇ ⢸⡇     ⠈⣿⡏⠉⠉⢻  ⣿⡇  ⣾⠁  ⢾⠆",
-        "   BBBBBBBG GBBB BB     TTTTTT  TT  TT  TT",
-    ),
-    (
-        "    ⢧⢋⠑⠒⠒⠤⢌⣣⡀ ⢻⣽ ⣿⠁⣠⠆⣀   ⣿⣇⣀⣀⡄  ⣿⡇ ⣤⣿⣤⣤⢀⣤⡄⢀⣠⣤⣠⡴⣦⣄",
-        "    BBBBBBBGG BB BBBBB   TTTTT  TT TTTTTTTTTTTTTT",
-    ),
-    (
-        "    ⣀⣽⣿⠯⠥⣶⣦⣌⡙⢄⠸⣿⣰⢧⣮⠖⠉⠁   ⣿⡏⠉⠙⠇  ⣿⡇  ⣿   ⣿⡇  ⣿⠁ ⢸⣿",
-        "    BBBBBBBBGGGBBBBBBB   TTTTT  TT  T   TT  TT TT",
-    ),
-    (
-        "  ⢀⣞⣝⣉⣉⣉⣑⣲⣤⣉⣻⣮⣦⣿⣿⡾       ⣿⡇  ⢠⡆ ⣿⡇  ⣿   ⣿⡇  ⣿  ⢸⣿",
-        "  BBBBBBBBBBBBGBBB       TT  TT TT  T   TT  T  TT",
-    ),
-    (
-        "  ⣾⣭⠤⠤⢒⡖⠉ ⣀⡤⢤⣽⡿⣣⠟       ⠛⠛⠛⠛⠛⠛⠁⠐⠛⠛ ⠚⠛⠛⠂⠐⠛⠛⠂⠚⠛⠓ ⠚⠛⠃",
-        "  BBBBBBB BBBBBBB       TTTTTTTTTT TTTTTTTTTTT TTT",
-    ),
-    (" ⢀⣿⡤⠒⢋⡥⠋⡩⢋⡥⡪⣫⣿⠚⠁", " BBBBBBBBBBBBBBB"),
-    ("⠴⠿⠳⣄⠔⠋⣠⠊⡠⢋⡴⣻⡵⠃", "BBBBBBBBBBBBBB"),
-    ("   ⠉⠲⣼⣡⡴⠞⠉ ⠈", "   BBBBBBB B"),
-];
+mod progress;
+pub use crate::help::render_logo;
 
 pub(crate) fn incomplete_reason(result: &elfin_ir::RunResult) -> Option<String> {
     use elfin_ir::StopReason;
@@ -58,44 +28,6 @@ fn cache_hit_display(input_tokens: u64, cache_read_tokens: u64) -> String {
     } else {
         format!("{:.1}%", cache_read_tokens as f64 / prompt as f64 * 100.0)
     }
-}
-
-pub fn render_logo(color_enabled: bool) -> String {
-    let mut out = String::new();
-    for &(row, mask) in ELFIN_LOGO_ROWS {
-        out.push_str("  ");
-        if !color_enabled {
-            out.push_str(row);
-            out.push('\n');
-            continue;
-        }
-        let mut active: Option<&'static str> = None;
-        for (ch, tag) in row.chars().zip(mask.chars()) {
-            let next = match tag {
-                'B' => Some("36"),
-                'G' => Some("33"),
-                'T' => Some("1"),
-                _ => None,
-            };
-            if next != active {
-                if active.is_some() {
-                    out.push_str("\x1b[0m");
-                }
-                if let Some(code) = next {
-                    out.push_str("\x1b[");
-                    out.push_str(code);
-                    out.push('m');
-                }
-                active = next;
-            }
-            out.push(ch);
-        }
-        if active.is_some() {
-            out.push_str("\x1b[0m");
-        }
-        out.push('\n');
-    }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -134,9 +66,10 @@ pub struct Renderer {
     color_enabled: bool,
     show_thinking: bool,
     show_metrics: bool,
-    sandbox_status: Option<elfin_ir::SandboxStatusReport>,
+    sandbox_status: corin::core::sync::Mutex<Option<elfin_ir::SandboxStatusReport>>,
     sandbox_proxy_summary: Option<String>,
     folds: FoldStore,
+    access_gate: Option<Arc<crate::access::AccessGate>>,
 }
 
 impl Renderer {
@@ -153,10 +86,16 @@ impl Renderer {
             color_enabled,
             show_thinking,
             show_metrics,
-            sandbox_status: None,
+            sandbox_status: Default::default(),
             sandbox_proxy_summary: None,
             folds: FoldStore::new(),
+            access_gate: None,
         }
+    }
+
+    pub(crate) fn with_access_gate(mut self, gate: Option<Arc<crate::access::AccessGate>>) -> Self {
+        self.access_gate = gate;
+        self
     }
 
     /// Attach active sandbox posture metadata for `--json` `run_started` events and headless `-p`
@@ -166,9 +105,13 @@ impl Renderer {
         status: elfin_ir::SandboxStatusReport,
         proxy_summary: Option<String>,
     ) -> Self {
-        self.sandbox_status = Some(status);
+        self.set_sandbox_status(status);
         self.sandbox_proxy_summary = proxy_summary;
         self
+    }
+
+    pub(crate) fn set_sandbox_status(&self, status: elfin_ir::SandboxStatusReport) {
+        *self.sandbox_status.lock() = Some(status);
     }
 
     /// In non-JSON headless `-p` mode, emit a single-line warning on stderr whenever the active
@@ -177,7 +120,8 @@ impl Renderer {
         if self.mode == ResolvedUiMode::Json {
             return;
         }
-        let Some(status) = self.sandbox_status.as_ref() else {
+        let report = self.sandbox_status.lock().clone();
+        let Some(status) = report.as_ref() else {
             return;
         };
         if matches!(
@@ -247,6 +191,12 @@ impl Renderer {
         let session_id = sanitize_terminal_text(&state.session_id);
         let ws = sanitize_terminal_text(state.workspace.as_deref().unwrap_or("none"));
         let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
+        let access = elfin_ir::AccessProfile::from_posture(
+            state.read_only,
+            state.sandbox_status.mode,
+            state.permission_mode.unwrap_or_default(),
+        )
+        .label();
         let sandbox_badge = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
             &state.sandbox_status,
             state.sandbox_proxy_summary.as_deref(),
@@ -261,7 +211,7 @@ impl Renderer {
                 };
                 let ro = if state.read_only { " | read-only" } else { "" };
                 self.io.write_out(&format!(
-                    "elfin cli | model={model} | session={session_id} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
+                    "elfin cli | model={model} | session={session_id} | access={access} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
                 ));
                 if let Some((path, src)) = &state.ca_cert {
                     let clean_ca = sanitize_terminal_text(path);
@@ -271,7 +221,7 @@ impl Renderer {
                     ));
                 }
                 self.io.write_out(
-                    "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /new | /sessions | /fork <id> | /delete <id> | /exit\n\n",
+                    "Commands: /help | /resume | /new | /model | /settings | /permissions | /expand | /web | /fork | /compact | /clear | /exit\n\n",
                 );
                 self.io.flush();
             }
@@ -288,7 +238,7 @@ impl Renderer {
                 };
                 let title = " elfin ";
                 let line1 = format!(
-                    "model: {model}  |  session: {session_id}  |  perm: {perm}  |  tools: {tools_tag} ({ws}){ro_tag}"
+                    "model: {model}  |  session: {session_id}  |  access: {access}  |  perm: {perm}  |  tools: {tools_tag} ({ws}){ro_tag}"
                 );
                 let hit = cache_hit_display(state.total_in, state.total_cache_read);
                 let line2 = format!(
@@ -296,7 +246,7 @@ impl Renderer {
                     state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
                 );
                 let line3 =
-                    "cmds: /help  /expand  /permissions  /settings  /model <id>  /new  /clear  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
+                    "cmds: /help  /resume  /new  /model  /settings  /permissions  /expand  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
                 let max_inner = crossterm::terminal::size()
                     .map(|(w, _)| usize::from(w).saturating_sub(4).max(36))
                     .unwrap_or(usize::MAX);
@@ -401,6 +351,13 @@ impl Renderer {
     }
 
     pub fn render_error(&self, msg: &str) {
+        if self
+            .access_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.should_report(msg))
+        {
+            return;
+        }
         let clean = sanitize_terminal_text(msg);
         match self.mode {
             ResolvedUiMode::Json => {
@@ -434,8 +391,11 @@ impl Renderer {
             stats: TurnStats::default(),
             evidence: Default::default(),
             current_thinking: String::new(),
+            current_thinking_chars: 0,
+            last_thinking_status_at: None,
             in_thinking_inline: false,
             live_status_active: false,
+            progress: Default::default(),
             printed_text: false,
             turn_saw_text_delta: false,
             turn_text_start: 0,
@@ -463,7 +423,7 @@ fn format_tool_arg_preview(args: &serde_json::Value) -> String {
     let Some(obj) = args.as_object() else {
         return truncate_chars_clean(&args.to_string(), 80);
     };
-    for key in ["path", "command", "query", "glob", "pattern"] {
+    for key in ["path", "command", "query", "url", "glob", "pattern"] {
         if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
             return format!("{key}={}", truncate_chars_clean(val, 72));
         }
@@ -482,8 +442,11 @@ pub struct TurnRenderer<'a> {
     stats: TurnStats,
     pub(crate) evidence: crate::evidence::RunEvidence,
     current_thinking: String,
+    current_thinking_chars: usize,
+    last_thinking_status_at: Option<Instant>,
     in_thinking_inline: bool,
     live_status_active: bool,
+    progress: progress::Progress,
     printed_text: bool,
     turn_saw_text_delta: bool,
     turn_text_start: usize,
@@ -494,6 +457,43 @@ pub struct TurnRenderer<'a> {
 }
 
 impl<'a> TurnRenderer<'a> {
+    pub(crate) fn progress_enabled(&self) -> bool {
+        self.renderer.mode != ResolvedUiMode::Json
+    }
+
+    pub(crate) fn tick_progress(&mut self) {
+        self.paint_progress(Instant::now());
+    }
+
+    fn paint_progress(&mut self, now: Instant) {
+        let io = &self.renderer.io;
+        if !self.progress_enabled()
+            || self.printed_text
+            || self.in_thinking_inline
+            || io.prompt_active()
+        {
+            return;
+        }
+        let plain = self.renderer.mode != ResolvedUiMode::Tui;
+        let Some(line) = self.progress.line(now, plain) else {
+            return;
+        };
+        if plain {
+            io.write_err(&format!("[progress] {line}\n"));
+            self.progress.last_print = Some(now);
+        } else {
+            let cols = crossterm::terminal::size().map_or(100, |(cols, _)| usize::from(cols));
+            let line = crate::tool_display::clamp_banner_line(
+                &format!("  … {line}"),
+                cols.saturating_sub(1),
+            );
+            let styled = self.renderer.style("2;33", &line);
+            io.write_out(&format!("\r\x1b[2K{styled}"));
+            self.live_status_active = true;
+        }
+        io.flush();
+    }
+
     fn clear_live_status(&mut self) {
         if self.live_status_active {
             self.renderer.io.write_out("\r\x1b[2K");
@@ -507,6 +507,8 @@ impl<'a> TurnRenderer<'a> {
         }
         self.clear_live_status();
         let text = std::mem::take(&mut self.current_thinking);
+        self.current_thinking_chars = 0;
+        self.last_thinking_status_at = None;
         if self.in_thinking_inline {
             self.renderer.io.write_out("\n");
             self.renderer.io.flush();
@@ -591,12 +593,17 @@ impl<'a> TurnRenderer<'a> {
             .get_mut("event")
             .and_then(serde_json::Value::as_object_mut)
         {
-            if let Some(status) = self.renderer.sandbox_status.as_ref() {
+            let report = self.renderer.sandbox_status.lock().clone();
+            if let Some(status) = report.as_ref() {
                 if let Ok(status_val) = serde_json::to_value(status) {
                     ev.insert("sandbox_status".to_string(), status_val);
                 }
             }
-            if let Some(summary) = self.renderer.sandbox_proxy_summary.as_deref() {
+            if let Some(summary) = self.renderer.sandbox_proxy_summary.as_deref().filter(|_| {
+                report
+                    .as_ref()
+                    .is_some_and(|s| s.mode != elfin_ir::SandboxModeKind::Off)
+            }) {
                 ev.insert(
                     "sandbox_proxy_summary".to_string(),
                     serde_json::Value::String(summary.to_string()),
@@ -612,6 +619,8 @@ impl<'a> TurnRenderer<'a> {
                 self.renderer.io.write_out(&format!("{line}\n"));
                 self.renderer.io.flush();
             }
+        } else {
+            self.progress.observe(&envelope.event, Instant::now());
         }
 
         if let Some(result) = envelope.terminal_result() {
@@ -654,6 +663,7 @@ impl<'a> TurnRenderer<'a> {
                 }
                 self.stats.thinking_deltas += 1;
                 self.current_thinking.push_str(delta);
+                self.current_thinking_chars += delta.chars().count();
                 if self.renderer.mode != ResolvedUiMode::Json {
                     if self.renderer.show_thinking {
                         self.clear_live_status();
@@ -669,13 +679,19 @@ impl<'a> TurnRenderer<'a> {
                             .write_out(&self.renderer.style_tui("2;3", &clean_delta));
                         self.renderer.io.flush();
                     } else if self.renderer.mode == ResolvedUiMode::Tui {
-                        let chars = self.current_thinking.chars().count();
-                        let status = self
-                            .renderer
-                            .style("2;3", &format!("  ▸ thinking... ({chars} chars)"));
-                        self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
-                        self.renderer.io.flush();
-                        self.live_status_active = true;
+                        let now = Instant::now();
+                        if self.last_thinking_status_at.is_none_or(|t| {
+                            now.duration_since(t) >= std::time::Duration::from_millis(60)
+                        }) {
+                            let chars = self.current_thinking_chars;
+                            let status = self
+                                .renderer
+                                .style("2;3", &format!("  ▸ thinking... ({chars} chars)"));
+                            self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
+                            self.renderer.io.flush();
+                            self.live_status_active = true;
+                            self.last_thinking_status_at = Some(now);
+                        }
                     }
                 }
             }
@@ -715,23 +731,16 @@ impl<'a> TurnRenderer<'a> {
                 let pretty = format_pretty_args(arguments);
                 self.pending_tool_args.insert(id.clone(), (preview, pretty));
             }
-            AgentEvent::ToolCallStarted { name, .. } => {
-                if self.renderer.mode != ResolvedUiMode::Json {
+            AgentEvent::ToolCallStarted { .. } => {
+                if self.progress_enabled() {
                     self.flush_output_before_block();
                     if self.renderer.mode == ResolvedUiMode::Tui {
-                        let clean_name = sanitize_terminal_text(name);
-                        let status = self
-                            .renderer
-                            .style("2;33", &format!("  … tool: {clean_name}..."));
-                        self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
-                        self.renderer.io.flush();
-                        self.live_status_active = true;
+                        self.tick_progress();
                     }
                 }
             }
-            AgentEvent::ToolCallOutputDelta { .. } => {
-                // Tool execution outputs are intentionally hidden in CLI/TUI.
-            }
+            // Only counts and arrival times are used by the progress indicator.
+            AgentEvent::ToolCallOutputDelta { .. } => {}
             AgentEvent::ToolCallFinished {
                 result, metadata, ..
             } => {
@@ -744,6 +753,14 @@ impl<'a> TurnRenderer<'a> {
                     .unwrap_or_default();
                 let outcome_summary =
                     crate::tool_display::summarize_tool_metadata(metadata.as_ref());
+                // Keep command context on start, then show process state instead of raw poll options.
+                let args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref()) {
+                    ("proc_start", Some(state)) if !args_preview.is_empty() => {
+                        format!("{state} · {args_preview}")
+                    }
+                    ("proc_start" | "proc_poll" | "proc_kill", Some(state)) => state.to_owned(),
+                    _ => args_preview,
+                };
                 let diff_lines = crate::tool_display::extract_edit_diff_lines(metadata.as_ref());
                 let item = self.renderer.folds.push_tool_call_with_details(
                     &result.tool_name,
@@ -959,40 +976,6 @@ impl<'a> TurnRenderer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn strip_ansi(s: &str) -> String {
-        let mut out = String::new();
-        let mut chars = s.chars();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                for esc in chars.by_ref() {
-                    if esc == 'm' {
-                        break;
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn elfin_logo_rows_align_and_render_cleanly() {
-        for &(row, mask) in ELFIN_LOGO_ROWS {
-            assert_eq!(row.chars().count(), mask.chars().count());
-        }
-        let plain = render_logo(false);
-        assert!(!plain.contains("\x1b["));
-        assert_eq!(plain.lines().count(), 12);
-
-        let colored = render_logo(true);
-        assert!(colored.contains("\x1b[36m"));
-        assert!(colored.contains("\x1b[33m"));
-        assert!(colored.contains("\x1b[1m"));
-        assert!(colored.contains("\x1b[0m"));
-        assert_eq!(strip_ansi(&colored), plain);
-    }
 
     #[test]
     fn display_width_counts_cjk_wide_chars_as_two_columns() {

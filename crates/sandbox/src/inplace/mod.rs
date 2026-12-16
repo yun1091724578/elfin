@@ -113,6 +113,24 @@ impl InPlaceWorkspaceSandbox {
         }
     }
 
+    /// Dynamically register an additional writable directory (for example, a build cache or
+    /// user-approved sibling project) after filtering out roots and home secrets.
+    pub fn ensure_extra_write_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.ensure_extra_write_dir(dir),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.ensure_extra_write_dir(dir),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.ensure_extra_write_dir(dir),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => {
+                let _ = dir;
+                Ok(false)
+            }
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn allow_worker(&self, worker: &Path) -> std::io::Result<()> {
         let PlatformBackend::Windows(b) = &self.backend;

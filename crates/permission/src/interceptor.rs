@@ -8,7 +8,7 @@ use corin::core::{
 };
 use elfin_ir::{
     APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY,
-    PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
+    PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY, WEB_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -16,24 +16,33 @@ use std::sync::Arc;
 /// `permission@1::evaluate` and verified+consumed by [`PermissionCallInterceptor`].
 pub const PERMISSION_TOKEN_META_KEY: &str = "permission_token";
 
-/// Build the default Tier-aware L1 [`MethodAllowList`] for an `elfin` host `App`.
-///
-/// Default-deny for all plugin-to-plugin calls while allowing surviving root host contexts:
-/// - `elfin-engine` → `provider@1`, `tools@1`, `session@1`, `context@1`, `permission@1`, `approval@1`
-/// - `elfin-context` → `provider@1::complete`, `session@1::put_artifact`
-/// - `elfin-tools` / `elfin-composite-tools` / `elfin-tools-remote` → `session@1::read_artifact`
-/// - `elfin-permission` → `approval@1`, `provider@1::complete`
-/// - `elfin-cli` → `engine@1`, `provider@1::list_models`,
-///   `permission@1::{get_mode, set_mode, cycle_mode, list_rules, grant_rule, clear_session_rules, audit_status}`
-///   (never `tools@1::execute`)
-pub fn build_default_method_allow_list() -> MethodAllowList {
+pub const FRONTEND_PERMISSION_METHODS: [&str; 7] = [
+    "get_mode",
+    "set_mode",
+    "cycle_mode",
+    "list_rules",
+    "grant_rule",
+    "clear_session_rules",
+    "audit_status",
+];
+
+/// Common product grants. Host adds the evaluator identity in its own layer.
+pub fn build_core_method_allow_list() -> MethodAllowList {
     MethodAllowList::new()
         .allow_plugin_service("elfin-engine", PROVIDER_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", TOOLS_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", SESSION_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", CONTEXT_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", PERMISSION_SERVICE_KEY)
-        .allow_plugin_service("elfin-engine", APPROVAL_SERVICE_KEY)
+        .allow_plugin_method("elfin-engine", APPROVAL_SERVICE_KEY, "decide")
+        .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
+        .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
+        .allow_plugin_method("elfin-cli", WEB_SERVICE_KEY, "capabilities")
+        .allow_plugin_methods(
+            "elfin-cli",
+            PERMISSION_SERVICE_KEY,
+            FRONTEND_PERMISSION_METHODS,
+        )
         .allow_plugin_method("elfin-context", PROVIDER_SERVICE_KEY, "complete")
         .allow_plugin_method("elfin-context", SESSION_SERVICE_KEY, "put_artifact")
         .allow_plugin_method("elfin-tools", SESSION_SERVICE_KEY, "read_artifact")
@@ -42,24 +51,18 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
             SESSION_SERVICE_KEY,
             "read_artifact",
         )
+        .allow_plugin_service("elfin-composite-tools", WEB_SERVICE_KEY)
         .allow_plugin_method("elfin-tools-remote", SESSION_SERVICE_KEY, "read_artifact")
-        .allow_plugin_service("elfin-permission", APPROVAL_SERVICE_KEY)
+        .allow_plugin_method("elfin-permission", APPROVAL_SERVICE_KEY, "decide")
         .allow_plugin_method("elfin-permission", PROVIDER_SERVICE_KEY, "complete")
-        .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
-        .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
-        .allow_plugin_methods(
-            "elfin-cli",
-            PERMISSION_SERVICE_KEY,
-            [
-                "get_mode",
-                "set_mode",
-                "cycle_mode",
-                "list_rules",
-                "grant_rule",
-                "clear_session_rules",
-                "audit_status",
-            ],
-        )
+}
+
+/// Compatibility policy for embedded callers using stateful approval@1.
+/// Product frontends should use `elfin_host::build_default_method_allow_list`.
+pub fn build_default_method_allow_list() -> MethodAllowList {
+    build_core_method_allow_list()
+        .allow_plugin_service("elfin-engine", APPROVAL_SERVICE_KEY)
+        .allow_plugin_service("elfin-permission", APPROVAL_SERVICE_KEY)
 }
 
 /// Host-mounted L2 [`CallInterceptor`] enforcing non-bypassable Hard Deny and single-use

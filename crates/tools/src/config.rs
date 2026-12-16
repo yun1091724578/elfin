@@ -53,13 +53,45 @@ pub fn default_shell_env_allowlist() -> Vec<String> {
         "COLORTERM",
         "NO_COLOR",
         "RUST_BACKTRACE",
+        "RUST_LOG",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_TARGET_DIR",
+        "CORIN_CACHE_BASE",
+        "RUSTFLAGS",
+        "NODE_PATH",
+        "NPM_CONFIG_CACHE",
+        "PNPM_HOME",
+        "NVM_HOME",
+        "NVM_SYMLINK",
+        "NVM_DIR",
+        "FNM_DIR",
+        "VOLTA_HOME",
+        "NODE_NO_WARNINGS",
+        "GOPATH",
+        "GOMODCACHE",
+        "GOROOT",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "UV_CACHE_DIR",
+        "PIP_CACHE_DIR",
+        "PYTHONUTF8",
+        "PYENV_ROOT",
+        "JAVA_HOME",
+        "DOTNET_ROOT",
+        "VCPKG_ROOT",
+        "MSYS",
+        "MINGW_PREFIX",
+        "CC",
+        "CXX",
     ]
     .into_iter()
     .map(String::from)
     .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolsPluginConfig {
     /// Root directory of workspace path confinement (explicitly required; fails closed if unset).
@@ -69,6 +101,14 @@ pub struct ToolsPluginConfig {
     /// `search_files` (never writable, deletable, or usable as `shell` `cwd`).
     #[serde(default)]
     pub extra_read_roots: Vec<String>,
+    /// Additional writable directories accessible to file tools and `shell` `cwd` (e.g. build
+    /// caches like `E:\corin-cache` or trusted sibling repositories).
+    #[serde(default)]
+    pub extra_write_roots: Vec<String>,
+    /// When `true` (Full Access mode), allows non-sensitive host paths outside `workspace_root`
+    /// in file tools and `shell` `cwd`, and forwards non-secret proxy env vars.
+    #[serde(default)]
+    pub host_full_access: bool,
     /// Additional sensitive-path glob/prefix rules denied by [`crate::WorkspaceSandbox`] and
     /// `search_files` alongside built-in sensitive paths (`.env`, `.git`, `.ssh`, `.aws`, `.gnupg`, `.netrc`).
     #[serde(default)]
@@ -130,6 +170,8 @@ impl Default for ToolsPluginConfig {
         Self {
             workspace_root: None,
             extra_read_roots: Vec::new(),
+            extra_write_roots: Vec::new(),
+            host_full_access: false,
             extra_deny_paths: Vec::new(),
             enable_shell: false,
             commit_base: None,
@@ -164,6 +206,16 @@ impl ToolsPluginConfig {
 
     pub fn with_extra_read_roots(mut self, roots: Vec<String>) -> Self {
         self.extra_read_roots = roots;
+        self
+    }
+
+    pub fn with_extra_write_roots(mut self, roots: Vec<String>) -> Self {
+        self.extra_write_roots = roots;
+        self
+    }
+
+    pub fn with_host_full_access(mut self, enabled: bool) -> Self {
+        self.host_full_access = enabled;
         self
     }
 
@@ -256,6 +308,24 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
             ));
         }
     }
+    if cfg.extra_write_roots.len() > crate::sandbox::MAX_EXTRA_READ_ROOTS {
+        issues.push(format!(
+            "extra_write_roots has {} entries, exceeding maximum of {}",
+            cfg.extra_write_roots.len(),
+            crate::sandbox::MAX_EXTRA_READ_ROOTS
+        ));
+    }
+    for extra in &cfg.extra_write_roots {
+        if extra.trim().is_empty() {
+            issues.push("extra_write_roots entries must be non-empty".to_string());
+        } else if extra.contains('\0') {
+            issues.push("extra_write_roots entries must not contain NUL bytes".to_string());
+        } else if !PathBuf::from(extra).is_dir() {
+            issues.push(format!(
+                "extra_write_root `{extra}` does not exist or is not a directory"
+            ));
+        }
+    }
     if cfg.max_file_bytes < 1024 {
         issues.push("max_file_bytes must be >= 1024".to_string());
     }
@@ -303,6 +373,8 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
 /// [`crate::ToolsPlugin`] and out-of-process [`crate::RemoteToolsPlugin`].
 pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
     "enable_shell",
+    "enable_write",
+    "host_full_access",
     "default_shell_timeout_ms",
     "max_shell_timeout_ms",
     "max_read_lines",
@@ -318,6 +390,8 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
     serde_json::json!({
         "workspace_root": { "type": "string", "minLength": 1 },
         "extra_read_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "extra_write_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "host_full_access": { "type": "boolean" },
         "extra_deny_paths": { "type": "array", "items": { "type": "string" } },
         "enable_shell": { "type": "boolean" },
         "project_instructions": { "type": "boolean" },
@@ -347,45 +421,7 @@ pub(crate) fn apply_volatile_tools_config(
     cfg: &mut ToolsPluginConfig,
     values: &[(String, corin::core::Config)],
 ) -> corin::core::Result<()> {
-    for (path, val) in values {
-        match path.as_str() {
-            "enable_shell" => {
-                cfg.enable_shell = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile enable_shell: {e}"))?;
-            }
-            "default_shell_timeout_ms" => {
-                cfg.default_shell_timeout_ms = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile default_shell_timeout_ms: {e}"))?;
-            }
-            "max_shell_timeout_ms" => {
-                cfg.max_shell_timeout_ms = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile max_shell_timeout_ms: {e}"))?;
-            }
-            "max_read_lines" => {
-                cfg.max_read_lines = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile max_read_lines: {e}"))?;
-            }
-            "max_search_results" => {
-                cfg.max_search_results = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile max_search_results: {e}"))?;
-            }
-            "require_read_before_edit" => {
-                cfg.require_read_before_edit = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile require_read_before_edit: {e}"))?;
-            }
-            "respect_gitignore" => {
-                cfg.respect_gitignore = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile respect_gitignore: {e}"))?;
-            }
-            "shell_program" => {
-                cfg.shell_program = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid volatile shell_program: {e}"))?;
-            }
-            other => {
-                return Err(format!("unknown volatile config path `{other}`").into());
-            }
-        }
-    }
+    elfin_contracts::config::apply_volatile(cfg, values, TOOLS_VOLATILE_PATHS)?;
     Ok(())
 }
 

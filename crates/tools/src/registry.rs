@@ -30,6 +30,9 @@ pub struct ToolHandlerContext {
     pub run_id: Option<String>,
     pub timeout_ms: Option<u64>,
     pub sink: Option<Arc<StreamSink>>,
+    /// Host-authorized single-use unconfined execution permit for an explicitly escalated retry.
+    /// Never populated from LLM tool arguments.
+    pub one_shot_unconfined: bool,
 }
 
 impl ToolHandlerContext {

@@ -1,8 +1,11 @@
 use corin::core::{App, CallOptions, CancelToken, Config, ErrorPayload, Plugin};
+use corin::core::{CallContext, StreamSink};
+use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_engine::{
     AgentEvent, ApprovalMode, EnginePlugin, EnginePluginConfig, Message, RunRequest, RunStatus,
     UserContent, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
 };
+use elfin_ir::ToolExecutionRequest;
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::{
     RemoteToolsPlugin, ToolExecutionOutput, ToolsPlugin, ToolsPluginConfig, ToolsService,
@@ -298,6 +301,158 @@ async fn p0_tools_execute_preserves_completed_result_when_cancelled_during_grace
     }
 
     app.close().await;
+}
+
+// Pause a real built-in edit between the filesystem commit and delivery of
+// its result. No sleeps or assumptions about when ToolCallStarted is read.
+struct HeldFileResult {
+    service: ToolsService,
+    committed: Arc<Notify>,
+    acknowledge: bool,
+}
+
+#[corin::service_impl]
+impl ToolsContract for HeldFileResult {
+    async fn release_session(
+        &self,
+        ctx: CallContext,
+        session_id: String,
+    ) -> Result<(), ErrorPayload> {
+        ToolsContract::release_session(&self.service, ctx, session_id).await
+    }
+
+    async fn list(&self, ctx: CallContext) -> Result<Vec<elfin_ir::ToolSpec>, ErrorPayload> {
+        ToolsContract::list(&self.service, ctx).await
+    }
+
+    async fn execute(
+        &self,
+        ctx: CallContext,
+        req: ToolExecutionRequest,
+    ) -> Result<ToolExecutionOutput, ErrorPayload> {
+        let cancelled = ctx.cancel().clone();
+        let result = ToolsContract::execute(&self.service, ctx, req).await?;
+        assert!(
+            !result.is_error,
+            "edit failed before cancellation: {result:?}"
+        );
+        self.committed.notify_one();
+        cancelled.cancelled().await;
+        if !self.acknowledge {
+            return std::future::pending().await;
+        }
+        Ok(result)
+    }
+
+    async fn execute_stream(
+        &self,
+        ctx: CallContext,
+        req: ToolExecutionRequest,
+        sink: StreamSink,
+    ) -> Result<(), ErrorPayload> {
+        let output = self.execute(ctx, req).await?;
+        let frame = serde_json::to_value(elfin_ir::ToolStreamFrame::Final { output }).unwrap();
+        let _ = sink.send(frame).await;
+        sink.close();
+        Ok(())
+    }
+}
+
+async fn cancel_committed_edit(acknowledge: bool) -> elfin_engine::ToolResultMessage {
+    let ws = TempWorkspace::new("commit_ack");
+    let app = App::new();
+    let committed = Arc::new(Notify::new());
+    let delegate = Arc::new(HeldFileResult {
+        service: ToolsService::new(ToolsPluginConfig {
+            workspace_root: Some(ws.path_str()),
+            ..Default::default()
+        })
+        .unwrap(),
+        committed: committed.clone(),
+        acknowledge,
+    });
+    app.plugin(
+        Arc::new(elfin_tools::CompositeToolsPlugin::new(vec![
+            ToolsContractService::adapter(delegate),
+        ])),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let tape = openai_tool_calls_tape(&[(
+        "held",
+        "edit_file",
+        &json!({"path":"held.txt","create_if_missing":true,"new_text":"committed"}).to_string(),
+    )]);
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![tape]),
+        ))),
+        provider_cfg(),
+    )
+    .await
+    .unwrap();
+    let plugin = Arc::new(EnginePlugin::new());
+    app.plugin(
+        plugin.clone(),
+        json!({
+            "cancel_grace_ms": if acknowledge { 1000 } else { 50 },
+            "approval_mode": "allow_all"
+        }),
+    )
+    .await
+    .unwrap();
+    let engine = plugin.service().unwrap();
+    let mut stream = engine
+        .run_stream(RunRequest::user_text("ack", "edit"), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), committed.notified())
+        .await
+        .expect("edit must commit");
+    assert_eq!(
+        std::fs::read(ws.path().join("held.txt")).unwrap(),
+        b"committed"
+    );
+    engine.cancel("ack").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        while stream.next().await.is_some() {}
+        stream.result().await.unwrap()
+    })
+    .await
+    .expect("cancel_grace must bound the wait for an acknowledgement");
+    assert_eq!(result.status, RunStatus::Cancelled);
+    let snap = engine.get_session("ack").await.unwrap();
+    let results: Vec<_> = snap
+        .messages
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == "held" => Some(tr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1, "exactly one terminal result per call");
+    app.close().await;
+    results.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn cancelled_run_keeps_the_real_edit_result_delivered_during_grace() {
+    let tr = cancel_committed_edit(true).await;
+    assert!(!tr.is_error, "{}", tool_result_text(&tr));
+    assert_eq!(
+        tool_result_text(&tr),
+        "[created: held.txt (9 bytes, 1 lines)]"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_without_acknowledgement_stays_unknown_even_if_the_file_exists() {
+    let tr = cancel_committed_edit(false).await;
+    assert!(
+        tr.is_error && tool_result_text(&tr).starts_with(elfin_engine::TOOL_OUTCOME_UNKNOWN_PREFIX),
+        "{tr:?}"
+    );
 }
 
 #[tokio::test]

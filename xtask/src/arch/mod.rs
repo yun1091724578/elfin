@@ -5,7 +5,7 @@
 //! 2. Module boundary AST guard (`syn`): `crates/provider/src/adapters/*` must never reference
 //!    `crate::service` or `crate::plugin`.
 //! 3. Production task/thread spawn inventory (`syn`) with liveness-pinned allowlist.
-//! 4. `Cargo.lock` Windows-GNU hygiene guard (rejects `windows-sys >= 0.61`).
+//! 4. `Cargo.lock` Windows GNU compatibility guard for raw-dylib imports.
 //! 5. `rust-toolchain.toml` exact patch pin + GitHub Actions 40-char SHA pins + explicit
 //!    `permissions:` + liveness-pinned write allowlist + CI egress guard enforcement.
 //!
@@ -100,6 +100,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-permission",
             "elfin-provider",
             "elfin-tools",
+            "elfin-web",
             "elfin-session",
             "elfin-engine",
             "elfin-cli",
@@ -117,6 +118,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-permission",
             "elfin-provider",
             "elfin-tools",
+            "elfin-web",
             "elfin-session",
             "elfin-engine",
             "elfin-cli",
@@ -133,6 +135,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-context",
             "elfin-provider",
             "elfin-tools",
+            "elfin-web",
             "elfin-session",
             "elfin-engine",
             "elfin-cli",
@@ -150,6 +153,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-permission",
             "elfin-engine",
             "elfin-tools",
+            "elfin-web",
             "elfin-session",
             "elfin-cli",
         ],
@@ -165,8 +169,27 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-context",
             "elfin-permission",
             "elfin-provider",
+            "elfin-web",
             "elfin-engine",
             "elfin-session",
+            "elfin-cli",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
+        name: "elfin-web",
+        dir_name: "web",
+        crate_ident: "elfin_web",
+        tier: 1,
+        allowed_deps_only: None,
+        forbidden_deps: &[
+            "elfin-context",
+            "elfin-permission",
+            "elfin-provider",
+            "elfin-tools",
+            "elfin-session",
+            "elfin-engine",
+            "elfin-sandbox",
             "elfin-cli",
         ],
         forbidden_tokio_features: &["full"],
@@ -182,6 +205,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-permission",
             "elfin-provider",
             "elfin-tools",
+            "elfin-web",
             "elfin-engine",
             "elfin-cli",
         ],
@@ -198,6 +222,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-permission",
             "elfin-provider",
             "elfin-tools",
+            "elfin-web",
             "elfin-session",
             "elfin-cli",
             "elfin-sandbox",
@@ -215,6 +240,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-cli",
             "elfin-eval",
             "elfin-provider",
+            "elfin-web",
             "elfin-session",
             "elfin-permission",
             "elfin-context",

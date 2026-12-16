@@ -1,14 +1,11 @@
-use crate::config::{
-    validate_config, EnginePluginConfig, SessionBackendMode, PROVIDER_SERVICE_KEY,
-};
+use crate::config::{validate_config, EnginePluginConfig, PROVIDER_SERVICE_KEY};
 use crate::policy::{
     resolve_context_policy, ContextPolicy, CorinEventObserver, EnginePolicies, RunObserver,
     ToolPolicy, CONTEXT_SERVICE_KEY,
 };
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
-    AtomicRunIdGenerator, Clock, CorinSessionStore, InMemorySessionStore, RunIdGenerator,
-    SessionStore, SystemClock, SESSION_SERVICE_KEY,
+    AtomicRunIdGenerator, Clock, RunIdGenerator, SessionStore, SystemClock, SESSION_SERVICE_KEY,
 };
 use crate::tools::TOOLS_SERVICE_KEY;
 use corin::core::{BoxFuture, Config, Ctx, Inject, Plugin, ValidationError};
@@ -19,12 +16,13 @@ use std::sync::Arc;
 /// Corin T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
 /// - Statically declares `"provider@1"` as a required dependency (`Plugin::inject`) and
-///   `["tools@1", "session@1", "approval@1", "context@1"]` as optional dependencies (`Plugin::optional_inject`) so pre-mount capability reviews
+///   tools, session, approval (including rule ownership), permission and context as optional
+///   dependencies (`Plugin::optional_inject`) so pre-mount capability reviews
 ///   (`Capabilities` / `inspect` / `loader.report` / `MethodAllowList`) see the complete dependency
 ///   surface before `apply()` runs, while allowing pure-chat activation when `"tools@1"` is absent.
 /// - Note on Corin lifecycle: because `"provider@1"` is a required dependency, unloading or
 ///   re-mounting `provider@1` restarts this plugin fiber and clears the default per-mount
-///   [`InMemorySessionStore`]. Hosts that want sessions to survive plugin reloads may pass an
+///   [`crate::InMemorySessionStore`]. Hosts that want sessions to survive plugin reloads may pass an
 ///   externally owned store via [`EnginePlugin::with_session_store`].
 pub struct EnginePlugin {
     session_store: Option<Arc<dyn SessionStore>>,
@@ -127,6 +125,22 @@ impl EnginePlugin {
     }
 }
 
+const VOLATILE_PATHS: &[&str] = &[
+    "default_budget.max_cost_usd",
+    "default_budget.max_turns",
+    "default_budget.max_tool_calls",
+    "default_budget.max_wall_time_ms",
+    "default_system_prompt",
+    "default_tool_timeout_ms",
+    "enable_convergence_notices",
+    "enable_soft_budget_notices",
+    "max_parallel_tools",
+    "read_only_mode",
+    "soft_budget_final_pct",
+    "soft_budget_warn_pct",
+    "store_timeout_ms",
+];
+
 impl Plugin for EnginePlugin {
     fn name(&self) -> &str {
         "elfin-engine"
@@ -145,6 +159,7 @@ impl Plugin for EnginePlugin {
             TOOLS_SERVICE_KEY.to_string(),
             SESSION_SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
+            elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             PERMISSION_SERVICE_KEY.to_string(),
             CONTEXT_SERVICE_KEY.to_string(),
         ]
@@ -205,21 +220,10 @@ impl Plugin for EnginePlugin {
     }
 
     fn volatile_paths(&self) -> Vec<String> {
-        vec![
-            "default_budget.max_cost_usd".to_string(),
-            "default_budget.max_turns".to_string(),
-            "default_budget.max_tool_calls".to_string(),
-            "default_budget.max_wall_time_ms".to_string(),
-            "default_system_prompt".to_string(),
-            "default_tool_timeout_ms".to_string(),
-            "enable_convergence_notices".to_string(),
-            "enable_soft_budget_notices".to_string(),
-            "max_parallel_tools".to_string(),
-            "read_only_mode".to_string(),
-            "soft_budget_final_pct".to_string(),
-            "soft_budget_warn_pct".to_string(),
-            "store_timeout_ms".to_string(),
-        ]
+        VOLATILE_PATHS
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect()
     }
 
     fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
@@ -227,133 +231,22 @@ impl Plugin for EnginePlugin {
             .service()
             .ok_or_else(|| -> corin::core::Error { "elfin-engine is not mounted".into() })?;
         svc.update_config(|cfg| {
-            for (path, val) in values {
-                match path.as_str() {
-                    "default_budget.max_turns" => {
-                        cfg.default_budget.max_turns = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile default_budget.max_turns: {e}"
-                                ))
-                            })?;
-                    }
-                    "default_budget.max_tool_calls" => {
-                        cfg.default_budget.max_tool_calls = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile default_budget.max_tool_calls: {e}"
-                                ))
-                            })?;
-                    }
-                    "default_budget.max_wall_time_ms" => {
-                        cfg.default_budget.max_wall_time_ms = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                            crate::error::EngineError::config(format!(
-                                "invalid volatile default_budget.max_wall_time_ms: {e}"
-                            ))
-                        })?;
-                    }
-                    "default_budget.max_cost_usd" => {
-                        cfg.default_budget.max_cost_usd = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile default_budget.max_cost_usd: {e}"
-                                ))
-                            })?;
-                    }
-                    "default_system_prompt" => {
-                        cfg.default_system_prompt =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile default_system_prompt: {e}"
-                                ))
-                            })?;
-                    }
-                    "default_tool_timeout_ms" => {
-                        cfg.default_tool_timeout_ms =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile default_tool_timeout_ms: {e}"
-                                ))
-                            })?;
-                    }
-                    "enable_soft_budget_notices" => {
-                        cfg.enable_soft_budget_notices = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile enable_soft_budget_notices: {e}"
-                                ))
-                            })?;
-                    }
-                    "enable_convergence_notices" => {
-                        cfg.enable_convergence_notices = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile enable_convergence_notices: {e}"
-                                ))
-                            })?;
-                    }
-                    "soft_budget_warn_pct" => {
-                        cfg.soft_budget_warn_pct =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile soft_budget_warn_pct: {e}"
-                                ))
-                            })?;
-                    }
-                    "soft_budget_final_pct" => {
-                        cfg.soft_budget_final_pct =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile soft_budget_final_pct: {e}"
-                                ))
-                            })?;
-                    }
-                    "max_parallel_tools" => {
-                        cfg.max_parallel_tools =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile max_parallel_tools: {e}"
-                                ))
-                            })?;
-                    }
-                    "read_only_mode" => {
-                        cfg.read_only_mode = serde_json::from_value(val.clone()).map_err(|e| {
-                            crate::error::EngineError::config(format!(
-                                "invalid volatile read_only_mode: {e}"
-                            ))
-                        })?;
-                    }
-                    "store_timeout_ms" => {
-                        cfg.store_timeout_ms =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                crate::error::EngineError::config(format!(
-                                    "invalid volatile store_timeout_ms: {e}"
-                                ))
-                            })?;
-                    }
-                    other => {
-                        return Err(crate::error::EngineError::config(format!(
-                            "unknown volatile config path `{other}`"
-                        )));
-                    }
-                }
-            }
-            Ok(())
+            elfin_contracts::config::apply_volatile(cfg, values, VOLATILE_PATHS)
+                .map_err(crate::error::EngineError::config)
         })
-        .map_err(|e| -> corin::core::Error { e.to_string().into() })
+        .map_err(|e| -> corin::core::Error { Box::new(e) })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
         if raw.is_null() {
-            return Ok(raw);
+            return elfin_contracts::config::resolved(&EnginePluginConfig::default());
         }
         let parsed: EnginePluginConfig =
             serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
                 issues: vec![format!("config schema error: {e}")],
             })?;
         validate_config(&parsed).map_err(|issues| ValidationError { issues })?;
-        Ok(raw)
+        elfin_contracts::config::resolved(&parsed)
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
@@ -394,34 +287,9 @@ impl Plugin for EnginePlugin {
                     .observers
                     .insert(0, Arc::new(CorinEventObserver::default()));
             }
-            let store: Arc<dyn SessionStore> = if let Some(ext) = external_store {
-                ext
-            } else {
-                let effective_mode = if parsed.require_session_service {
-                    SessionBackendMode::CorinService
-                } else {
-                    parsed.session_backend
-                };
-                match effective_mode {
-                    SessionBackendMode::Memory => Arc::new(InMemorySessionStore::new()),
-                    SessionBackendMode::CorinService => {
-                        if ctx.get(SESSION_SERVICE_KEY).is_some() {
-                            Arc::new(CorinSessionStore::new(ctx.clone()))
-                        } else {
-                            return Err(
-                                "session_backend=corin_service (or require_session_service=true), but Corin `session@1` service is not mounted (fail-closed)"
-                                    .into(),
-                            );
-                        }
-                    }
-                    SessionBackendMode::Auto => {
-                        if ctx.get(SESSION_SERVICE_KEY).is_some() {
-                            Arc::new(CorinSessionStore::new(ctx.clone()))
-                        } else {
-                            Arc::new(InMemorySessionStore::new())
-                        }
-                    }
-                }
+            let store = match external_store {
+                Some(store) => store,
+                None => crate::session::resolve_session_store(&ctx, &parsed)?,
             };
             let mut engine = EngineService::with_dependencies_and_policies(
                 &ctx, parsed, store, clock, run_id_gen, policies,

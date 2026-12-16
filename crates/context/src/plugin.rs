@@ -42,6 +42,19 @@ impl ContextPlugin {
     }
 }
 
+const VOLATILE_PATHS: &[&str] = &[
+    "auto_summarize",
+    "folded_result_min_bytes",
+    "hard_compact_tokens",
+    "keep_recent_messages",
+    "keep_recent_tool_results",
+    "max_overflow_retries",
+    "max_summary_tokens",
+    "soft_prune_tokens",
+    "summary_model_alias",
+    "summary_prompt",
+];
+
 impl Plugin for ContextPlugin {
     fn name(&self) -> &str {
         "elfin-context"
@@ -87,18 +100,10 @@ impl Plugin for ContextPlugin {
     }
 
     fn volatile_paths(&self) -> Vec<String> {
-        vec![
-            "auto_summarize".to_string(),
-            "folded_result_min_bytes".to_string(),
-            "hard_compact_tokens".to_string(),
-            "keep_recent_messages".to_string(),
-            "keep_recent_tool_results".to_string(),
-            "max_overflow_retries".to_string(),
-            "max_summary_tokens".to_string(),
-            "soft_prune_tokens".to_string(),
-            "summary_model_alias".to_string(),
-            "summary_prompt".to_string(),
-        ]
+        VOLATILE_PATHS
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect()
     }
 
     fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
@@ -106,104 +111,22 @@ impl Plugin for ContextPlugin {
             "elfin-context plugin is not mounted".into()
         })?;
         svc.update_config(|cfg| {
-            for (path, val) in values {
-                match path.as_str() {
-                    "auto_summarize" => {
-                        cfg.auto_summarize = serde_json::from_value(val.clone()).map_err(|e| {
-                            ContextError::config(format!("invalid volatile auto_summarize: {e}"))
-                        })?;
-                    }
-                    "folded_result_min_bytes" => {
-                        cfg.folded_result_min_bytes =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile folded_result_min_bytes: {e}"
-                                ))
-                            })?;
-                    }
-                    "hard_compact_tokens" => {
-                        cfg.hard_compact_tokens =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile hard_compact_tokens: {e}"
-                                ))
-                            })?;
-                    }
-                    "keep_recent_messages" => {
-                        cfg.keep_recent_messages =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile keep_recent_messages: {e}"
-                                ))
-                            })?;
-                    }
-                    "keep_recent_tool_results" => {
-                        cfg.keep_recent_tool_results = serde_json::from_value(val.clone())
-                            .map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile keep_recent_tool_results: {e}"
-                                ))
-                            })?;
-                    }
-                    "max_overflow_retries" => {
-                        cfg.max_overflow_retries =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile max_overflow_retries: {e}"
-                                ))
-                            })?;
-                    }
-                    "max_summary_tokens" => {
-                        cfg.max_summary_tokens =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile max_summary_tokens: {e}"
-                                ))
-                            })?;
-                    }
-                    "soft_prune_tokens" => {
-                        cfg.soft_prune_tokens =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile soft_prune_tokens: {e}"
-                                ))
-                            })?;
-                    }
-                    "summary_model_alias" => {
-                        cfg.summary_model_alias =
-                            serde_json::from_value(val.clone()).map_err(|e| {
-                                ContextError::config(format!(
-                                    "invalid volatile summary_model_alias: {e}"
-                                ))
-                            })?;
-                    }
-                    "summary_prompt" => {
-                        cfg.summary_prompt = serde_json::from_value(val.clone()).map_err(|e| {
-                            ContextError::config(format!("invalid volatile summary_prompt: {e}"))
-                        })?;
-                    }
-                    other => {
-                        return Err(ContextError::config(format!(
-                            "unknown volatile config path `{other}`"
-                        )));
-                    }
-                }
-            }
-            Ok(())
+            elfin_contracts::config::apply_volatile(cfg, values, VOLATILE_PATHS)
+                .map_err(ContextError::config)
         })
-        .map_err(|e| -> corin::core::Error { e.to_string().into() })
+        .map_err(|e| -> corin::core::Error { Box::new(e) })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
         if raw.is_null() {
-            return Ok(raw);
+            return elfin_contracts::config::resolved(&ContextPluginConfig::default());
         }
         let parsed: ContextPluginConfig =
             serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
                 issues: vec![format!("config schema error: {e}")],
             })?;
         validate_config(&parsed).map_err(|issues| ValidationError { issues })?;
-        Ok(raw)
+        elfin_contracts::config::resolved(&parsed)
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {

@@ -5,15 +5,20 @@ use super::{
     policy::{is_reparse_or_symlink, is_sensitive_or_home_secret, ToolchainDiscovery},
     windows_acl::{self, TOOLCHAIN_RX_MASK},
 };
+use corin::core::sync::Mutex as SyncMutex;
 use elfin_fs::{strip_verbatim_prefix, user_home_dir};
 use elfin_ir::SensitivePathPolicy;
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
 use std::{io, process::Command, sync::OnceLock};
 use windows_sys::Win32::Security::PSID;
+
+#[path = "windows_rust.rs"]
+mod rust;
 
 const MAX_RUNTIME_ENTRIES: usize = 1024;
 const MAX_BYTES: u64 = 96 * 1024 * 1024;
@@ -192,6 +197,16 @@ impl Drop for Snapshot {
     }
 }
 
+/// Independently lazy, per-target runtime snapshots so invoking `git` never copies Python stdlibs
+/// and invoking one `python.exe` stages only that single Python installation.
+#[derive(Debug, Default)]
+pub(super) struct RuntimeSnapshots {
+    git: OnceLock<Option<Snapshot>>,
+    rust: OnceLock<Option<Snapshot>>,
+    worker: OnceLock<Option<Snapshot>>,
+    python: SyncMutex<BTreeMap<PathBuf, Option<Snapshot>>>,
+}
+
 // Git for Windows ships a cmd/ launcher. Its sibling native program and
 // DLLs can have bundled hardlinks. Account for *every* link by file identity
 // before reading. Never follow arbitrary installed executables or DLL names.
@@ -283,7 +298,18 @@ fn copy_module(
     policy: &SensitivePathPolicy,
     remaining: &mut u64,
 ) -> io::Result<()> {
-    use std::io::{Read, Write};
+    copy_bounded(from, to, root, policy, remaining, MAX_FILE)
+}
+
+fn copy_bounded(
+    from: &Path,
+    to: &Path,
+    root: &Path,
+    policy: &SensitivePathPolicy,
+    remaining: &mut u64,
+    max_file: u64,
+) -> io::Result<()> {
+    use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let file = fs::OpenOptions::new()
@@ -296,21 +322,19 @@ fn copy_module(
         || !bundled_links(&file, from, root, policy)
         || !windows_acl::same_file_path(&file, from, root)
         || is_sensitive_or_home_secret(from, None, policy)
-        || info.len() > MAX_FILE.min(*remaining)
+        || info.len() > max_file.min(*remaining)
     {
         return Err(io::Error::other("runtime component rejected"));
     }
-    let mut bytes = Vec::with_capacity(info.len() as usize);
-    file.take(info.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != info.len() {
-        return Err(io::Error::other("runtime component changed"));
-    }
-    *remaining -= info.len();
     let mut dst = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(to)?;
-    dst.write_all(&bytes)
+    if io::copy(&mut file.take(info.len() + 1), &mut dst)? != info.len() {
+        return Err(io::Error::other("runtime component changed"));
+    }
+    *remaining -= info.len();
+    Ok(())
 }
 
 pub(super) struct Runtime<'a> {
@@ -320,7 +344,8 @@ pub(super) struct Runtime<'a> {
     pub(super) roots: &'a [PathBuf],
     pub(super) deny: &'a [String],
     pub(super) worker: &'a OnceLock<PathBuf>,
-    pub(super) snapshots: &'a OnceLock<Option<Snapshot>>,
+    pub(super) stage_shell_runtimes: bool,
+    pub(super) snapshots: &'a RuntimeSnapshots,
     pub(super) temp: &'a Path,
 }
 
@@ -352,18 +377,7 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    fn stage(&self) -> io::Result<Option<Snapshot>> {
-        let roots = roots(self.workspace, self.roots, self.deny, self.policy);
-        let git = self.roots.iter().find(|p| {
-            git_shim(p)
-                && !self.workspace.starts_with(p)
-                && p.parent().is_some_and(|parent| {
-                    parent != self.workspace && !parent.starts_with(self.workspace)
-                })
-        });
-        if roots.is_empty() && self.worker.get().is_none() && git.is_none() {
-            return Ok(None);
-        }
+    fn create_snapshot_dir(&self) -> io::Result<Option<Snapshot>> {
         let base = self
             .temp
             .parent()
@@ -376,60 +390,13 @@ impl Runtime<'_> {
             "elfin-rt-win",
             windows_acl::random_hex_128,
         )?;
-        let mut snap = Snapshot {
+        Ok(Some(Snapshot {
             root: strip_verbatim_prefix(&root),
             aliases: Vec::new(),
-        };
-        let mut count = 0;
-        let mut remaining = MAX_BYTES;
-        if let Some(cmd) = git {
-            if stage_git(cmd, &mut snap, self.policy, &mut remaining).is_err() {
-                let dir = snap.root.join("git");
-                if dir.exists() {
-                    fs::remove_dir_all(dir)?;
-                }
-            }
-        }
-        for (idx, src) in roots.iter().take(8).enumerate() {
-            let mut files = bootstrap(src, self.policy);
-            if files.is_empty() {
-                continue;
-            }
-            files.extend(stdlib(src, self.policy));
-            if count + files.len() > MAX_RUNTIME_ENTRIES {
-                break;
-            }
-            count += files.len();
-            let dest = snap.root.join(idx.to_string());
-            fs::create_dir(&dest)?;
-            let mut ok = true;
-            for file in files {
-                let rel = file.strip_prefix(src).map_err(io::Error::other)?;
-                let target = dest.join(rel);
-                if file.is_dir() {
-                    fs::create_dir(&target)?;
-                    continue;
-                }
-                if copy_module(&file, &target, src, self.policy, &mut remaining).is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                snap.aliases
-                    .push((src.join("python.exe"), dest.join("python.exe")));
-            } else {
-                fs::remove_dir_all(&dest)?;
-            }
-        }
-        if let Some(worker) = self.worker.get() {
-            // Even a file-only grant can refresh unrelated inherited ACEs.
-            // Launch an immutable copy of the selected tool, never its siblings.
-            let dst = snap.root.join(elfin_tools::WORKER_BINARY_NAME);
-            fs::copy(worker, &dst)?;
-        } else if snap.aliases.is_empty() {
-            return Ok(None);
-        }
+        }))
+    }
+
+    fn finalize_snapshot(&self, snap: Snapshot) -> io::Result<Option<Snapshot>> {
         // Grant only after successful assembly. The installation is never a target.
         ensure_allow_ace(
             &snap.root,
@@ -438,6 +405,130 @@ impl Runtime<'_> {
             windows_acl::DIR_INHERIT_FLAGS,
         )?;
         Ok(Some(snap))
+    }
+
+    fn stage_git_only(&self) -> io::Result<Option<Snapshot>> {
+        let Some(cmd) = self.roots.iter().find(|p| {
+            git_shim(p)
+                && !self.workspace.starts_with(p)
+                && p.parent().is_some_and(|parent| {
+                    parent != self.workspace && !parent.starts_with(self.workspace)
+                })
+        }) else {
+            return Ok(None);
+        };
+        let Some(mut snap) = self.create_snapshot_dir()? else {
+            return Ok(None);
+        };
+        let mut remaining = MAX_BYTES;
+        stage_git(cmd, &mut snap, self.policy, &mut remaining)?;
+        if snap.aliases.is_empty() {
+            return Ok(None);
+        }
+        self.finalize_snapshot(snap)
+    }
+
+    fn stage_python_root(&self, src: &Path) -> io::Result<Option<Snapshot>> {
+        let mut files = bootstrap(src, self.policy);
+        if files.is_empty() {
+            return Ok(None);
+        }
+        files.extend(stdlib(src, self.policy));
+        if files.len() > MAX_RUNTIME_ENTRIES {
+            return Ok(None);
+        }
+        let Some(mut snap) = self.create_snapshot_dir()? else {
+            return Ok(None);
+        };
+        let dest = snap.root.join("py");
+        fs::create_dir(&dest)?;
+        let mut remaining = MAX_BYTES;
+        for file in files {
+            let rel = file.strip_prefix(src).map_err(io::Error::other)?;
+            let target = dest.join(rel);
+            if file.is_dir() {
+                fs::create_dir(&target)?;
+                continue;
+            }
+            copy_module(&file, &target, src, self.policy, &mut remaining)?;
+        }
+        snap.aliases
+            .push((src.join("python.exe"), dest.join("python.exe")));
+        self.finalize_snapshot(snap)
+    }
+
+    fn stage_worker_only(&self) -> io::Result<Option<Snapshot>> {
+        let Some(worker) = self.worker.get() else {
+            return Ok(None);
+        };
+        let Some(snap) = self.create_snapshot_dir()? else {
+            return Ok(None);
+        };
+        // Even a file-only grant can refresh unrelated inherited ACEs.
+        // Launch an immutable copy of the selected tool, never its siblings.
+        let dst = snap.root.join(elfin_tools::WORKER_BINARY_NAME);
+        fs::copy(worker, &dst)?;
+        self.finalize_snapshot(snap)
+    }
+
+    fn git_aliases(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.snapshots
+            .git
+            .get_or_init(|| self.stage_git_only().ok().flatten())
+            .as_ref()
+            .map(|snap| snap.aliases.clone())
+            .unwrap_or_default()
+    }
+
+    fn python_aliases_for_root(&self, root: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let mut guard = self.snapshots.python.lock();
+        if let Some(existing) = guard.get(root) {
+            return existing
+                .as_ref()
+                .map(|snap| snap.aliases.clone())
+                .unwrap_or_default();
+        }
+        let staged = self.stage_python_root(root).ok().flatten();
+        let aliases = staged
+            .as_ref()
+            .map(|snap| snap.aliases.clone())
+            .unwrap_or_default();
+        guard.insert(root.to_path_buf(), staged);
+        aliases
+    }
+
+    fn select_python_root(
+        &self,
+        exe: &Path,
+        is_direct_python: bool,
+        env: &[(OsString, OsString)],
+    ) -> Option<PathBuf> {
+        let accepted = roots(self.workspace, self.roots, self.deny, self.policy);
+        if accepted.is_empty() {
+            return None;
+        }
+        if is_direct_python {
+            if let Some(parent) = exe.parent() {
+                if let Some(exact) = accepted
+                    .iter()
+                    .find(|root| super::policy::paths_equal(root, parent))
+                {
+                    return Some(exact.clone());
+                }
+            }
+            return None;
+        }
+        if let Some((_, path)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+            for entry in std::env::split_paths(path) {
+                if let Some(found) = accepted
+                    .iter()
+                    .find(|root| super::policy::paths_equal(root, &entry))
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        accepted.into_iter().next()
     }
 
     pub(super) fn prepare_runtime(
@@ -451,55 +542,114 @@ impl Runtime<'_> {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let worker = self
+        let is_worker = self
             .worker
             .get()
             .is_some_and(|p| super::policy::paths_equal(&exe, p));
-        if !worker
-            && !matches!(name.as_str(), "python.exe" | "git.exe")
-            && !(matches!(name.as_str(), "cmd.exe" | "powershell.exe" | "pwsh.exe")
-                && cmd.get_args().any(|a| {
-                    let line = a.to_string_lossy().to_ascii_lowercase();
-                    line.contains("python") || line.contains("git")
-                }))
-        {
-            return exe;
-        }
-        let Some(snap) = self.snapshots.get_or_init(|| self.stage().ok().flatten()) else {
+        let is_direct_python = name == "python.exe";
+        let is_direct_git = name == "git.exe";
+        let is_shell_wrapper = matches!(name.as_str(), "cmd.exe" | "powershell.exe" | "pwsh.exe");
+        let want_rust = if is_worker {
+            self.stage_shell_runtimes
+        } else {
+            rust::is_program(&name)
+                || (is_shell_wrapper
+                    && cmd.get_args().any(|arg| {
+                        let text = arg.to_string_lossy().to_ascii_lowercase();
+                        ["cargo", "rustc", "rustfmt", "rustdoc"]
+                            .iter()
+                            .any(|s| text.contains(s))
+                    }))
+        };
+        let (want_git, want_python) = if is_worker {
+            (self.stage_shell_runtimes, self.stage_shell_runtimes)
+        } else if is_direct_git {
+            (true, false)
+        } else if is_direct_python {
+            (false, true)
+        } else if is_shell_wrapper {
+            let mut g = false;
+            let mut p = false;
+            for arg in cmd.get_args() {
+                let line = arg.to_string_lossy().to_ascii_lowercase();
+                g |= line.contains("git");
+                p |= line.contains("python");
+            }
+            (g, p)
+        } else if want_rust {
+            (false, false)
+        } else {
             return exe;
         };
-        if worker {
-            if let Ok(data) = serde_json::to_string(&snap.aliases) {
-                env.push(("ELFIN_WORKER_RUNTIME_PATHS".into(), data.into()));
+
+        if !is_worker && !want_git && !want_python && !want_rust {
+            return exe;
+        }
+
+        let mut aliases = Vec::new();
+        if want_rust {
+            aliases.extend(rust::rust_aliases(self, env));
+        }
+        if want_git {
+            aliases.extend(self.git_aliases());
+        }
+        if want_python {
+            if let Some(py_root) = self.select_python_root(&exe, is_direct_python, env) {
+                aliases.extend(self.python_aliases_for_root(&py_root));
             }
         }
-        // Preserve the resolution order. An explicitly spelled absolute path
-        // is only remapped when it names that exact discovered interpreter.
-        if let Some((_, path)) = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
-            let mut paths = Vec::new();
-            for p in std::env::split_paths(path) {
-                if let Some((_, staged)) = snap.aliases.iter().find(|(orig, _)| {
-                    orig.parent()
-                        .is_some_and(|d| super::policy::paths_equal(d, &p))
-                }) {
-                    if let Some(dir) = staged.parent() {
-                        paths.push(dir.to_owned());
-                    }
+
+        if is_worker {
+            let Some(worker_snap) = self
+                .snapshots
+                .worker
+                .get_or_init(|| self.stage_worker_only().ok().flatten())
+            else {
+                return exe;
+            };
+            if !aliases.is_empty() {
+                if let Ok(data) = serde_json::to_string(&aliases) {
+                    env.push(("ELFIN_WORKER_RUNTIME_PATHS".into(), data.into()));
                 }
-                paths.push(p);
             }
-            if let Ok(new) = std::env::join_paths(paths) {
-                *path = new;
-            }
+            prepend_alias_dirs_to_path(env, &aliases);
+            return worker_snap.root.join(elfin_tools::WORKER_BINARY_NAME);
         }
-        if worker {
-            return snap.root.join(elfin_tools::WORKER_BINARY_NAME);
+
+        if aliases.is_empty() {
+            return exe;
         }
-        snap.aliases
+        prepend_alias_dirs_to_path(env, &aliases);
+        aliases
             .iter()
             .find(|(orig, _)| super::policy::paths_equal(orig, &exe))
             .map(|(_, alias)| alias.clone())
             .unwrap_or(exe)
+    }
+}
+
+fn prepend_alias_dirs_to_path(env: &mut [(OsString, OsString)], aliases: &[(PathBuf, PathBuf)]) {
+    if aliases.is_empty() {
+        return;
+    }
+    // Preserve the resolution order. An explicitly spelled absolute path
+    // is only remapped when it names that exact discovered interpreter.
+    if let Some((_, path)) = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+        let mut paths = Vec::new();
+        for p in std::env::split_paths(path) {
+            if let Some((_, staged)) = aliases.iter().find(|(orig, _)| {
+                orig.parent()
+                    .is_some_and(|d| super::policy::paths_equal(d, &p))
+            }) {
+                if let Some(dir) = staged.parent() {
+                    paths.push(dir.to_owned());
+                }
+            }
+            paths.push(p);
+        }
+        if let Ok(new) = std::env::join_paths(paths) {
+            *path = new;
+        }
     }
 }
 

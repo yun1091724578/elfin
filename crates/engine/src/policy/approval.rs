@@ -97,47 +97,8 @@ impl ApprovalContract for SessionApprovalService {
                 switch_mode: None,
             });
         };
-        let tool_ctx = ToolCallContext {
-            session_id: req.session_id,
-            run_id: req.run_id,
-            turn: req.turn,
-            tool_call_id: req.tool_call_id,
-            tool_name: req.tool_name,
-            arguments: req.arguments,
-            read_only: req.read_only,
-            parallel_safe: req.parallel_safe,
-            annotations: req.annotations,
-            consecutive_identical_calls: req.consecutive_identical_calls,
-            suggested_rules: req.suggested_rules,
-            current_mode: req.current_mode,
-            risk_reason: req.risk_reason,
-            switchable_modes: req.switchable_modes,
-        };
-        match fallback.approve(tool_ctx, ctx.cancel().clone()).await {
-            Ok(ApprovalDecision::Approve) => Ok(ApprovalResponse {
-                approved: true,
-                reason: None,
-                granted_rule: None,
-                switch_mode: None,
-            }),
-            Ok(ApprovalDecision::ApproveWithRule(rule)) => Ok(ApprovalResponse {
-                approved: true,
-                reason: None,
-                granted_rule: Some(rule),
-                switch_mode: None,
-            }),
-            Ok(ApprovalDecision::ApproveAndSwitchMode(mode)) => Ok(ApprovalResponse {
-                approved: true,
-                reason: None,
-                granted_rule: None,
-                switch_mode: Some(mode),
-            }),
-            Ok(ApprovalDecision::Deny { reason }) => Ok(ApprovalResponse {
-                approved: false,
-                reason: Some(reason),
-                granted_rule: None,
-                switch_mode: None,
-            }),
+        match fallback.approve(req, ctx.cancel().clone()).await {
+            Ok(decision) => Ok(decision.into_response()),
             Err(err) if err.kind == EngineErrorKind::Cancelled => {
                 Err(ErrorPayload::new(err.message)
                     .with_code("host_cancel")
@@ -218,14 +179,16 @@ impl Plugin for SessionApprovalPlugin {
     }
 
     fn provision(&self) -> Vec<String> {
-        vec![APPROVAL_SERVICE_KEY.to_string()]
+        vec![
+            APPROVAL_SERVICE_KEY.to_string(),
+            elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
+        ]
     }
 
     fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<Result<()>> {
         let svc = Arc::clone(&self.service);
         Box::pin(async move {
-            ApprovalContractService::provide(&ctx, svc)?;
-            Ok(())
+            elfin_contracts::approval::ApprovalRuleStorage::Session.provide(&ctx, svc)
         })
     }
 }
@@ -306,20 +269,8 @@ impl ApprovalProvider for CorinApprovalProvider {
                 });
             }
             let wire = ApprovalRequest {
-                session_id: req.session_id,
-                run_id: req.run_id,
-                turn: req.turn,
-                tool_call_id: req.tool_call_id,
-                tool_name: req.tool_name,
-                arguments: req.arguments,
-                read_only: req.read_only,
-                parallel_safe: req.parallel_safe,
-                annotations: req.annotations,
-                consecutive_identical_calls: req.consecutive_identical_calls,
                 suggested_rules: Vec::new(),
-                current_mode: req.current_mode,
-                risk_reason: req.risk_reason,
-                switchable_modes: req.switchable_modes,
+                ..req
             };
             let resp = ApprovalContractClient::new(&ctx)
                 .with_options(CallOptions::new().with_cancel(cancel.clone()))
@@ -430,6 +381,7 @@ mod tests {
                     current_mode: None,
                     risk_reason: None,
                     switchable_modes: Vec::new(),
+                    sandbox_escalation: None,
                 },
                 caller_cancel,
             )

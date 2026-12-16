@@ -4,7 +4,7 @@
 use crate::classifier::{classify_tool_call, AutoClassifierCache, ClassifierVerdict};
 use crate::config::{validate_config, PermissionPluginConfig};
 use crate::rules::{
-    all_targets_stay_in_workspace, check_hard_deny_with_workspace,
+    all_targets_stay_in_workspace, check_hard_deny_with_workspace, is_safe_auto_web_search,
     is_safe_readonly_shell_command_with_workspace, is_workspace_edit_only_with_workspace,
     rule_matches_with_context, suggest_least_privilege_rules,
 };
@@ -78,20 +78,38 @@ struct WorkspacePolicyFacts {
 
 fn compute_workspace_policy_facts(
     cfg: &PermissionPluginConfig,
-    tool_name: &str,
-    arguments: &Value,
-    annotations: &ToolAnnotations,
+    input: &PolicyInput<'_>,
+    has_path_glob_allow_rules: bool,
 ) -> WorkspacePolicyFacts {
     let ws = cfg.workspace_root.as_deref();
-    let hard_deny = check_hard_deny_with_workspace(tool_name, arguments, &cfg.hard_deny_paths, ws);
-    let safe_readonly_shell = hard_deny.is_none()
-        && cfg.auto_allow_readonly_shell
-        && tool_name == "shell"
-        && is_safe_readonly_shell_command_with_workspace(arguments, &cfg.hard_deny_paths, ws);
-    let workspace_edit_only = hard_deny.is_none()
-        && is_workspace_edit_only_with_workspace(tool_name, arguments, annotations, ws);
-    let targets_stay_in_workspace =
-        hard_deny.is_none() && all_targets_stay_in_workspace(tool_name, arguments, ws);
+    let hard_deny =
+        check_hard_deny_with_workspace(input.tool_name, input.arguments, &cfg.hard_deny_paths, ws);
+    // Steps 1–4 of `evaluate_policy` (Hard Deny, Explicit Deny, local read-only, BypassPermissions)
+    // never consult the remaining workspace path checks; short-circuiting here skips redundant
+    // `std::fs::canonicalize` syscalls on every read-only and bypass tool call.
+    if hard_deny.is_some()
+        || (input.read_only && !input.annotations.open_world)
+        || cfg.mode == PermissionMode::BypassPermissions
+    {
+        return WorkspacePolicyFacts {
+            hard_deny,
+            safe_readonly_shell: false,
+            workspace_edit_only: false,
+            targets_stay_in_workspace: false,
+        };
+    }
+    let safe_readonly_shell = cfg.auto_allow_readonly_shell
+        && input.tool_name == "shell"
+        && is_safe_readonly_shell_command_with_workspace(input.arguments, &cfg.hard_deny_paths, ws);
+    let workspace_edit_only = matches!(input.tool_name, "edit_file" | "write_file" | "apply_patch")
+        && is_workspace_edit_only_with_workspace(
+            input.tool_name,
+            input.arguments,
+            input.annotations,
+            ws,
+        );
+    let targets_stay_in_workspace = has_path_glob_allow_rules
+        && all_targets_stay_in_workspace(input.tool_name, input.arguments, ws);
     WorkspacePolicyFacts {
         hard_deny,
         safe_readonly_shell,
@@ -102,27 +120,34 @@ fn compute_workspace_policy_facts(
 
 async fn resolve_workspace_policy_facts(
     cfg: &PermissionPluginConfig,
-    tool_name: &str,
-    arguments: &Value,
-    annotations: &ToolAnnotations,
+    input: &PolicyInput<'_>,
+    has_path_glob_allow_rules: bool,
     cancel: &CancelToken,
 ) -> std::result::Result<WorkspacePolicyFacts, Box<ErrorPayload>> {
     if cfg.workspace_root.is_none() {
         return Ok(compute_workspace_policy_facts(
             cfg,
-            tool_name,
-            arguments,
-            annotations,
+            input,
+            has_path_glob_allow_rules,
         ));
     }
-    let (cfg_o, tool_o, args_o, ann_o) = (
+    let (cfg_o, tool_o, args_o, ann_o, ro, consec) = (
         cfg.clone(),
-        tool_name.to_string(),
-        arguments.clone(),
-        annotations.clone(),
+        input.tool_name.to_string(),
+        input.arguments.clone(),
+        input.annotations.clone(),
+        input.read_only,
+        input.consecutive_identical_calls,
     );
     match run_blocking_io(cancel.clone(), move |_| {
-        compute_workspace_policy_facts(&cfg_o, &tool_o, &args_o, &ann_o)
+        let owned_input = PolicyInput {
+            tool_name: &tool_o,
+            arguments: &args_o,
+            read_only: ro,
+            annotations: &ann_o,
+            consecutive_identical_calls: consec,
+        };
+        compute_workspace_policy_facts(&cfg_o, &owned_input, has_path_glob_allow_rules)
     })
     .await
     {
@@ -196,8 +221,10 @@ fn evaluate_policy(
         }
     }
 
-    // 3. Built-in read-only tools are allowed (after Hard Deny & explicit Deny checks).
-    if input.read_only {
+    // 3. Built-in local read-only tools are allowed (after Hard Deny & explicit Deny checks).
+    //    Open-world network tools (`annotations.open_world == true`, e.g. `web_search` / `web_fetch`)
+    //    never bypass governance here because outbound queries/URLs can exfiltrate workspace secrets.
+    if input.read_only && !input.annotations.open_world {
         return PolicyVerdict::Allow {
             rule_id: "builtin.read_only".to_string(),
             consume_once_rule: None,
@@ -260,6 +287,18 @@ fn evaluate_policy(
                 PermissionMode::AcceptEdits => "mode.accept_edits".to_string(),
                 PermissionMode::BypassPermissions => "mode.bypass_permissions".to_string(),
             },
+            consume_once_rule: None,
+        };
+    }
+
+    // 8b. In `Auto` mode only, short single-line secret-free built-in `web_search` queries
+    //     fast-path at L0 (0ms, 0 tokens). `AcceptEdits` still escalates to `approval@1`, and
+    //     any suspicious/long/multiline query or `web_fetch` URL still escalates to L1.
+    if cfg.mode == PermissionMode::Auto
+        && is_safe_auto_web_search(input.tool_name, input.arguments, input.annotations)
+    {
+        return PolicyVerdict::Allow {
+            rule_id: "mode.auto.safe_web_search".to_string(),
             consume_once_rule: None,
         };
     }
@@ -416,6 +455,27 @@ impl PermissionService {
         self.classifier_cache.lock().clear_session(session_id);
     }
 
+    fn has_path_glob_allow_rules(
+        &self,
+        cfg: &PermissionPluginConfig,
+        session_id: Option<&str>,
+    ) -> bool {
+        if cfg
+            .rules
+            .iter()
+            .any(|r| r.effect == PermissionRuleEffect::Allow && r.path_glob.is_some())
+        {
+            return true;
+        }
+        session_id.is_some_and(|sid| {
+            self.session_rules
+                .lock()
+                .rules_for(sid)
+                .iter()
+                .any(|r| r.effect == PermissionRuleEffect::Allow && r.path_glob.is_some())
+        })
+    }
+
     /// Non-interactive fallback policy check for L2 enforcement when no decision token was
     /// presented (never triggers interactive `approval@1` to prevent double prompts).
     pub(crate) async fn evaluate_non_interactive_async(
@@ -427,9 +487,6 @@ impl PermissionService {
     ) -> std::result::Result<Result<(), (String, String)>, Box<ErrorPayload>> {
         let cfg = self.config.read().clone();
         let default_annotations = ToolAnnotations::default();
-        let facts =
-            resolve_workspace_policy_facts(&cfg, tool_name, args, &default_annotations, cancel)
-                .await?;
         let input = PolicyInput {
             tool_name,
             arguments: args,
@@ -437,6 +494,8 @@ impl PermissionService {
             annotations: &default_annotations,
             consecutive_identical_calls: 0,
         };
+        let has_glob_allow = self.has_path_glob_allow_rules(&cfg, session_id);
+        let facts = resolve_workspace_policy_facts(&cfg, &input, has_glob_allow, cancel).await?;
         let res = match self.evaluate_and_consume(&cfg, session_id, &input, &facts) {
             PolicyVerdict::Allow { rule_id, .. } => {
                 if rule_id != "builtin.readonly_shell" {
@@ -543,14 +602,6 @@ impl PermissionService {
             return Err(Box::new(cancel_payload("permission evaluation cancelled")));
         }
         let cfg = self.config.read().clone();
-        let facts = resolve_workspace_policy_facts(
-            &cfg,
-            &req.tool_name,
-            &req.arguments,
-            &req.annotations,
-            cancel,
-        )
-        .await?;
         let input = PolicyInput {
             tool_name: &req.tool_name,
             arguments: &req.arguments,
@@ -558,7 +609,24 @@ impl PermissionService {
             annotations: &req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
         };
-        let (suggested_rules, risk_reason) =
+        let has_glob_allow = self.has_path_glob_allow_rules(&cfg, Some(&req.session_id));
+        let facts = resolve_workspace_policy_facts(&cfg, &input, has_glob_allow, cancel).await?;
+        let (suggested_rules, risk_reason) = if let Some(ref esc) = req.sandbox_escalation {
+            if let PolicyVerdict::Deny {
+                code,
+                reason,
+                rule_id,
+            } = self.evaluate_and_consume(&cfg, Some(&req.session_id), &input, &facts)
+            {
+                self.emit_decision_audit(&req, cfg.mode, "deny", &rule_id, correlation_id);
+                return Ok(PermissionDecision::Deny {
+                    code: code.to_string(),
+                    reason,
+                    rule_id: Some(rule_id),
+                });
+            }
+            (Vec::new(), Some(esc.summary.clone()))
+        } else {
             match self.evaluate_and_consume(&cfg, Some(&req.session_id), &input, &facts) {
                 PolicyVerdict::Allow { rule_id, .. } => {
                     if !req.read_only && rule_id != "builtin.readonly_shell" {
@@ -679,7 +747,8 @@ impl PermissionService {
                         ),
                     }
                 }
-            };
+            }
+        };
 
         // Interactive confirmation via optional `approval@1` (strict fail-closed when unmounted).
         if self.plugin_ctx.get(APPROVAL_SERVICE_KEY).is_none() {
@@ -693,10 +762,14 @@ impl PermissionService {
             });
         }
 
-        let switchable_modes: Vec<PermissionMode> = PermissionMode::ALL
-            .into_iter()
-            .filter(|m| *m != cfg.mode)
-            .collect();
+        let switchable_modes: Vec<PermissionMode> = if req.sandbox_escalation.is_some() {
+            Vec::new()
+        } else {
+            PermissionMode::ALL
+                .into_iter()
+                .filter(|m| *m != cfg.mode)
+                .collect()
+        };
         let approval_req = ApprovalRequest {
             session_id: req.session_id.clone(),
             run_id: req.run_id.clone(),
@@ -712,6 +785,7 @@ impl PermissionService {
             current_mode: Some(cfg.mode),
             risk_reason,
             switchable_modes,
+            sandbox_escalation: req.sandbox_escalation.clone(),
         };
         let opts = ctx.child_options();
         let client = ApprovalContractClient::new(&self.plugin_ctx).with_options(opts);

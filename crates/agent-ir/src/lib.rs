@@ -23,8 +23,10 @@ pub mod redact;
 pub mod sandbox_types;
 pub mod sanitize;
 pub mod secret;
+pub mod session_summary;
 pub mod tool_result;
 pub mod types;
+pub mod web;
 
 pub use canonical::{canonical_json_string, to_canonical_json_vec, CanonicalJson};
 pub use catalog::{
@@ -67,7 +69,7 @@ pub use path_policy::{
     HOME_SECRET_FILES, HOME_SECRET_SUBDIRS, SAFE_ENV_TEMPLATE_FILENAMES,
 };
 pub use permission::{
-    ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,
+    AccessProfile, ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,
     PermissionAuditStatus, PermissionCheckRequest, PermissionDecision, PermissionMode,
     PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
     APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY,
@@ -77,10 +79,12 @@ pub use redact::{
     redact_url,
 };
 pub use sandbox_types::{
-    SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport,
+    SandboxBlockInfo, SandboxBlockedKind, SandboxEnforcementLevel, SandboxModeKind,
+    SandboxNetworkMode, SandboxStatusReport,
 };
 pub use sanitize::escape_xml_tags;
 pub use secret::{serialize_wire_opt, SecretString};
+pub use session_summary::{extract_session_preview, SessionSummary};
 pub use tool_result::{ContractVerdict, DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
     message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
@@ -88,6 +92,11 @@ pub use types::{
     MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat, ReasoningEffort,
     RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice, ToolDefinition,
     ToolResultMessage, Usage, UsageCost, UserContent, WireModelSummary, WireStreamOptions,
+};
+pub use web::{
+    WebCapabilities, WebFetchRequest, WebFetchResponse, WebProviderSummary, WebSearchHit,
+    WebSearchRequest, WebSearchResponse, WebSearchResultRef, WEB_SEARCH_TITLE_MAX_CHARS,
+    WEB_SERVICE_KEY,
 };
 
 #[cfg(test)]

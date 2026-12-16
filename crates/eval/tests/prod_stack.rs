@@ -533,6 +533,7 @@ async fn grant_eval_fail_closed_write_ask_rule_allows_reads_and_gates_writes() {
                 parallel_safe: true,
                 annotations: ToolAnnotations::default(),
                 consecutive_identical_calls: 0,
+                sandbox_escalation: None,
             })
             .await
             .expect("evaluate read-only tool");
@@ -563,6 +564,7 @@ async fn grant_eval_fail_closed_write_ask_rule_allows_reads_and_gates_writes() {
                 parallel_safe: false,
                 annotations: ToolAnnotations::default(),
                 consecutive_identical_calls: 0,
+                sandbox_escalation: None,
             })
             .await
             .expect("evaluate write tool");
@@ -574,4 +576,21 @@ async fn grant_eval_fail_closed_write_ask_rule_allows_reads_and_gates_writes() {
 
     app.close().await;
     drop(guard);
+}
+
+#[tokio::test]
+async fn exhausted_turn_budget_fails_even_without_output_assertions() {
+    let mut case = elfin_eval::builtin_golden_suite().remove(0);
+    case.max_turns = 1;
+    case.assertions.clear();
+    let result = elfin_eval::EvalRunner::new().run_case(&case).await;
+    assert!(!result.passed);
+    assert!(
+        result.failure_reasons.iter().any(
+            |reason| reason.contains("BudgetExceeded") && reason.contains("budget_reason=Some")
+        ),
+        "{:?}",
+        result.failure_reasons
+    );
+    assert!(result.elapsed_ms >= result.setup_ms + result.run_ms);
 }

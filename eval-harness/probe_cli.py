@@ -60,7 +60,7 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def probe(exe, root, server, *, isolate=False):
+def probe(exe, root, server, *, isolate=False, access_only=False):
     a, b = root / "alpha", root / "bravo"
     for d, token in [(a, "RULE_ALPHA"), (b, "RULE_BRAVO")]:
         (d / "sub").mkdir(parents=True)
@@ -134,6 +134,11 @@ def probe(exe, root, server, *, isolate=False):
             timeout=35,
             input=(prompt + "\n/exit\n").encode() if interactive else None,
         )
+        if label in {"reduce_access", "raise_access"}:
+            rendered = p.stdout + p.stderr
+            assert (b"execution boundary is fixed" in rendered) == isolate, label
+            if isolate:
+                assert b"access ->" not in rendered, label
         if reject:
             assert p.returncode and not server.requests, (label, p.returncode)
             return
@@ -195,6 +200,49 @@ def probe(exe, root, server, *, isolate=False):
             "budget_notice": [m["role"] for m in msg if "<budget_notice" in str(m["content"])],
             "reserves_turns": "reserve the final 2-3 turns" in full,
         }
+
+    def access_probe(label, start, destination):
+        command = (
+            f'type "{a / "sub/file.txt"}"'
+            if os.name == "nt"
+            else f"cat '{a / 'sub/file.txt'}'"
+        )
+        messages = run(
+            label, b, f"/permissions {destination}\n/permissions bypass\ninspect",
+            "--session-id", label, "--access", start, interactive=True,
+            steps=[("shell", {"command": command})],
+        )
+        assert len(messages) == 1, (label, messages)
+        return "CONTENT_ALPHA" in messages[0]
+
+    # Workers have a fixed process boundary. Local tools change in both directions.
+    assert access_probe("reduce_access", "full", "standard") == isolate
+    assert access_probe("raise_access", "standard", "full") != isolate
+    for start, destination in [("read-only", "standard"), ("standard", "read-only")]:
+        result = run(
+            "switch_read_only", b, f"/permissions {destination}\ninspect",
+            "--session-id", f"switch-{start}", "--access", start, interactive=True,
+        )
+        writable = destination == "standard"
+        assert result["tool_shell"] == result["tool_edit"] == writable, result
+        assert result["system_read_only"] != writable, result
+
+    # Inspect the catalog the model actually receives on each side of a session change.
+    lines = ["start"]
+    for action in ["/fork access-fork", "/resume access-origin", "/new access-fresh",
+                   "/switch access-fork", "/delete access-fork"]:
+        lines.extend(["/permissions standard", "writable", action, "restored"])
+    run(
+        "session_access", b, "\n".join(lines), "--session-id", "access-origin",
+        "--access", "read-only", interactive=True, steps=[[] for _ in range(10)],
+    )
+    for index, request in enumerate(server.requests):
+        names = {tool["function"]["name"] for tool in request.get("tools", [])}
+        assert ("write_file" in names) == ("shell" in names) == bool(index % 2), (index, names)
+    if access_only:
+        return [{"case": name, "passed": True} for name in (
+            "reduce_access", "raise_access", "leave_read_only", "enter_read_only", "session_access"
+        )]
 
     untrusted = run("untrusted", b, "inspect", "--session-id", "untrusted", read=True, trust=False)
     assert untrusted["read_bravo"] and not untrusted["rules"], untrusted
@@ -641,6 +689,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
     parser.add_argument("--isolate-tools", action="store_true")
+    parser.add_argument("--access-only", action="store_true", help="run just the live access checks")
     args = parser.parse_args()
     with (
         TemporaryDirectory(prefix="elfin-evidence-") as tmp,
@@ -656,6 +705,7 @@ if __name__ == "__main__":
                         Path(tmp),
                         server,
                         isolate=args.isolate_tools,
+                        access_only=args.access_only,
                     ),
                     indent=2,
                 )

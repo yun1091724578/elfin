@@ -97,7 +97,7 @@ impl Plugin for ToolsPlugin {
                 issues: vec![format!("config schema error: {e}")],
             })?;
         validate_config(&parsed).map_err(|issues| ValidationError { issues })?;
-        Ok(raw)
+        elfin_contracts::config::resolved(&parsed)
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {

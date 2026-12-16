@@ -1,7 +1,7 @@
 //! Interactive slash-command handlers, shared REPL state, and local quick-shell attachment
 //! formatting extracted from `interactive.rs` to keep the REPL loop concise and modular.
 
-use super::core::{engine_error_message, CliService, PermissionMode};
+use super::core::{engine_error_message, CliService};
 use crate::commands::{help_text, parse_reasoning_level, SlashCommand};
 use crate::config::{resolve_ui_mode, ResolvedUiMode};
 use crate::render::{HeaderState, Renderer};
@@ -77,13 +77,6 @@ pub(crate) fn format_local_shell_attachment(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum PermissionAction {
-    SetMode(PermissionMode),
-    ShowRules,
-    ClearSession,
-}
-
 /// Transient output belongs to one conversation, even when the renderer is reused.
 #[derive(Default)]
 pub(super) struct ConversationView {
@@ -111,6 +104,7 @@ pub(super) struct InteractiveState {
     pub(super) history_path: Option<std::path::PathBuf>,
     pub(super) history: Vec<String>,
     pub(super) workspace_files: Vec<String>,
+    pub(super) workspace_files_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>>,
     pub(super) active_settings: crate::settings::CliSettings,
     pub(super) runtime_api_key: Option<String>,
     pub(super) reasoning_effort: Option<elfin_ir::ReasoningEffort>,
@@ -204,53 +198,58 @@ impl CliService {
             }
             SlashCommand::Exit => return SlashOutcome::Exit,
             SlashCommand::Sessions => {
-                match self
-                    .engine
-                    .list_sessions_with(self.engine_call_opts())
-                    .await
-                {
-                    Ok(response) => state
-                        .renderer
-                        .render_info(&format!("sessions: {:?}", response.session_ids)),
-                    Err(err) => state.renderer.render_error(&engine_error_message(&err)),
+                if self.io.is_tty() && state.renderer.mode() != ResolvedUiMode::Json {
+                    self.handle_resume_slash_command(None, state).await;
+                } else {
+                    match self
+                        .engine
+                        .list_sessions_with(self.engine_call_opts())
+                        .await
+                    {
+                        Ok(response) => {
+                            state
+                                .renderer
+                                .render_info(&crate::session_ux::format_session_table(
+                                    &response,
+                                    &state.session_id,
+                                    elfin_ir::now_ms(),
+                                ))
+                        }
+                        Err(err) => state.renderer.render_error(&engine_error_message(&err)),
+                    }
                 }
             }
             SlashCommand::Resume(opt_id) => {
                 self.handle_resume_slash_command(opt_id, state).await;
             }
-            SlashCommand::New => {
-                let id = format!("task-{}-{}", elfin_ir::now_ms(), std::process::id());
+            SlashCommand::New(opt_name) => {
+                let id = opt_name.unwrap_or_else(crate::session_ux::generate_fresh_session_id);
                 match self
                     .engine
                     .list_sessions_with(self.engine_call_opts())
                     .await
                 {
                     Ok(list) if !list.session_ids.contains(&id) && id != state.session_id => {
-                        state.session_id = id;
-                        state
-                            .view
-                            .reset(&mut state.header, &state.renderer, &state.session_id);
-                        state
-                            .renderer
-                            .render_info(&format!("new session -> {}", state.session_id));
+                        let notice = format!("new session -> `{id}` (fresh context)");
+                        self.transition_session_view(state, id, &notice, false)
+                            .await;
                     }
                     Ok(_) => state
                         .renderer
-                        .render_error("session ID already exists, retry /new"),
+                        .render_error(&format!("session `{id}` already exists")),
                     Err(err) => state.renderer.render_error(&engine_error_message(&err)),
                 }
             }
-            SlashCommand::Switch(target_id) => {
+            SlashCommand::Switch(None) => {
+                self.handle_resume_slash_command(None, state).await;
+            }
+            SlashCommand::Switch(Some(target_id)) => {
                 if let Err(err) = self.validate_session_target(&target_id, false).await {
                     state.renderer.render_error(&err);
                 } else {
-                    state.session_id = target_id;
-                    state
-                        .view
-                        .reset(&mut state.header, &state.renderer, &state.session_id);
-                    state
-                        .renderer
-                        .render_info(&format!("switched session -> `{}`", state.session_id));
+                    let notice = format!("switched session -> `{target_id}`");
+                    self.transition_session_view(state, target_id, &notice, true)
+                        .await;
                 }
             }
             SlashCommand::Compact => match self
@@ -267,22 +266,21 @@ impl CliService {
                 Err(err) => state.renderer.render_error(&engine_error_message(&err)),
             },
             SlashCommand::Shell => {
-                if self.config.read_only {
-                    state
-                        .renderer
-                        .render_error("shell tool cannot be enabled in --read-only mode");
+                let result = if let Some(ctrl) = &self.access_controller {
+                    ctrl.toggle_shell().await
+                } else if state.header.read_only {
+                    Err("shell tool cannot be enabled in --read-only mode".into())
                 } else if let Some(toggle) = &self.shell_toggle {
-                    match toggle().await {
-                        Ok(enabled) => state.renderer.render_info(&format!(
-                            "shell tool {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        )),
-                        Err(e) => state.renderer.render_error(&e),
-                    }
+                    toggle().await
                 } else {
-                    state
-                        .renderer
-                        .render_error("shell toggle requires a workspace tools@1 plugin");
+                    Err("shell toggle requires a workspace tools@1 plugin".into())
+                };
+                match result {
+                    Ok(enabled) => state.renderer.render_info(&format!(
+                        "shell tool {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    )),
+                    Err(e) => state.renderer.render_error(&e),
                 }
             }
             SlashCommand::Reasoning(None) => {
@@ -307,7 +305,10 @@ impl CliService {
                 }
                 Err(e) => state.renderer.render_error(&e),
             },
-            SlashCommand::Fork(target_id) => {
+            SlashCommand::Fork(opt_target) => {
+                let target_id = opt_target.unwrap_or_else(|| {
+                    crate::session_ux::generate_fork_session_id(&state.session_id)
+                });
                 match self
                     .engine
                     .fork_session_with(
@@ -321,19 +322,20 @@ impl CliService {
                     .await
                 {
                     Ok(rep) => {
-                        state.renderer.render_info(&format!(
+                        let notice = format!(
                             "forked `{}` -> `{target_id}` (version={}, messages={})",
                             state.session_id, rep.version, rep.message_count
-                        ));
-                        state.session_id = target_id;
-                        state
-                            .view
-                            .reset(&mut state.header, &state.renderer, &state.session_id);
+                        );
+                        self.transition_session_view(state, target_id, &notice, true)
+                            .await;
                     }
                     Err(err) => state.renderer.render_error(&engine_error_message(&err)),
                 }
             }
             SlashCommand::Delete(del_id) => {
+                if del_id == state.session_id && !self.reset_session_access(state, None).await {
+                    return SlashOutcome::Continue;
+                }
                 match self
                     .engine
                     .delete_session_with(
@@ -353,6 +355,9 @@ impl CliService {
                                     &state.renderer,
                                     &state.session_id,
                                 );
+                                if state.renderer.mode() == ResolvedUiMode::Tui {
+                                    state.renderer.clear_screen(&state.header);
+                                }
                             }
                         }
                         state.renderer.render_info(&format!(
@@ -433,6 +438,9 @@ impl CliService {
             SlashCommand::Permissions(target) => {
                 self.handle_permissions_slash_command(target, state).await;
             }
+            SlashCommand::Web(action) => {
+                self.handle_web_slash_command(action, state).await;
+            }
             SlashCommand::SwitchMode(mode) => {
                 let resolved =
                     resolve_ui_mode(mode, self.io.is_tty(), false, self.config.json_output);
@@ -447,12 +455,52 @@ impl CliService {
                 self.handle_image_slash_command(path, prompt, state).await;
             }
             SlashCommand::Unknown(raw) => {
-                state
-                    .renderer
-                    .render_error(&format!("unknown command `{raw}` (try /help)"));
+                if raw.starts_with("usage:") {
+                    state.renderer.render_error(&raw);
+                } else {
+                    state
+                        .renderer
+                        .render_error(&format!("unknown command `{raw}` (try /help)"));
+                }
             }
         }
         SlashOutcome::Continue
+    }
+
+    async fn handle_web_slash_command(&self, action: Option<String>, state: &mut InteractiveState) {
+        match action.as_deref() {
+            None | Some("status") => {
+                let Some(ref client) = self.web_client else {
+                    state
+                        .renderer
+                        .render_info("web tools are not mounted (started with --no-web / --no-tools or degraded on invalid config)");
+                    return;
+                };
+                match client.capabilities_with(self.engine_call_opts()).await {
+                    Ok(caps) => state
+                        .renderer
+                        .render_info(&crate::web::format_web_capabilities(&caps)),
+                    Err(err) => state
+                        .renderer
+                        .render_error(&format!("web@1::capabilities failed: {err}")),
+                }
+            }
+            Some(act @ ("on" | "off" | "search" | "fetch")) => {
+                let Some(ref toggle) = self.web_toggle else {
+                    state
+                        .renderer
+                        .render_error("web tools cannot be toggled (web@1 plugin is not mounted)");
+                    return;
+                };
+                match toggle(act.to_string()).await {
+                    Ok(summary) => state.renderer.render_info(&summary),
+                    Err(err) => state.renderer.render_error(&err),
+                }
+            }
+            Some(other) => state.renderer.render_error(&format!(
+                "unknown /web option `{other}` (usage: /web [status|on|off|search|fetch])"
+            )),
+        }
     }
 
     async fn handle_resume_slash_command(
@@ -460,37 +508,89 @@ impl CliService {
         opt_id: Option<String>,
         state: &mut InteractiveState,
     ) {
-        let chosen = match opt_id {
-            Some(id) => Some(id),
+        let outcome = match opt_id {
+            Some(id) => super::quick_actions::SessionPickOutcome::Existing(id),
             None => {
                 if state.renderer.mode() == ResolvedUiMode::Json {
                     state.renderer.render_error(
                         "/resume selector requires interactive mode (use /resume <id> with --json)",
                     );
-                    None
-                } else {
-                    match self.pick_session_interactive(&state.session_id).await {
-                        Ok(sel) => sel,
-                        Err(e) => {
-                            state.renderer.render_error(&e);
-                            None
-                        }
+                    return;
+                }
+                match self.pick_session_interactive(&state.session_id).await {
+                    Ok(sel) => sel,
+                    Err(e) => {
+                        state.renderer.render_error(&e);
+                        return;
                     }
                 }
             }
         };
-        if let Some(target_id) = chosen {
-            if let Err(err) = self.validate_session_target(&target_id, true).await {
-                state.renderer.render_error(&err);
-                return;
+        match outcome {
+            super::quick_actions::SessionPickOutcome::Existing(target_id) => {
+                if let Err(err) = self.validate_session_target(&target_id, true).await {
+                    state.renderer.render_error(&err);
+                    return;
+                }
+                let notice = format!("resumed session -> `{target_id}`");
+                self.transition_session_view(state, target_id, &notice, true)
+                    .await;
             }
-            state.session_id = target_id;
-            state
-                .view
-                .reset(&mut state.header, &state.renderer, &state.session_id);
-            state
-                .renderer
-                .render_info(&format!("resumed session -> `{}`", state.session_id));
+            super::quick_actions::SessionPickOutcome::NewFresh => {
+                let id = crate::session_ux::generate_fresh_session_id();
+                let notice = format!("new session -> `{id}` (fresh context)");
+                self.transition_session_view(state, id, &notice, false)
+                    .await;
+            }
+            super::quick_actions::SessionPickOutcome::Cancelled => {}
+        }
+    }
+
+    async fn reset_session_access(&self, state: &mut InteractiveState, next: Option<&str>) -> bool {
+        let Some(ctrl) = &self.access_controller else {
+            return true;
+        };
+        let changed = match next {
+            Some(id) => ctrl.enter_session(id).await.map(|_guard| ctrl.snapshot()),
+            None => ctrl.reset_session().await,
+        };
+        match changed {
+            Ok(snap) => {
+                state.header.read_only = snap.read_only;
+                state.header.sandbox_status = snap.sandbox_status;
+                state.header.permission_mode = Some(snap.permission_mode);
+                true
+            }
+            Err(err) => {
+                state
+                    .renderer
+                    .render_error(&format!("could not restore project access: {err}"));
+                false
+            }
+        }
+    }
+
+    async fn transition_session_view(
+        &self,
+        state: &mut InteractiveState,
+        target_id: String,
+        notice: &str,
+        show_recap: bool,
+    ) {
+        if !self.reset_session_access(state, Some(&target_id)).await {
+            return;
+        }
+        state.session_id = target_id;
+        state
+            .view
+            .reset(&mut state.header, &state.renderer, &state.session_id);
+        if state.renderer.mode() == ResolvedUiMode::Tui {
+            state.renderer.clear_screen(&state.header);
+        }
+        state.renderer.render_info(notice);
+        if show_recap {
+            self.render_session_recap(&state.session_id, &state.renderer)
+                .await;
         }
     }
 
@@ -546,165 +646,118 @@ impl CliService {
         opt_model: Option<String>,
         state: &mut InteractiveState,
     ) {
-        let chosen = match opt_model {
-            Some(id) => Some(id),
+        use super::quick_actions::ModelPickOutcome;
+        let outcome = match opt_model {
+            Some(arg) => {
+                if state.active_settings.profiles.contains_key(&arg) {
+                    ModelPickOutcome::SwitchProfile(arg)
+                } else {
+                    ModelPickOutcome::SwitchModel(arg)
+                }
+            }
             None => {
                 if state.renderer.mode() == ResolvedUiMode::Json {
                     state.renderer.render_error(
                         "/model selector requires interactive mode (use /model <id> with --json)",
                     );
-                    None
-                } else {
-                    let (pick_res, interrupted) = run_cancellable_by_sigint(
-                        &state.interactive_cancel,
-                        &mut state.sigint_rx,
-                        |action_cancel| {
-                            self.pick_model_interactive(
-                                &state.current_model,
-                                &state.active_settings,
-                                action_cancel,
-                            )
-                        },
-                    )
-                    .await;
-                    match pick_res {
-                        Ok(sel) => sel,
-                        Err(_) if interrupted && !state.interactive_cancel.is_cancelled() => {
-                            state.renderer.render_info("model selection cancelled");
-                            None
-                        }
-                        Err(e) => {
-                            state.renderer.render_error(&e);
-                            None
-                        }
+                    return;
+                }
+                let (pick_res, interrupted) = run_cancellable_by_sigint(
+                    &state.interactive_cancel,
+                    &mut state.sigint_rx,
+                    |action_cancel| {
+                        self.pick_model_interactive(
+                            &state.current_model,
+                            &state.active_settings,
+                            action_cancel,
+                        )
+                    },
+                )
+                .await;
+                match pick_res {
+                    Ok(sel) => sel,
+                    Err(_) if interrupted && !state.interactive_cancel.is_cancelled() => {
+                        state.renderer.render_info("model selection cancelled");
+                        return;
+                    }
+                    Err(e) => {
+                        state.renderer.render_error(&e);
+                        return;
                     }
                 }
             }
         };
-        if let Some(next_model) = chosen {
-            let mut next = state.active_settings.clone();
-            next.model = Some(next_model);
-            match self
-                .apply_and_persist_settings(
-                    &state.active_settings,
-                    &next,
-                    state.runtime_api_key.as_deref(),
-                    state.runtime_api_key.as_deref(),
-                    &mut state.current_model,
-                    &mut state.header,
+
+        let mut next = state.active_settings.clone();
+        let (clear_runtime_key, label) = match outcome {
+            ModelPickOutcome::Cancelled => return,
+            ModelPickOutcome::SwitchProfile(name) => {
+                if let Err(e) = next.apply_profile(&name) {
+                    state.renderer.render_error(&e);
+                    return;
+                }
+                (true, format!("profile `{name}`"))
+            }
+            ModelPickOutcome::SwitchModel(id) => {
+                next.model = Some(id);
+                next.sync_active_profile();
+                (false, String::new())
+            }
+            ModelPickOutcome::AddProfile => {
+                let (wiz_res, interrupted) = run_cancellable_by_sigint(
+                    &state.interactive_cancel,
+                    &mut state.sigint_rx,
+                    |action_cancel| self.run_add_profile_wizard(&mut next, action_cancel),
                 )
-                .await
-            {
-                Ok(_) => {
-                    state.active_settings = next;
+                .await;
+                match wiz_res {
+                    Ok(Some(name)) => (true, format!("profile `{name}`")),
+                    Ok(None) => return,
+                    Err(_) if interrupted && !state.interactive_cancel.is_cancelled() => {
+                        state.renderer.render_info("profile creation cancelled");
+                        return;
+                    }
+                    Err(e) => {
+                        state.renderer.render_error(&e);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let next_rk = if clear_runtime_key {
+            None
+        } else {
+            state.runtime_api_key.as_deref()
+        };
+        match self
+            .apply_and_persist_settings(
+                &state.active_settings,
+                &next,
+                state.runtime_api_key.as_deref(),
+                next_rk,
+                &mut state.current_model,
+                &mut state.header,
+            )
+            .await
+        {
+            Ok(loc) => {
+                state.active_settings = next;
+                if clear_runtime_key {
+                    state.runtime_api_key = None;
+                }
+                if label.is_empty() {
                     state
                         .renderer
                         .render_info(&format!("switched model to `{}`", state.current_model));
-                }
-                Err(e) => state.renderer.render_error(&e),
-            }
-        }
-    }
-
-    async fn handle_permissions_slash_command(
-        &self,
-        target: Option<String>,
-        state: &mut InteractiveState,
-    ) {
-        let action = match target {
-            Some(raw) => {
-                let lower = raw.trim().to_ascii_lowercase();
-                match lower.as_str() {
-                    "rules" | "list" | "status" => Some(PermissionAction::ShowRules),
-                    "clear" | "reset" => Some(PermissionAction::ClearSession),
-                    _ => match PermissionMode::parse_cli(&raw) {
-                        Some(m) => Some(PermissionAction::SetMode(m)),
-                        None => {
-                            state.renderer.render_error(&format!(
-                                "unknown /permissions action `{raw}` (use: auto | accept-edits | bypass | rules | clear)"
-                            ));
-                            None
-                        }
-                    },
+                } else {
+                    state.renderer.render_info(&format!(
+                        "switched to {label} (model=`{}`, saved to {loc})",
+                        state.current_model
+                    ));
                 }
             }
-            None => {
-                let cur = state.header.permission_mode;
-                let mut items: Vec<String> = PermissionMode::ALL
-                    .into_iter()
-                    .map(|m| {
-                        let mark = if Some(m) == cur { " [active]" } else { "" };
-                        format!("{}{} — {}", m.label(), mark, m.description())
-                    })
-                    .collect();
-                items.push("Inspect active rules & audit status (/permissions rules)".to_string());
-                items.push("Clear current session rules (/permissions clear)".to_string());
-                match self
-                    .io
-                    .select_menu("Permissions", &items, self.lifecycle_cancel.clone())
-                    .await
-                {
-                    Ok(Some(idx)) if idx < PermissionMode::ALL.len() => {
-                        Some(PermissionAction::SetMode(PermissionMode::ALL[idx]))
-                    }
-                    Ok(Some(idx)) if idx == PermissionMode::ALL.len() => {
-                        Some(PermissionAction::ShowRules)
-                    }
-                    Ok(Some(idx)) if idx == PermissionMode::ALL.len() + 1 => {
-                        Some(PermissionAction::ClearSession)
-                    }
-                    Ok(_) => None,
-                    Err(e) => {
-                        state
-                            .renderer
-                            .render_error(&format!("permission picker error: {e}"));
-                        None
-                    }
-                }
-            }
-        };
-        match action {
-            Some(PermissionAction::SetMode(next_mode)) => {
-                match self.set_permission_mode(next_mode).await {
-                    Ok(applied) => {
-                        state.header.permission_mode = Some(applied);
-                        state.renderer.render_info(&format!(
-                            "permission mode -> {} ({})",
-                            applied.label(),
-                            applied.description()
-                        ));
-                    }
-                    Err(err) => {
-                        state
-                            .renderer
-                            .render_error(&format!("failed switching permission mode: {err}"));
-                    }
-                }
-            }
-            Some(PermissionAction::ShowRules) => {
-                self.render_permission_rules_and_audit(
-                    &state.renderer,
-                    state.header.permission_mode,
-                    &state.session_id,
-                )
-                .await;
-            }
-            Some(PermissionAction::ClearSession) => {
-                match self.clear_session_permission_rules(&state.session_id).await {
-                    Ok(true) => state.renderer.render_info(&format!(
-                        "cleared session permission rules for `{}`",
-                        state.session_id
-                    )),
-                    Ok(false) => state.renderer.render_info(&format!(
-                        "no active session permission rules for `{}`",
-                        state.session_id
-                    )),
-                    Err(err) => state
-                        .renderer
-                        .render_error(&format!("failed clearing session rules: {err}")),
-                }
-            }
-            None => {}
+            Err(e) => state.renderer.render_error(&e),
         }
     }
 
@@ -724,7 +777,7 @@ impl CliService {
             Ok(Ok(img)) => {
                 let mut req = RunRequest::user_text(&state.session_id, prompt);
                 req.input.push(UserContent::Image(img));
-                req.read_only_mode = self.config.read_only;
+                req.read_only_mode = state.header.read_only;
                 let _ = run_cancellable_by_sigint(
                     &state.interactive_cancel,
                     &mut state.sigint_rx,
@@ -746,79 +799,6 @@ impl CliService {
                 .renderer
                 .render_error(&format!("image error: {err:?}")),
         }
-    }
-
-    async fn render_permission_rules_and_audit(
-        &self,
-        renderer: &Renderer,
-        active_mode: Option<PermissionMode>,
-        current_session_id: &str,
-    ) {
-        let mode_label = active_mode
-            .map(PermissionMode::label)
-            .unwrap_or("unmounted");
-        let mut lines = vec![format!("Permission mode: {mode_label}")];
-        match self.permission_audit_status().await {
-            Ok(audit) => {
-                if audit.enabled {
-                    let path = audit.path.as_deref().unwrap_or("<unknown>");
-                    let mut status = format!(
-                        "Audit log: {path} (written={}, dropped={}, write_errors={})",
-                        audit.written, audit.dropped, audit.write_errors
-                    );
-                    if audit.dropped > 0 || audit.write_errors > 0 {
-                        status.push_str(" [WARNING: audit events lost]");
-                    }
-                    lines.push(status);
-                } else {
-                    lines.push("Audit log: disabled".to_string());
-                }
-            }
-            Err(err) => {
-                lines.push(format!("Audit log: unavailable ({err})"));
-            }
-        }
-        match self.list_permission_rules().await {
-            Ok(rules) => {
-                if rules.is_empty() {
-                    lines.push("Active rules: none".to_string());
-                } else {
-                    lines.push(format!("Active rules ({}):", rules.len()));
-                    for r in &rules {
-                        let mut parts = vec![format!(
-                            "  - [{:?} {:?}] {} tool={}",
-                            r.effect, r.scope, r.id, r.tool_pattern
-                        )];
-                        if let Some(prefix) = r.command_prefix.as_deref() {
-                            parts.push(format!("prefix=`{prefix}`"));
-                        }
-                        if let Some(glob) = r.path_glob.as_deref() {
-                            parts.push(format!("path=`{glob}`"));
-                        }
-                        if let Some(src) = r.source_pattern.as_deref() {
-                            parts.push(format!("source=`{src}`"));
-                        }
-                        if let Some(dom) = r.domain_glob.as_deref() {
-                            parts.push(format!("domain=`{dom}`"));
-                        }
-                        if let Some(sid) = r.session_id.as_deref() {
-                            let tag = if sid == current_session_id {
-                                format!("session={sid} (current)")
-                            } else {
-                                format!("session={sid}")
-                            };
-                            parts.push(tag);
-                        }
-                        lines.push(parts.join(" "));
-                    }
-                }
-            }
-            Err(err) => {
-                renderer.render_error(&format!("failed listing permission rules: {err}"));
-                return;
-            }
-        }
-        renderer.render_info(&lines.join("\n"));
     }
 }
 

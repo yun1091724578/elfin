@@ -45,6 +45,7 @@ pub use shell::sandbox_seam::{
     DefaultShellLauncher, ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio,
 };
 pub use verification::{CHECK_GUIDANCE, GIT_CHECK_GUIDANCE};
+pub mod web_bridge;
 pub(crate) mod wire_dispatch;
 mod write_tool;
 
@@ -78,6 +79,7 @@ pub use remote::{
 };
 pub use sandbox::WorkspaceSandbox;
 pub use service::{ToolsService, TOOLS_SERVICE_KEY};
+pub use web_bridge::WebToolsDelegate;
 
 pub use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent,
