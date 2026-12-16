@@ -24,8 +24,8 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = WS_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("corin_tools_e2e_{tag}_{}_{id}", std::process::id()));
+        let path = elfin_fs::strip_verbatim_prefix(&std::env::temp_dir().canonicalize().unwrap())
+            .join(format!("corin_tools_e2e_{tag}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp workspace");
         Self { path }

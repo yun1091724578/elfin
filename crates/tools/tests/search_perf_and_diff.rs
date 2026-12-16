@@ -24,11 +24,10 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "elfin_search_diff_{tag}_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let root =
+            elfin_fs::strip_verbatim_prefix(&std::env::temp_dir().canonicalize().unwrap()).join(
+                format!("elfin_search_diff_{tag}_{}_{}", std::process::id(), seq),
+            );
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("create temp workspace");
         Self { root }

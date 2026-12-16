@@ -108,6 +108,8 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
 
     // Read-only OS & toolchain baseline.
     out.push_str("(allow file-read-metadata)\n");
+    // dyld needs the root vnode itself during exec. Never use subpath here.
+    out.push_str("(allow file-read-data (literal \"/\"))\n");
     out.push_str("(allow file-read*\n");
     for sys in [
         "/usr",
@@ -678,6 +680,8 @@ mod tests {
         );
         assert!(sbpl.contains("(deny network*)"), "{sbpl}");
 
+        assert!(sbpl.contains(r#"(allow file-read-data (literal "/"))"#));
+        assert!(!sbpl.contains(r#"(subpath "/")"#));
         let allow_ws_write = sbpl.find("(allow file-write*").unwrap();
         let deny_ssh = sbpl
             .find("(deny file-read* file-write* (subpath \"/Users/dev/.ssh\"))")

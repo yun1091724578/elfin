@@ -78,6 +78,26 @@ pub struct ToolBoundary {
     proxy: Option<Arc<HostEgressProxy>>,
 }
 
+#[cfg(unix)]
+async fn create_proxy_dir() -> Result<std::path::PathBuf, SandboxError> {
+    corin::core::run_blocking_io(corin::core::CancelToken::new(), |_| {
+        // Darwin's per-user TMPDIR plus a 128-bit random name and proxy.sock
+        // can exceed sockaddr_un.sun_path. Keep the private 0700 directory.
+        #[cfg(target_os = "macos")]
+        let base = std::path::PathBuf::from("/private/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let base = std::env::temp_dir();
+        elfin_fs::create_unique_private_dir_with_rng(
+            &base,
+            "elfin-proxy",
+            inplace::policy::random_hex_128_unix,
+        )
+    })
+    .await
+    .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?
+    .map_err(|e| SandboxError::ProxyStartup(e.to_string()))
+}
+
 impl ToolBoundary {
     /// Construct an explicit unconfined boundary (no OS-level process sandbox).
     pub fn unconfined() -> Self {
@@ -128,16 +148,7 @@ impl ToolBoundary {
             if config.proxy_bridge_binary.is_none() {
                 config.proxy_bridge_binary = std::env::current_exe().ok();
             }
-            let dir = corin::core::run_blocking_io(corin::core::CancelToken::new(), |_| {
-                elfin_fs::create_unique_private_dir_with_rng(
-                    &std::env::temp_dir(),
-                    "elfin-proxy",
-                    inplace::policy::random_hex_128_unix,
-                )
-            })
-            .await
-            .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?
-            .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?;
+            let dir = create_proxy_dir().await?;
             Some(dir)
         };
         #[cfg(not(unix))]
@@ -222,16 +233,7 @@ impl ToolBoundary {
             if config.proxy_bridge_binary.is_none() {
                 config.proxy_bridge_binary = std::env::current_exe().ok();
             }
-            let dir = corin::core::run_blocking_io(corin::core::CancelToken::new(), |_| {
-                elfin_fs::create_unique_private_dir_with_rng(
-                    &std::env::temp_dir(),
-                    "elfin-proxy",
-                    inplace::policy::random_hex_128_unix,
-                )
-            })
-            .await
-            .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?
-            .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?;
+            let dir = create_proxy_dir().await?;
             Some(dir)
         };
         #[cfg(not(unix))]

@@ -459,6 +459,11 @@ fn security_hardening_blocks_cmd_single_quotes_stringified_argv_l0_escapes_and_p
         "echo 'x & rm -rf /'",
         "echo 'x & sudo id'",
     ] {
+        let hidden_deny = if cfg!(windows) {
+            hidden_deny.to_owned()
+        } else {
+            format!("cmd.exe /c {hidden_deny}")
+        };
         assert!(
             check_hard_deny("shell", &json!({ "command": hidden_deny }), &[]).is_some(),
             "hard_deny must catch cmd single-quote bypass `{hidden_deny}`"
@@ -884,7 +889,11 @@ fn self_audit_h1_h2_m1_l3_l4_l5_regressions() {
         "rm -rf *",
         "rm -rf *.*",
         "rm -rf ./*",
-        r"rm -rf .\*",
+        if cfg!(windows) {
+            r"rm -rf .\*"
+        } else {
+            r"cmd.exe /c rm -rf .\*"
+        },
         "rm -rf .",
         "rm -rf ..",
         "rm -rf /",

@@ -205,6 +205,9 @@ impl ProviderPreset {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
+    /// Trusted executable implementing the Unix proxy bridge for embedded hosts.
+    /// Supplied only by the host, never parsed from project or user settings.
+    pub proxy_bridge_binary: Option<std::path::PathBuf>,
     pub mode: UiMode,
     pub json_output: bool,
     pub color: bool,
@@ -294,6 +297,7 @@ pub enum CliParseOutcome {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
+            proxy_bridge_binary: None,
             mode: UiMode::Auto,
             json_output: false,
             color: true,

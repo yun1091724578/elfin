@@ -532,7 +532,8 @@ mod tests {
 
     #[test]
     fn sandbox_blocks_parent_traversal_and_resolves_nested_create() {
-        let base = std::env::temp_dir().join(format!("corin_sandbox_test_{}", std::process::id()));
+        let base = elfin_fs::strip_verbatim_prefix(&std::env::temp_dir().canonicalize().unwrap())
+            .join(format!("corin_sandbox_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("sub")).unwrap();
         std::fs::write(base.join("sub").join("hello.txt"), "hi").unwrap();
@@ -617,8 +618,8 @@ mod tests {
 
     #[test]
     fn extra_write_roots_and_host_full_access_preserve_sensitive_and_device_guards() {
-        let base =
-            std::env::temp_dir().join(format!("corin_sandbox_full_test_{}", std::process::id()));
+        let base = elfin_fs::strip_verbatim_prefix(&std::env::temp_dir().canonicalize().unwrap())
+            .join(format!("corin_sandbox_full_test_{}", std::process::id()));
         let ws = base.join("ws");
         let cache = base.join("cache");
         let sibling = base.join("sibling");

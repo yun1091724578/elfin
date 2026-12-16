@@ -17,6 +17,14 @@
 - **Windows ACL 租约与清理**：Windows 端通过跨进程 OS 锁租约在最后会话退出时自动还原 NTFS ACL；崩溃残留可通过 `elfin sandbox cleanup [dir]` 幂等清理。
 - **MCP Schema Pin 维护**：运行 `elfin --mcp-repin <server>` 可清除持久化 pin 文件中指定 MCP server 的工具摘要记录，供下次连接重新固定。
 
+### Windows 工具链验证
+
+下列命令用于验证模型调用的 `shell` 工具。交互终端中的 `!`、`!!` 使用当前用户的宿主环境，不能用于判定模型的沙箱权限。
+
+- Rust 使用独立工具链快照。可用不含外部依赖的小项目运行 `cargo check --offline`，确认 Cargo 能启动编译器。快照不提供宿主的 Cargo 凭据和包缓存。
+- Node.js 运行入口文件若在盘符根目录报 `EPERM: lstat`，可在确认入口是工作区内普通文件后使用 `node --preserve-symlinks-main probe.js`。该参数会保留入口路径，模块依赖仍受原有边界限制。
+- `git --version` 只能验证可执行文件。工作区的 `.git/config` 和钩子受保护，`git status` 也可能被拒绝。需要提交时请在宿主审查变更并提交。生产沙箱下的补丁评分与要求新分支的交付验收应分别记录。
+
 ## 2. 离线快照沙箱（`--sandbox <dir>` 子模式）
 
 `--isolate-tools` 保留原有独立进程故障隔离。显式传入 `--sandbox <dir>` 进入不可变的离线快照子模式：工具、Shell 子进程与 MCP 使用同一专用隔离副本，不可与 `--no-sandbox`、`--sandbox-mode` 或 `--sandbox-allow-network` 组合。宿主负责调用模型、处理提示和会话，仍可访问网络；权限审批继续生效。严格模式禁用宿主快速 Shell、额外读取目录和 MCP 自定义工作目录或环境。MCP 仅支持已放在 `bin` 中的可信原生程序，配置只写文件名。

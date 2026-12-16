@@ -981,12 +981,14 @@ async fn phase3b_bootstrap_proxy_and_credential_broker_keep_secrets_host_only_an
         "--ephemeral".to_string(),
         "--no-audit-log".to_string(),
     ];
-    let CliParseOutcome::Run(args) = CliArgs::parse_from(raw_args).expect("parse phase3b args")
+    let CliParseOutcome::Run(mut args) = CliArgs::parse_from(raw_args).expect("parse phase3b args")
     else {
         std::env::remove_var(&secret_env);
         panic!("expected Run outcome");
     };
 
+    // The test harness itself cannot serve --internal-proxy-bridge.
+    args.proxy_bridge_binary = Some(env!("CARGO_BIN_EXE_elfin").into());
     let io = Arc::new(ScriptedIo::new(&["/settings show", "/exit"]));
     let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
         .await

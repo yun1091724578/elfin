@@ -65,12 +65,13 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "elfin_fs_test_{label}_{}_{}_{}",
-                std::process::id(),
-                seq,
-                nanos
-            ));
+            let path =
+                strip_verbatim_prefix(&std::env::temp_dir().canonicalize().unwrap()).join(format!(
+                    "elfin_fs_test_{label}_{}_{}_{}",
+                    std::process::id(),
+                    seq,
+                    nanos
+                ));
             let _ = std::fs::remove_dir_all(&path);
             create_private_dir_all(&path).unwrap();
             Self { path }

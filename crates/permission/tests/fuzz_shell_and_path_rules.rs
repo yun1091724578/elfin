@@ -131,6 +131,12 @@ fn prop_nested_shell_interpreters_and_malformed_argv_fail_closed() {
     for iter in 0..300 {
         let (interp, flag) = wrappers[rng.gen_range(wrappers.len())];
         let payload = payloads[rng.gen_range(payloads.len())];
+        // In sh a bare backslash escapes the next character. Use a real
+        // path separator for the selected interpreter on every host.
+        let payload = match (interp, payload) {
+            ("sh" | "bash" | "zsh", r"type .git\config") => "cat .git/config",
+            _ => payload,
+        };
         let direct_args = json!({
             "command": interp,
             "argv": [flag, payload],

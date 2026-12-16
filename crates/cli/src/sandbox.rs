@@ -174,7 +174,11 @@ pub(crate) fn build_in_place_sandbox_config(
         .with_memory_limit_bytes(Some(args.sandbox_memory_bytes))
         .with_active_process_limit(Some(args.sandbox_max_procs))
         .with_allow_windows_advisory_proxy(args.sandbox_allow_advisory_proxy)
-        .with_proxy_bridge_binary(std::env::current_exe().ok())
+        .with_proxy_bridge_binary(
+            args.proxy_bridge_binary
+                .clone()
+                .or_else(|| std::env::current_exe().ok()),
+        )
 }
 
 /// Translate parsed [`CliArgs`] into a validated [`HostSandboxSpec`] for `elfin_host::mount_host_stack`.
