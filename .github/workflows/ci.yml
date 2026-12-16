@@ -79,7 +79,11 @@ jobs:
       - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1
       - run: python -B -X utf8 -m unittest discover -s eval-harness -p "test_*.py"
       - run: rustc eval-harness/sandbox_mcp_fixture.rs -o "$env:RUNNER_TEMP/fixture.exe"
-      - run: python -B -X utf8 eval-harness/package_release.py "$env:RUNNER_TEMP/packages" --mcp-fixture "$env:RUNNER_TEMP/fixture.exe"
+      - name: Run package probes in the runner workspace temp directory
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -B -X utf8 eval-harness/package_release.py "$env:RUNNER_TEMP/packages" --mcp-fixture "$env:RUNNER_TEMP/fixture.exe"
       - name: Upload verified Windows package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

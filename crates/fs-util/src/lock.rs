@@ -190,6 +190,23 @@ fn ensure_lock_parent_dir(lock_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn open_lock_file_with_retry(
+    lock_path: &Path,
+    _start: Instant,
+    _timeout: Duration,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<File, LockAcquireError> {
+    if is_cancelled() {
+        return Err(LockAcquireError::Cancelled);
+    }
+    open_private_read_write(lock_path).map_err(|source| LockAcquireError::Io {
+        path: lock_path.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(windows)]
 fn open_lock_file_with_retry(
     lock_path: &Path,
     start: Instant,
@@ -197,7 +214,6 @@ fn open_lock_file_with_retry(
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<File, LockAcquireError> {
     let mut backoff = INITIAL_BACKOFF;
-    #[cfg(windows)]
     let mut access_denied_retries = 0u8;
 
     loop {
@@ -207,40 +223,32 @@ fn open_lock_file_with_retry(
         match open_private_read_write(lock_path) {
             Ok(file) => return Ok(file),
             Err(err) => {
-                #[cfg(windows)]
-                {
-                    const ERROR_ACCESS_DENIED: i32 = 5;
-                    const ERROR_SHARING_VIOLATION: i32 = 32;
+                const ERROR_ACCESS_DENIED: i32 = 5;
+                const ERROR_SHARING_VIOLATION: i32 = 32;
 
-                    let should_retry = match err.raw_os_error() {
-                        Some(ERROR_SHARING_VIOLATION) => true,
-                        Some(ERROR_ACCESS_DENIED)
-                            if access_denied_retries < 5
-                                && !std::fs::symlink_metadata(lock_path)
-                                    .is_ok_and(|m| m.is_dir()) =>
-                        {
-                            access_denied_retries += 1;
-                            true
-                        }
-                        _ => false,
-                    };
-                    if should_retry {
-                        let elapsed = start.elapsed();
-                        if elapsed >= timeout {
-                            return Err(LockAcquireError::Timeout {
-                                path: lock_path.to_path_buf(),
-                                timeout,
-                            });
-                        }
-                        let remaining = timeout.saturating_sub(elapsed);
-                        std::thread::sleep(backoff.min(remaining));
-                        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
-                        continue;
+                let should_retry = match err.raw_os_error() {
+                    Some(ERROR_SHARING_VIOLATION) => true,
+                    Some(ERROR_ACCESS_DENIED)
+                        if access_denied_retries < 5
+                            && !std::fs::symlink_metadata(lock_path).is_ok_and(|m| m.is_dir()) =>
+                    {
+                        access_denied_retries += 1;
+                        true
                     }
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = (start, timeout, &mut backoff);
+                    _ => false,
+                };
+                if should_retry {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(LockAcquireError::Timeout {
+                            path: lock_path.to_path_buf(),
+                            timeout,
+                        });
+                    }
+                    let remaining = timeout.saturating_sub(elapsed);
+                    std::thread::sleep(backoff.min(remaining));
+                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    continue;
                 }
                 return Err(LockAcquireError::Io {
                     path: lock_path.to_path_buf(),

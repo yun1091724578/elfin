@@ -200,6 +200,7 @@ pub(super) fn rust_aliases(
     // Do not expose the user's credentials, package cache or global build output.
     env.retain(|(key, _)| {
         ![
+            "RUSTC",
             "CARGO_HOME",
             "CARGO_TARGET_DIR",
             "RUSTUP_HOME",
@@ -211,6 +212,12 @@ pub(super) fn rust_aliases(
     env.push((
         "CARGO_HOME".into(),
         rt.temp.join("cargo-home").into_os_string(),
+    ));
+    // Cargo launches rustc itself. Pin the same private compiler even when a
+    // Rustup shim or a host installation appears earlier in process lookup.
+    env.push((
+        "RUSTC".into(),
+        snap.root.join("bin/rustc.exe").into_os_string(),
     ));
     snap.aliases.clone()
 }

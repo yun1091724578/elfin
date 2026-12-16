@@ -3,14 +3,20 @@
 //! sandbox integration.
 
 use corin::core::App;
-use elfin_ir::{SandboxEnforcementLevel, SandboxNetworkMode, SecretString};
+#[cfg(windows)]
+use elfin_ir::SandboxEnforcementLevel;
+use elfin_ir::{SandboxNetworkMode, SecretString};
 use elfin_sandbox::{
-    build_bwrap_args, cleanup_workspace_acls, is_public_ip, render_sbpl_profile, BrokerEnvExport,
-    BrokerTransportFuture, BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport,
-    BwrapLaunchSpec, CredentialPreset, CredentialRoute, EgressProxyPolicy, HostEgressProxy,
-    InPlaceSandboxConfig, ProductionDnsResolver, ResolveFuture, SandboxError, SandboxPlugin,
-    SeatbeltPolicySpec, SensitiveTarget, SensitiveTargetKind, ToolBoundary, UpstreamResolver,
-    WorkspaceGitKind, BROKER_REDACTED_MARKER,
+    build_bwrap_args, is_public_ip, render_sbpl_profile, BrokerEnvExport, BrokerTransportFuture,
+    BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport, BwrapLaunchSpec,
+    CredentialRoute, EgressProxyPolicy, HostEgressProxy, ProductionDnsResolver, ResolveFuture,
+    SeatbeltPolicySpec, SensitiveTarget, SensitiveTargetKind, UpstreamResolver, WorkspaceGitKind,
+    BROKER_REDACTED_MARKER,
+};
+#[cfg(windows)]
+use elfin_sandbox::{
+    cleanup_workspace_acls, CredentialPreset, InPlaceSandboxConfig, SandboxError, SandboxPlugin,
+    ToolBoundary,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;

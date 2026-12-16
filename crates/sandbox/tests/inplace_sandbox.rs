@@ -1,27 +1,31 @@
 //! Real OS kernel integration tests for the Phase 3A in-place workspace OS sandbox
 //! (`windows-appcontainer`, `linux-bwrap`, `macos-seatbelt`) plus cross-platform policy checks.
 
+#[cfg(windows)]
 use corin_process::sandbox::launch_managed;
 use elfin_fs::{create_private_dir_all, open_private_create_new, strip_verbatim_prefix};
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode};
 use elfin_sandbox::{
-    build_bwrap_args, cleanup_workspace_acls, cleanup_workspace_acls_with_extra_denies,
-    inspect_workspace_git, render_sbpl_profile, BwrapLaunchSpec, InPlaceSandboxConfig,
-    InPlaceWorkspaceSandbox, SandboxError, SeatbeltPolicySpec, SensitivePathScanner,
-    SensitiveTarget, SensitiveTargetKind, ToolBoundary, ToolchainDiscovery,
-    ToolchainDiscoveryInputs, WorkspaceGitKind, DEFAULT_INPLACE_MAX_PROCESSES,
+    build_bwrap_args, cleanup_workspace_acls, render_sbpl_profile, BwrapLaunchSpec,
+    InPlaceSandboxConfig, InPlaceWorkspaceSandbox, SandboxError, SeatbeltPolicySpec,
+    SensitivePathScanner, SensitiveTarget, SensitiveTargetKind, ToolBoundary, ToolchainDiscovery,
+    ToolchainDiscoveryInputs, WorkspaceGitKind,
+};
+#[cfg(windows)]
+use elfin_sandbox::{
+    cleanup_workspace_acls_with_extra_denies, inspect_workspace_git, DEFAULT_INPLACE_MAX_PROCESSES,
     DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
 };
 use elfin_tools::ShellStdio;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::{io::Read, net::TcpListener};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1179,7 +1183,7 @@ fn unix_inplace_sandbox_blocks_secrets_outside_io_and_network() {
     let sandbox =
         match InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(fixture.workspace.clone())) {
             Ok(s) => Arc::new(s),
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            Err(err) if err.is_unsupported_host() => {
                 // Host lacks bwrap/userns or sandbox-exec in restricted CI container.
                 return;
             }

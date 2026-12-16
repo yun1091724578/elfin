@@ -16,9 +16,7 @@
 //!   are revoked FIRST, followed by protected `.git`/sensitive targets restoring
 //!   `UNPROTECTED_DACL_SECURITY_INFORMATION` ONLY on paths where Elfin itself originally added it.
 
-use elfin_fs::{
-    atomic_write_bytes, create_private_dir_all, user_home_dir, AtomicWriteOptions, FileLockGuard,
-};
+use elfin_fs::{atomic_write_bytes, create_private_dir_all, AtomicWriteOptions, FileLockGuard};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -78,8 +76,9 @@ pub(crate) enum LeaseReleaseOutcome {
 
 impl WorkspaceAclLeaseStore {
     /// Default host-private ACL lease directory (`<home>/.elfin/sandbox-acls`, or temp fallback).
+    #[cfg(windows)]
     pub(crate) fn default_store() -> io::Result<Self> {
-        let base = user_home_dir()
+        let base = elfin_fs::user_home_dir()
             .map(|h| h.join(".elfin").join("sandbox-acls"))
             .unwrap_or_else(|| std::env::temp_dir().join("elfin-sandbox-acls"));
         Self::for_dir(base)
@@ -408,10 +407,8 @@ mod tests {
 
         let coord1 = store.acquire_coord_lock(ws_id).unwrap();
         let mut lease1 = store.acquire_lease(ws_id, &ws, &coord1).unwrap();
-        store
-            .merge_manifest(
-                ws_id,
-                &ws,
+        lease1
+            .merge_manifest_with_coord(
                 &[
                     (ws.clone(), false),
                     (ws.join(".git").join("config"), true),
@@ -508,9 +505,8 @@ mod tests {
             path: ws.join(".git").to_string_lossy().into_owned(),
             added_dacl_protection: true,
         }];
-        store
-            .replace_manifest(ws_id, &ws, &remaining, &coord)
-            .unwrap();
+        let lease = store.acquire_lease(ws_id, &ws, &coord).unwrap();
+        lease.replace_manifest(&remaining, &coord).unwrap();
         let reloaded = store
             .load_manifest(ws_id, &coord)
             .unwrap()
@@ -518,9 +514,15 @@ mod tests {
         assert_eq!(reloaded.entries, remaining);
 
         // Once the retry clears all remaining entries, replace_manifest removes the file.
-        store.replace_manifest(ws_id, &ws, &[], &coord).unwrap();
-        assert!(store.load_manifest(ws_id, &coord).unwrap().is_none());
         drop(coord);
+        lease
+            .with_coord_lock(|coord| {
+                lease.replace_manifest(&[], coord)?;
+                assert!(store.load_manifest(ws_id, coord)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        drop(lease);
         let _ = fs::remove_dir_all(&dir);
     }
 

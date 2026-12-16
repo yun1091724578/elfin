@@ -31,7 +31,9 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    // Use the same spelling as the host's canonical roots (Windows 8.3
+    // TEMP aliases and macOS /var symlinks otherwise fail lexical checks).
+    elfin_fs::strip_verbatim_prefix(&dir.canonicalize().expect("resolve test workspace"))
 }
 
 struct ScriptedIo {
@@ -699,7 +701,7 @@ async fn on_demand_sandbox_escalation_supports_once_grant_dir_and_full_access_re
     // sibling_a needs ZERO prompt!
     let file_a2 = sibling_a.join("a2.txt");
     std::fs::write(&file_a2, "CONTENT_A2").unwrap();
-    let (msgs_w, snap_w, _out_w) = run_case(&file_a, Some(&file_a2), vec!['w']).await;
+    let (msgs_w, snap_w, out_w) = run_case(&file_a, Some(&file_a2), vec!['w']).await;
     let tool_msgs_w: Vec<(String, bool)> = msgs_w
         .iter()
         .filter_map(|m| match m {
@@ -710,7 +712,7 @@ async fn on_demand_sandbox_escalation_supports_once_grant_dir_and_full_access_re
     assert_eq!(
         tool_msgs_w,
         vec![("call_1".to_string(), false), ("call_2".to_string(), false)],
-        "granting dir with `w` must unblock call_1 AND allow call_2 without reprompting"
+        "granting dir with `w` must unblock call_1 AND allow call_2 without reprompting: {msgs_w:?} {out_w}"
     );
     assert_eq!(snap_w.profile, AccessProfile::Standard);
     assert_eq!(snap_w.extra_read_dirs.len(), 1);

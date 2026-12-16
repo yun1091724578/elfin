@@ -2,6 +2,7 @@
 //! `windows-appcontainer`) implementing both Corin [`ProcessLauncher`] and `elfin-tools`
 //! [`ShellSandboxLauncher`].
 
+#[cfg(any(windows, test))]
 pub(crate) mod acl_lease;
 pub mod config;
 pub mod linux;
