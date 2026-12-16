@@ -217,7 +217,7 @@ pub(super) fn rust_aliases(
     // Rustup shim or a host installation appears earlier in process lookup.
     env.push((
         "RUSTC".into(),
-        snap.root.join("bin/rustc.exe").into_os_string(),
+        snap.root.join("bin").join("rustc.exe").into_os_string(),
     ));
     snap.aliases.clone()
 }
