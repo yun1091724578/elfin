@@ -256,28 +256,33 @@ impl CheckHistory {
             if observed == Some(C::Incomplete) && test_signal.is_some() {
                 note(out,"[Incomplete evidence. Use a direct, complete check before relying on this summary.]\n");
             }
-            if observed == Some(C::Reported) {
-                if !state.unresolved.is_empty() || !state.pending.is_empty() || state.overflow {
-                    out.set_check_observation(C::Partial);
-                    note(out, "[Other checks remain unresolved or running. Reconcile earlier failures and outstanding work before claiming completion.]\n");
-                } else if state.checks_changed
-                    && state.contract_preserved_revision != Some(state.revision)
-                {
-                    let edited_list = state
-                        .edited_check_files
-                        .iter()
-                        .take(5)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if edited_list.is_empty() {
-                        note(out,"[Reported tests include only the executed scope. Edited checks alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n");
-                    } else {
-                        note(out, &format!(
-                            "[Reported tests include only the executed scope. Edited verification files ({edited_list}) alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n"
-                        ));
-                    }
+            let has_unresolved =
+                !state.unresolved.is_empty() || !state.pending.is_empty() || state.overflow;
+            if observed == Some(C::Reported) && has_unresolved {
+                out.set_check_observation(C::Partial);
+                note(out, "[Other checks remain unresolved or running. Reconcile earlier failures and outstanding work before claiming completion.]\n");
+            }
+            if state.checks_changed
+                && state.contract_preserved_revision != Some(state.revision)
+                && ((observed == Some(C::Reported) && !has_unresolved)
+                    || (observed == Some(C::Incomplete) && test_signal == Some(T::TestsReported)))
+            {
+                let edited_list = state
+                    .edited_check_files
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if edited_list.is_empty() {
+                    note(out,"[Reported tests include only the executed scope. Edited checks alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n");
+                } else {
+                    note(out, &format!(
+                        "[Reported tests include only the executed scope. Edited verification files ({edited_list}) alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n"
+                    ));
                 }
+            }
+            if observed == Some(C::Reported) {
                 let delivery = out
                     .metadata
                     .as_ref()
@@ -497,6 +502,47 @@ mod tests {
         assert!(
             reg_body.contains("Baseline contract regression"),
             "{reg_body}"
+        );
+    }
+
+    #[test]
+    fn shell_mode_passing_tests_still_warn_on_edited_check_files() {
+        use elfin_ir::TestOutputSignal;
+        let state = CheckHistory::default();
+        let owner = ownership::key("s-shell", Some(1));
+
+        let mut edit =
+            ToolExecutionOutput::ok_text("edited").with_details(&ToolResultDetails::EditFile {
+                path: "tests/test_config.py".into(),
+                hunks_applied: 1,
+                created: false,
+                overwrote: false,
+                old_lines: 10,
+                new_lines: 12,
+                diff_lines: vec![],
+            });
+        state.observe(owner.clone(), "r1".into(), 0, &mut edit);
+
+        let mut shell_pass = ToolExecutionOutput::ok_text("42 passed in 0.3s").with_details(
+            &ToolResultDetails::Shell {
+                exit_code: Some(0),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 30,
+                cwd: None,
+                shell_program: Some("cmd".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::TestsReported),
+            },
+        );
+        state.observe(owner, "r1".into(), 1, &mut shell_pass);
+        let body = match &shell_pass.content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            body.contains("tests/test_config.py") && body.contains("compare_commit"),
+            "shell-mode passing test run must warn about edited verification files: {body}"
         );
     }
 }

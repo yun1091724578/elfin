@@ -79,6 +79,8 @@ struct ReadFileArgs {
     #[serde(default, alias = "max_lines")]
     limit: Option<usize>,
     #[serde(default)]
+    end_line: Option<usize>,
+    #[serde(default)]
     outline: bool,
 }
 
@@ -124,8 +126,12 @@ fn exec_read_file_inner(
         )));
     }
     let offset = parsed.offset.unwrap_or(1).max(1);
-    let limit = parsed
-        .limit
+    let derived_limit = parsed.limit.or_else(|| {
+        parsed
+            .end_line
+            .map(|end| end.saturating_sub(offset).saturating_add(1))
+    });
+    let limit = derived_limit
         .unwrap_or(DEFAULT_READ_WINDOW_LINES)
         .clamp(1, cfg.max_read_lines.max(1));
     let rel = sandbox.display_rel(&path);

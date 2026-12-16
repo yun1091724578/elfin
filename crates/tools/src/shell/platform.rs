@@ -236,11 +236,11 @@ pub(crate) fn validate_shell_command_and_env(
     if command_text.contains('\0') {
         return Err(format!("{tool_name} command must not contain NUL bytes"));
     }
-    let shell_prog = resolve_shell_program(cfg);
+    let mut shell_prog = resolve_shell_program(cfg);
     if shell_prog == "cmd" && (command_text.contains('\r') || command_text.contains('\n')) {
-        return Err(format!(
-            "Windows cmd.exe {tool_name} commands must be single-line. For a script, put the interpreter alone in command, its flags in argv and the script in stdin. Avoid shell heredocs."
-        ));
+        // Multi-line commands cannot execute in cmd.exe; transparently route them to
+        // PowerShell while keeping single-line commands on the fast cmd.exe path.
+        shell_prog = "powershell";
     }
     validate_shell_env_overrides(env, &cfg.shell_env_override_allowlist)?;
     Ok((command_text.to_string(), shell_prog))
@@ -523,7 +523,10 @@ pub(crate) fn build_shell_command(
 ) -> Command {
     use std::os::windows::process::CommandExt;
     let clean_cwd = elfin_fs::strip_verbatim_prefix(cwd);
-    let prog = resolve_shell_program(cfg);
+    let prog = match resolve_shell_program(cfg) {
+        "cmd" if command.contains('\r') || command.contains('\n') => "powershell",
+        other => other,
+    };
     let mut cmd = match prog {
         "pwsh" | "powershell" => {
             let mut c = Command::new(prog);
@@ -557,7 +560,10 @@ pub(crate) fn build_shell_command(
     extra_env: &BTreeMap<String, String>,
 ) -> Command {
     use std::os::unix::process::CommandExt;
-    let prog = resolve_shell_program(cfg);
+    let prog = match resolve_shell_program(cfg) {
+        "cmd" if command.contains('\r') || command.contains('\n') => "powershell",
+        other => other,
+    };
     let mut cmd = match prog {
         "pwsh" | "powershell" => {
             let mut c = Command::new(prog);

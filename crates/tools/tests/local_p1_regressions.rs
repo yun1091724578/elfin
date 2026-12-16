@@ -413,3 +413,67 @@ async fn p1_edit_file_accepts_create_missing_alias_and_benign_mtime_jitter() {
         "hello elfin\n"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn p1_windows_cmd_shell_routes_single_line_to_cmd_and_multiline_to_powershell() {
+    let ws = TempWorkspace::new("win_multiline_shell");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let single = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "s1".into(),
+                name: "shell".into(),
+                arguments: json!({ "command": "echo fast-cmd" }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!single.is_error, "{}", text_of(&single));
+    assert!(
+        text_of(&single).contains("fast-cmd"),
+        "{}",
+        text_of(&single)
+    );
+    assert_eq!(
+        single
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("shell_program")),
+        Some(&json!("cmd"))
+    );
+
+    let multi = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "s2".into(),
+                name: "shell".into(),
+                arguments: json!({
+                    "command": "Write-Output \"multi-1\"\nWrite-Output \"multi-2\""
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!multi.is_error, "{}", text_of(&multi));
+    let out = text_of(&multi);
+    assert!(out.contains("multi-1") && out.contains("multi-2"), "{out}");
+    assert_eq!(
+        multi.metadata.as_ref().and_then(|m| m.get("shell_program")),
+        Some(&json!("powershell"))
+    );
+}

@@ -250,3 +250,63 @@ fn search_deep_directory_does_not_abort_sibling_walk_and_preserves_query_spaces(
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn read_file_supports_end_line_and_limit_precedence() {
+    use crate::fs_tools::ReadLedger;
+    use crate::{ToolsPluginConfig, WorkspaceSandbox};
+    use corin::core::CancelToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sample = (1..=10)
+        .map(|i| format!("line-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("sample.txt"), sample).unwrap();
+
+    let sandbox = WorkspaceSandbox::new(root).unwrap();
+    let cfg = ToolsPluginConfig {
+        workspace_root: Some(root.to_string_lossy().to_string()),
+        ..ToolsPluginConfig::default()
+    };
+    let ledger = ReadLedger::default();
+    let scoped = ledger.for_session(Some("s-read"));
+
+    let extract = |args: serde_json::Value| -> String {
+        let res = super::exec_read_file(&sandbox, &cfg, scoped, args, &CancelToken::new());
+        let out = match res {
+            crate::error::ToolExecOutcome::Completed(o) => o,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert!(!out.is_error, "read_file failed: {out:?}");
+        out.content
+            .iter()
+            .filter_map(|c| match c {
+                elfin_ir::UserContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let range = extract(serde_json::json!({
+        "path": "sample.txt",
+        "start_line": 3,
+        "end_line": 5
+    }));
+    assert!(range.contains("3: line-3"), "{range}");
+    assert!(range.contains("5: line-5"), "{range}");
+    assert!(!range.contains("2: line-2"), "{range}");
+    assert!(!range.contains("6: line-6"), "{range}");
+
+    // Explicit `limit` takes precedence over `end_line`.
+    let limited = extract(serde_json::json!({
+        "path": "sample.txt",
+        "start_line": 3,
+        "end_line": 8,
+        "limit": 2
+    }));
+    assert!(limited.contains("3: line-3"), "{limited}");
+    assert!(limited.contains("4: line-4"), "{limited}");
+    assert!(!limited.contains("5: line-5"), "{limited}");
+}

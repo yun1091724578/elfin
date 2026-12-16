@@ -520,9 +520,9 @@ pub(crate) async fn run_one_turn(
                         attach_ephemeral_turn_hint(&mut prepared.context, &notice);
                         is_ephemeral = true;
                     }
-                    if plan.tool_choice.is_none() && !prepared.context.tools.is_empty() {
-                        prepared.context.tool_choice = Some(elfin_ir::ToolChoice::None);
-                    }
+                    // Keep `prepared.context.tool_choice` frozen so the provider
+                    // prompt-cache prefix stays intact; any tool calls emitted in
+                    // this reserve window are dropped below without starting a batch.
                 }
                 let sz = context_byte_size(&prepared.context);
                 (prepared.context, sz, is_ephemeral)
@@ -964,6 +964,29 @@ async fn complete_turn(
         }
         RouteAction::ExecuteTools => {
             state.consecutive_thinking_truncations = 0;
+            if state.budget.in_wall_time_finalize_window() {
+                let mut final_msg = msg;
+                final_msg
+                    .content
+                    .retain(|b| !matches!(b, elfin_ir::ContentBlock::ToolCall { .. }));
+                return match persist_assistant_if_non_empty(
+                    &mut state.journal,
+                    &final_msg,
+                    &state.budget,
+                )
+                .await
+                {
+                    Ok(()) => TurnDirective::Complete {
+                        stop_reason: StopReason::Stop,
+                        final_message: final_msg,
+                    },
+                    Err(error) => {
+                        state
+                            .settle_journal_error(error, Some(final_msg), env.clock.as_ref())
+                            .await
+                    }
+                };
+            }
             run_tool_phase(env, turn, msg, complete_calls, state).await
         }
     }

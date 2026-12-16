@@ -460,11 +460,12 @@ async fn latency_aware_budget_wrapup_reproduces_sqlfmt_and_richlog_timelines() {
 
     let captured = replay_richlog.captured_requests();
     assert_eq!(captured.len(), 3);
+    let prev_turn_body: Value = serde_json::from_str(&captured[1].2).unwrap();
     let final_turn_body: Value = serde_json::from_str(&captured[2].2).unwrap();
     assert_eq!(
-        final_turn_body["tool_choice"],
-        json!("none"),
-        "critical finalize window must set tool_choice=none on the final turn: {final_turn_body}"
+        final_turn_body.get("tool_choice"),
+        prev_turn_body.get("tool_choice"),
+        "critical finalize window must keep tool_choice unchanged to preserve KV-cache prefix: {final_turn_body}"
     );
     assert!(
         final_turn_body["tools"]
