@@ -23,7 +23,7 @@
 
 - Rust 使用独立工具链快照。可用不含外部依赖的小项目运行 `cargo check --offline`，确认 Cargo 能启动编译器。快照不提供宿主的 Cargo 凭据和包缓存。
 - Node.js 运行入口文件若在盘符根目录报 `EPERM: lstat`，可在确认入口是工作区内普通文件后使用 `node --preserve-symlinks-main probe.js`。该参数会保留入口路径，模块依赖仍受原有边界限制。
-- `git --version` 只能验证可执行文件。工作区的 `.git/config` 和钩子受保护，`git status` 也可能被拒绝。需要提交时请在宿主审查变更并提交。生产沙箱下的补丁评分与要求新分支的交付验收应分别记录。
+- `git --version` 只能验证可执行文件。工作区的 `.git` 目录保持只读，`.git/config` 和 `.git/hooks` 受保护拒绝访问，`git status`、新建分支或提交等写操作在标准沙箱内会被拒绝；沙箱内仅允许通过受控只读视图（`shell` 工具的 `baseline_commit` / `delivery_base`）做基线对比与交付前检查，新建分支和提交由宿主侧审查后完成。生产沙箱下的补丁评分与要求新分支的交付验收应分别记录。
 
 ## 2. 离线快照沙箱（`--sandbox <dir>` 子模式）
 
