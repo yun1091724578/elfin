@@ -11,6 +11,6 @@ icacls.exe $temp.FullName
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
-$bin = "$vs\VC\Tools\MSVC$version\bin\Hostx64\x64"
+$bin = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
 if (!(Test-Path "$bin\link.exe")) { throw "Missing MSVC linker" }
 $bin | Out-File -LiteralPath $env:GITHUB_PATH -Encoding utf8 -Append
