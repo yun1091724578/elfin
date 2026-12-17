@@ -3,13 +3,15 @@ use elfin_cli::catalog::{
     lookup_provider_by_model, lookup_provider_preset,
 };
 use elfin_cli::config::{
-    build_provider_config, cli_help_text, resolve_ca_cert_path_with, CliArgs, CliParseOutcome,
-    ProviderPreset, ResolvedUiMode,
+    cli_help_text, resolve_ca_cert_path_with, CliArgs, CliParseOutcome, ProviderPreset,
+    ResolvedUiMode,
 };
 use elfin_cli::io::TerminalIo;
 use elfin_cli::render::Renderer;
 use elfin_cli::settings::{build_live_provider_config, CliSettings};
-use elfin_cli::{CliPlugin, CliService};
+use elfin_cli::{
+    bootstrap_app, build_provider_config, build_provider_config_value, CliPlugin, CliService,
+};
 use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, CompactionStage};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -980,4 +982,166 @@ async fn reasoning_cli_settings_headless_and_interactive_wire_parity() {
     assert_eq!(persisted.reasoning, Some(ReasoningSetting::Max));
     let _ = std::fs::remove_file(&tmp_settings);
     app_int.close().await;
+}
+
+#[tokio::test]
+async fn third_party_openai_relay_preserves_model_compat_and_cli_aligns_tool_timeout() {
+    use elfin_provider::adapters::{openai_completions::OpenAiCompletionsAdapter, ApiAdapter};
+
+    // 1. `--provider openai --api openai-completions --base-url <relay> --model deepseek-v4.1-flash`
+    //    must preserve DeepSeek compat (system role, max_tokens, reasoning_content, thinking).
+    let ds_cfg = build_provider_config_value(
+        ProviderPreset::OpenAi,
+        "openai-completions",
+        "http://1.95.7.203:3000/v1",
+        Some("sk-relay"),
+        "deepseek-v4.1-flash",
+        &[],
+    );
+    let parsed: elfin_provider::ProviderPluginConfig =
+        serde_json::from_value(ds_cfg).expect("valid ProviderPluginConfig");
+    let svc = elfin_provider::ProviderService::new().expect("provider service");
+    svc.apply_config(&parsed).expect("apply_config");
+    let ds_model = svc
+        .resolve_model(&"deepseek-v4.1-flash".into())
+        .expect("resolve deepseek-v4.1-flash");
+    let ds_compat = ds_model.compat.as_ref().expect("deepseek relay compat");
+    assert!(!ds_compat.supports_developer_role);
+    assert!(!ds_compat.supports_store);
+    assert!(!ds_compat.supports_strict_tools);
+    assert_eq!(
+        ds_compat.max_tokens_field,
+        elfin_ir::MaxTokensField::MaxTokens
+    );
+    assert_eq!(
+        ds_compat.thinking_format,
+        elfin_ir::ThinkingFormat::ReasoningContent
+    );
+    assert_eq!(ds_compat.thinking_enable_param.as_deref(), Some("thinking"));
+
+    // Verify wire request sends role="system", max_tokens, reasoning_effort="max", and replays
+    // reasoning_content on active tool-call turns.
+    let ctx = elfin_ir::Context {
+        system_prompt: Some("You are elfin.".to_string()),
+        messages: vec![
+            elfin_ir::Message::user_text("fix bug"),
+            elfin_ir::Message::Assistant(elfin_ir::AssistantMessage {
+                content: vec![
+                    elfin_ir::ContentBlock::Thinking {
+                        thinking: "designing fix".to_string(),
+                        signature: None,
+                        item_id: None,
+                    },
+                    elfin_ir::ContentBlock::ToolCall {
+                        id: "c1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: serde_json::json!({"path": "a.go"}),
+                        raw_arguments: r#"{"path":"a.go"}"#.to_string(),
+                        parse_error: None,
+                        incomplete: false,
+                    },
+                ],
+                api: elfin_ir::Api::OpenAiCompletions,
+                provider: "openai".to_string(),
+                model: "deepseek-v4.1-flash".to_string(),
+                usage: elfin_ir::Usage::default(),
+                stop_reason: elfin_ir::StopReason::ToolUse,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            }),
+            elfin_ir::Message::ToolResult(elfin_ir::ToolResultMessage::new(
+                "c1",
+                "read_file",
+                vec![elfin_ir::UserContent::text("package main")],
+                false,
+                2,
+            )),
+        ],
+        tools: Vec::new(),
+        tool_choice: None,
+    };
+    let built = OpenAiCompletionsAdapter
+        .build_request(
+            &ds_model,
+            &ctx,
+            &elfin_provider::StreamOptions {
+                max_tokens: Some(65_536),
+                reasoning_effort: Some(elfin_ir::ReasoningEffort::Max),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("build wire request");
+    assert_eq!(built.payload["messages"][0]["role"], "system");
+    assert_eq!(built.payload["max_tokens"], 65_536);
+    assert!(built.payload.get("max_completion_tokens").is_none());
+    assert!(built.payload.get("store").is_none());
+    assert_eq!(built.payload["reasoning_effort"], "max");
+    assert_eq!(
+        built.payload["thinking"],
+        serde_json::json!({"type": "enabled"})
+    );
+    assert_eq!(
+        built.payload["messages"][2]["reasoning_content"],
+        "designing fix"
+    );
+
+    // 2. Uncataloged model on third-party relay (e.g. Qwen3 on vLLM) also gets system role +
+    //    max_tokens + same-model reasoning_content replay.
+    let qwen_cfg = build_provider_config_value(
+        ProviderPreset::OpenAi,
+        "openai-completions",
+        "http://localhost:8000/v1",
+        Some("sk-local"),
+        "qwen3-235b-a22b",
+        &[],
+    );
+    let qwen_parsed: elfin_provider::ProviderPluginConfig =
+        serde_json::from_value(qwen_cfg).expect("valid qwen config");
+    let qwen_svc = elfin_provider::ProviderService::new().expect("provider service");
+    qwen_svc.apply_config(&qwen_parsed).expect("apply qwen");
+    let qwen_model = qwen_svc
+        .resolve_model(&"qwen3-235b-a22b".into())
+        .expect("resolve qwen");
+    let qwen_compat = qwen_model.compat.as_ref().expect("qwen relay compat");
+    assert!(!qwen_compat.supports_developer_role);
+    assert_eq!(
+        qwen_compat.max_tokens_field,
+        elfin_ir::MaxTokensField::MaxTokens
+    );
+
+    // 3. CLI aligns engine `default_tool_timeout_ms` with
+    //    `ToolsPluginConfig::max_shell_timeout_ms` (185s > 180s) instead of clamping at 60s.
+    let tools_defaults = elfin_tools::ToolsPluginConfig::default();
+    let expected_timeout = tools_defaults.recommended_engine_tool_timeout_ms();
+    assert!(expected_timeout > tools_defaults.max_shell_timeout_ms);
+    let ws = std::env::temp_dir().join(format!("elfin_cli_timeout_align_{}", std::process::id()));
+    std::fs::create_dir_all(&ws).expect("create temp ws");
+    let args = CliArgs {
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        api_key: Some("test-key".into()),
+        sandbox_mode: elfin_ir::SandboxModeKind::Off,
+        no_web: true,
+        session_dir: None,
+        color: false,
+        ..CliArgs::default()
+    };
+    let with_tools = elfin_cli::app::build_engine_plugin_config(&args, Some(expected_timeout));
+    assert_eq!(with_tools["default_tool_timeout_ms"], expected_timeout);
+    let parsed_engine_cfg: elfin_engine::EnginePluginConfig =
+        serde_json::from_value(with_tools).expect("valid EnginePluginConfig");
+    assert_eq!(
+        parsed_engine_cfg.default_tool_timeout_ms,
+        Some(expected_timeout)
+    );
+    let without_tools = elfin_cli::app::build_engine_plugin_config(&args, None);
+    assert!(without_tools.get("default_tool_timeout_ms").is_none());
+
+    let app = bootstrap_app(&args, Arc::new(CaptureIo::default()))
+        .await
+        .expect("bootstrap_app");
+    assert!(app.root.get(elfin_engine::ENGINE_SERVICE_KEY).is_some());
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&ws);
 }

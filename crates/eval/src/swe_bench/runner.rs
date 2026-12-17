@@ -414,6 +414,7 @@ async fn run_single_swe_task_inner(
                 max_read_lines: cfg.strategy.max_read_lines,
                 ..Default::default()
             };
+            let engine_tool_timeout_ms = tools_cfg.recommended_engine_tool_timeout_ms();
             let prod_guard = if cfg.prod_stack.enabled {
                 let sdir = agent_ws.parent().map(|p| p.join("sessions"));
                 match crate::prod_stack::mount_prod_stack_on_app(
@@ -490,7 +491,7 @@ async fn run_single_swe_task_inner(
                 "default_model": "coder",
                 "approval_mode": "allow_all",
                 "default_system_prompt": sys,
-                "default_tool_timeout_ms": cfg.strategy.max_shell_timeout_ms,
+                "default_tool_timeout_ms": engine_tool_timeout_ms,
                 "enable_soft_budget_notices": cfg.strategy.enable_soft_budget_notices,
                 "soft_budget_warn_pct": cfg.strategy.soft_budget_warn_pct,
                 "soft_budget_final_pct": cfg.strategy.soft_budget_final_pct

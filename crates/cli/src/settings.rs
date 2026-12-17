@@ -1,6 +1,5 @@
-use crate::config::{
-    build_provider_config_value, resolve_ca_cert_path, validate_api_name, CliArgs, ProviderPreset,
-};
+use crate::config::{resolve_ca_cert_path, validate_api_name, CliArgs, ProviderPreset};
+use crate::provider_config::build_provider_config_value;
 use elfin_fs::{atomic_write_bytes, sidecar_lock_path, AtomicWriteOptions, FileLockGuard};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
@@ -714,7 +713,7 @@ mod tests {
         assert_eq!(args.api_key.as_deref(), Some("sk-explicit-123"));
         assert_eq!(args.api_key_env, None);
         assert_eq!(crate::config::required_api_key_env(&args), None);
-        let cfg = crate::config::build_provider_config(&args);
+        let cfg = crate::provider_config::build_provider_config(&args);
         assert_eq!(
             cfg["providers"]["deepseek"]["api_key"].as_str(),
             Some("sk-explicit-123")

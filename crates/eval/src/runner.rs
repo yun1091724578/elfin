@@ -807,8 +807,8 @@ pub(crate) fn build_live_provider_config_with_alias(
     let host = extract_url_host(base_url);
     let model_lower = model.to_ascii_lowercase();
     let known = crate::catalog::lookup_known_model(model);
-    let preset = crate::catalog::lookup_provider_by_host(&host)
-        .or_else(|| crate::catalog::lookup_provider_by_model(model));
+    let host_preset = crate::catalog::lookup_provider_by_host(&host);
+    let preset = host_preset.or_else(|| crate::catalog::lookup_provider_by_model(model));
     let is_reasoning = known
         .map(|s| s.reasoning)
         .unwrap_or_else(|| model_lower.contains("reason"));
@@ -828,8 +828,9 @@ pub(crate) fn build_live_provider_config_with_alias(
     provider_entry.insert("api".to_string(), json!(api_wire));
     provider_entry.insert("base_url".to_string(), json!(base_url));
     provider_entry.insert("api_key".to_string(), json!(api_key_ref));
-    if let Some(compat) = preset.and_then(|p| p.compat_by_api.get(api_wire)) {
-        provider_entry.insert("compat".to_string(), compat.clone());
+    if let Some(compat) = crate::catalog::resolve_api_compat(host_preset, api_wire, base_url, model)
+    {
+        provider_entry.insert("compat".to_string(), compat);
     }
 
     let mut model_entry = serde_json::Map::new();

@@ -153,7 +153,7 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
             "disabled (use file/search tools)"
         }
     } else if enable_shell {
-        "sh (enabled)"
+        "bash/sh (enabled)"
     } else {
         "disabled (use file/search tools)"
     };
@@ -189,7 +189,7 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
         );
         if enable_shell {
             push_unique(if cfg!(windows) {
-                r#"Windows direct process example {"command":"python","argv":["-B","-"],"stdin":"print(42)"}. Put flags in argv only. Send multiline code via stdin. Shell pipelines report only the outer exit."#
+                r#"Windows cmd.exe: chain with && (not ;), use tail_bytes/read_file/search_files instead of head/tail/grep/ls/cat, direct exec {"command":"python","argv":["-B","-"],"stdin":"..."} for multiline scripts. Shell pipelines report only the outer exit."#
             } else {
                 "For one process put only its executable in command, flags in argv and optional input in stdin. Shell pipelines report only the outer exit."
             });

@@ -173,17 +173,91 @@ pub fn lookup_provider_by_host(host: &str) -> Option<&'static ProviderPresetSpec
 }
 
 /// Look up a declarative provider preset whose `model_prefixes` matches `model`
-/// (case-insensitive prefix match).
+/// (case-insensitive prefix match, also resolving OpenRouter/gateway-style `vendor/model` IDs).
 pub fn lookup_provider_by_model(model: &str) -> Option<&'static ProviderPresetSpec> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
-    catalog().providers.iter().find(|p| {
-        p.model_prefixes
-            .iter()
-            .any(|prefix| lower.starts_with(&prefix.to_ascii_lowercase()))
-    })
+    let match_prefix = |candidate: &str| {
+        catalog().providers.iter().find(|p| {
+            p.model_prefixes
+                .iter()
+                .any(|prefix| candidate.starts_with(&prefix.to_ascii_lowercase()))
+        })
+    };
+    if let Some(found) = match_prefix(&lower) {
+        return Some(found);
+    }
+    if let Some((ns, suffix)) = lower.split_once('/') {
+        let suffix = suffix.trim();
+        if !suffix.is_empty() {
+            if let Some(found) = match_prefix(suffix) {
+                return Some(found);
+            }
+        }
+        let ns = ns.trim();
+        if !ns.is_empty() {
+            if let Some(found) = lookup_provider_preset(ns) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn overlay_json_object(target: &mut serde_json::Map<String, Value>, layer: &Value) {
+    if let Some(obj) = layer.as_object() {
+        for (k, v) in obj {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// Resolve merged API-level wire compatibility overrides from three layers in ascending precedence:
+///
+/// 1. Safe generic third-party `openai-completions` relay defaults (`role: "system"`, `max_tokens`,
+///    no OpenAI-only `store` or `strict` tools) whenever calling a non-official OpenAI-compatible
+///    gateway/aggregator for any non-OpenAI model (DeepSeek, Kimi, Qwen, GLM, MiniMax, vLLM, etc.).
+/// 2. Model-family compatibility declared in `catalog/models.json` via [`lookup_provider_by_model`]
+///    (e.g. `thinking_format: "reasoning_content"`, `thinking_enable_param`, `supports_temperature`).
+/// 3. Endpoint-preset compatibility declared on `endpoint_preset` (e.g. OpenRouter `session_id_header`).
+///
+/// Official OpenAI endpoints (`api.openai.com`) and OpenAI models keep native `OpenAiCompat::default()`.
+pub fn resolve_api_compat(
+    endpoint_preset: Option<&ProviderPresetSpec>,
+    api: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Option<Value> {
+    let model_preset = lookup_provider_by_model(model_id);
+    let is_official_openai =
+        lookup_provider_preset("openai").is_some_and(|p| matches_official_host(p, base_url));
+    let is_generic_openai_endpoint =
+        endpoint_preset.is_none_or(|p| matches!(p.name.as_str(), "openai" | "openrouter"));
+    let is_openai_model = model_preset.is_some_and(|p| p.name == "openai");
+
+    let mut merged = serde_json::Map::new();
+    if api == "openai-completions"
+        && !is_official_openai
+        && is_generic_openai_endpoint
+        && !is_openai_model
+    {
+        merged.insert("supports_store".to_string(), Value::Bool(false));
+        merged.insert("supports_developer_role".to_string(), Value::Bool(false));
+        merged.insert(
+            "max_tokens_field".to_string(),
+            Value::String("max_tokens".to_string()),
+        );
+        merged.insert("supports_strict_tools".to_string(), Value::Bool(false));
+    }
+    if let Some(layer) = model_preset.and_then(|p| p.compat_by_api.get(api)) {
+        overlay_json_object(&mut merged, layer);
+    }
+    if let Some(layer) = endpoint_preset.and_then(|p| p.compat_by_api.get(api)) {
+        overlay_json_object(&mut merged, layer);
+    }
+    (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
 /// Returns `true` when `base_url` uses a safe default HTTPS origin whose host matches one of
@@ -584,5 +658,105 @@ mod tests {
             ]
         }"#;
         assert!(parse_catalog_json(dup).is_err());
+    }
+
+    #[test]
+    fn resolve_api_compat_unifies_relays_model_families_and_official_openai() {
+        // Namespaced model IDs resolve their model-family preset cleanly.
+        assert_eq!(
+            lookup_provider_by_model("deepseek/deepseek-v4.1-flash").map(|p| p.name.as_str()),
+            Some("deepseek")
+        );
+        assert_eq!(
+            lookup_provider_by_model("moonshotai/kimi-k2.5").map(|p| p.name.as_str()),
+            Some("moonshot")
+        );
+        assert_eq!(
+            lookup_provider_by_model("openai/o3").map(|p| p.name.as_str()),
+            Some("openai")
+        );
+        assert!(lookup_provider_by_model("qwen3-235b-a22b").is_none());
+
+        let openai = lookup_provider_preset("openai");
+        let openrouter = lookup_provider_preset("openrouter");
+
+        // 1. Official OpenAI endpoint + OpenAI model keeps native OpenAI defaults (None override).
+        assert_eq!(
+            resolve_api_compat(
+                openai,
+                "openai-completions",
+                "https://api.openai.com/v1",
+                "o3"
+            ),
+            None
+        );
+
+        // 2. Third-party OpenAI-compatible gateway (`--provider openai --base-url ...`) serving
+        //    DeepSeek inherits DeepSeek's full wire compat (reasoning_content, system role, max_tokens).
+        let ds_relay = resolve_api_compat(
+            openai,
+            "openai-completions",
+            "http://1.95.7.203:3000/v1",
+            "deepseek-v4.1-flash",
+        )
+        .expect("deepseek relay compat");
+        assert_eq!(ds_relay["thinking_format"], "reasoning_content");
+        assert_eq!(ds_relay["supports_developer_role"], false);
+        assert_eq!(ds_relay["max_tokens_field"], "max_tokens");
+        assert_eq!(ds_relay["thinking_enable_param"], "thinking");
+        assert_eq!(ds_relay["supports_store"], false);
+        assert_eq!(ds_relay["supports_strict_tools"], false);
+
+        // 3. Third-party OpenAI-compatible gateway serving ANY uncataloged model (Qwen3/GLM/vLLM)
+        //    gets safe universal OpenAI-compat defaults (system role, max_tokens, no store/strict).
+        let qwen_relay = resolve_api_compat(
+            openai,
+            "openai-completions",
+            "http://localhost:8000/v1",
+            "qwen3-235b-a22b",
+        )
+        .expect("generic relay compat");
+        assert_eq!(qwen_relay["supports_developer_role"], false);
+        assert_eq!(qwen_relay["max_tokens_field"], "max_tokens");
+        assert_eq!(qwen_relay["supports_store"], false);
+        assert_eq!(qwen_relay["supports_strict_tools"], false);
+        assert!(qwen_relay.get("thinking_enable_param").is_none());
+
+        // 4. OpenRouter merges model-family compat AND endpoint-specific session header.
+        let or_ds = resolve_api_compat(
+            openrouter,
+            "openai-completions",
+            "https://openrouter.ai/api/v1",
+            "deepseek/deepseek-v4.1-flash",
+        )
+        .expect("openrouter deepseek compat");
+        assert_eq!(or_ds["thinking_format"], "reasoning_content");
+        assert_eq!(or_ds["supports_developer_role"], false);
+        assert_eq!(or_ds["max_tokens_field"], "max_tokens");
+        assert_eq!(or_ds["session_id_header"], "x-session-id");
+
+        let or_kimi = resolve_api_compat(
+            openrouter,
+            "openai-completions",
+            "https://openrouter.ai/api/v1",
+            "moonshotai/kimi-k2.5",
+        )
+        .expect("openrouter kimi compat");
+        assert_eq!(or_kimi["thinking_format"], "reasoning_content");
+        assert_eq!(or_kimi["supports_temperature"], false);
+        assert_eq!(or_kimi["supports_developer_role"], false);
+        assert_eq!(or_kimi["session_id_header"], "x-session-id");
+
+        // 5. OpenRouter serving OpenAI `openai/o3` preserves OpenAI defaults + session header.
+        let or_o3 = resolve_api_compat(
+            openrouter,
+            "openai-completions",
+            "https://openrouter.ai/api/v1",
+            "openai/o3",
+        )
+        .expect("openrouter o3 compat");
+        assert_eq!(or_o3["session_id_header"], "x-session-id");
+        assert!(or_o3.get("supports_developer_role").is_none());
+        assert!(or_o3.get("max_tokens_field").is_none());
     }
 }

@@ -156,11 +156,15 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
                 PendingWireItem::Assistant(asst) => {
                     let include_reasoning =
                         !options.disable_reasoning && last_wire_user_pos.is_none_or(|u| pos > u);
+                    let same_chat_model = asst.api == Api::OpenAiCompletions
+                        && asst.provider == model.provider
+                        && asst.model == model.id;
                     if let Some(v) = encode_assistant_message(
                         asst,
                         &compat,
                         include_reasoning,
                         model.reasoning && !options.disable_reasoning,
+                        same_chat_model,
                     ) {
                         wire_messages.push(v);
                     }
@@ -324,6 +328,7 @@ fn encode_assistant_message(
     compat: &OpenAiCompat,
     include_reasoning: bool,
     model_reasoning: bool,
+    same_chat_model: bool,
 ) -> Option<Value> {
     let mut text_buf = String::new();
     let mut refusal_buf = String::new();
@@ -374,12 +379,21 @@ fn encode_assistant_message(
         }
     }
 
+    let explicit_reasoning_content = matches!(
+        compat.thinking_format,
+        crate::types::ThinkingFormat::ReasoningContent
+    );
+    // Protocol-level self-consistency: if the exact same `/chat/completions` model just emitted
+    // reasoning deltas during an in-flight tool-call chain in the current user turn, preserve
+    // `reasoning_content` even for uncataloged OpenAI-compatible models (e.g. Qwen3/GLM/vLLM).
+    // Official OpenAI `/chat/completions` never emits `delta.reasoning_content`, so `thinking_buf`
+    // remains empty there.
+    let same_model_interleaved_reasoning =
+        same_chat_model && !thinking_buf.is_empty() && !tool_calls.is_empty();
     let emit_thinking = include_reasoning
-        && matches!(
-            compat.thinking_format,
-            crate::types::ThinkingFormat::ReasoningContent
-        )
-        && (!thinking_buf.is_empty() || (model_reasoning && !tool_calls.is_empty()));
+        && ((explicit_reasoning_content
+            && (!thinking_buf.is_empty() || (model_reasoning && !tool_calls.is_empty())))
+            || same_model_interleaved_reasoning);
 
     if text_buf.is_empty() && refusal_buf.is_empty() && tool_calls.is_empty() && !emit_thinking {
         return None;

@@ -1,10 +1,11 @@
-use crate::config::{build_provider_config, CliArgs};
+use crate::config::CliArgs;
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
 use crate::prompt::{
     build_dynamic_workspace_system_prompt_with_trust, build_root_project_guidance_block,
     workspace_has_project_guidance_file,
 };
+use crate::provider_config::build_provider_config;
 use crate::service::{ProviderConfigUpdater, WebToggleFn};
 use crate::settings::{default_mcp_pins_path, validate_host_state_path_outside_workspace};
 use crate::trust::{default_trust_path, is_workspace_trusted_sync, trust_workspace_sync};
@@ -233,6 +234,32 @@ pub fn provider_settings_updater(fiber: Arc<corin::core::Fiber>) -> ProviderConf
             Ok(())
         })
     })
+}
+
+/// Build `engine@1` plugin configuration for CLI startup, aligning `default_tool_timeout_ms`
+/// with the mounted `tools@1` ceiling so bounded long `shell`/`proc_poll` calls finish cleanly.
+pub fn build_engine_plugin_config(
+    args: &CliArgs,
+    engine_tool_timeout_ms: Option<u64>,
+) -> serde_json::Value {
+    let mut engine_cfg = json!({
+        "default_model": args.model,
+        "require_session_service": args.session_dir.is_some(),
+        "require_context_service": true,
+        "read_only_mode": args.read_only,
+        "spill_dir": args.spill_dir,
+        "default_budget": {
+            "max_turns": args.max_turns,
+            "max_tool_calls": args.max_tool_calls,
+            "max_wall_time_ms": args.max_wall_time_ms,
+            "max_cost_usd": args.max_cost_usd,
+        },
+        "approval_mode": "fail_closed_writes",
+    });
+    if let Some(ms) = engine_tool_timeout_ms {
+        engine_cfg["default_tool_timeout_ms"] = json!(ms);
+    }
+    engine_cfg
 }
 
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
@@ -481,6 +508,10 @@ async fn bootstrap_app_inner(
         args.json_output,
     ));
 
+    let engine_tool_timeout_ms = tools_config
+        .as_ref()
+        .map(ToolsPluginConfig::recommended_engine_tool_timeout_ms);
+
     let host_handle = mount_host_stack(
         app,
         HostStackConfig {
@@ -590,20 +621,7 @@ async fn bootstrap_app_inner(
             workspace_trusted,
         )
     }));
-    let engine_cfg = json!({
-        "default_model": args.model,
-        "require_session_service": args.session_dir.is_some(),
-        "require_context_service": true,
-        "read_only_mode": args.read_only,
-        "spill_dir": args.spill_dir,
-        "default_budget": {
-            "max_turns": args.max_turns,
-            "max_tool_calls": args.max_tool_calls,
-            "max_wall_time_ms": args.max_wall_time_ms,
-            "max_cost_usd": args.max_cost_usd,
-        },
-        "approval_mode": "fail_closed_writes",
-    });
+    let engine_cfg = build_engine_plugin_config(args, engine_tool_timeout_ms);
     let engine = Arc::new(engine);
     let engine_fiber = app
         .plugin(engine.clone(), engine_cfg)

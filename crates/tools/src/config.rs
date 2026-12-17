@@ -199,6 +199,15 @@ impl Default for ToolsPluginConfig {
 }
 
 impl ToolsPluginConfig {
+    /// Recommended outer engine/RPC per-tool timeout that gives bounded `shell` / `proc_poll`
+    /// calls headroom above `max_shell_timeout_ms` to drain output and return cleanly rather than
+    /// aborting at the RPC layer as `[TOOL_OUTCOME_UNKNOWN]`.
+    pub fn recommended_engine_tool_timeout_ms(&self) -> u64 {
+        self.max_shell_timeout_ms
+            .saturating_add(5_000)
+            .min(MAX_SAFE_TIMEOUT_MS)
+    }
+
     pub fn with_workspace_root(mut self, root: impl Into<String>) -> Self {
         self.workspace_root = Some(root.into());
         self

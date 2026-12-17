@@ -5,7 +5,7 @@ pub(crate) use elfin_ir::catalog::{
     all_known_models, all_provider_presets, catalog, default_max_tokens_for_model, host_matches,
     is_safe_https_default_origin, lookup_known_model, lookup_provider_by_host,
     lookup_provider_by_model, lookup_provider_preset, matches_official_host, parse_catalog_json,
-    KnownModelSpec, ModelCatalog, ProviderPresetSpec,
+    resolve_api_compat, KnownModelSpec, ModelCatalog, ProviderPresetSpec,
 };
 
 #[cfg(test)]

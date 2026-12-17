@@ -33,7 +33,8 @@ pub use canonical::{canonical_json_string, to_canonical_json_vec, CanonicalJson}
 pub use catalog::{
     all_known_models, all_provider_presets, catalog, default_max_tokens_for_model,
     lookup_known_model, lookup_provider_by_host, lookup_provider_by_model, lookup_provider_preset,
-    matches_official_host, parse_catalog_json, KnownModelSpec, ModelCatalog, ProviderPresetSpec,
+    matches_official_host, parse_catalog_json, resolve_api_compat, KnownModelSpec, ModelCatalog,
+    ProviderPresetSpec,
 };
 pub use context::{
     compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,

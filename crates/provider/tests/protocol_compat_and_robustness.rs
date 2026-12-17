@@ -1136,3 +1136,140 @@ async fn compat_merge_known_models_responses_strict_completions_decoder_and_erro
     let cf_522 = ProviderError::from_http_status(522, "origin timeout", None);
     assert!(cf_522.is_retryable_before_first_chunk(false));
 }
+
+#[test]
+fn openai_completions_preserves_same_model_interleaved_reasoning_for_uncataloged_models() {
+    let model = Model::openai_completions("qwen3-235b-a22b", "http://localhost:8000/v1");
+    let make_asst = |api: Api, provider: &str, m: &str, thought: &str, call_id: Option<&str>| {
+        let mut content = vec![ContentBlock::Thinking {
+            thinking: thought.to_string(),
+            signature: None,
+            item_id: None,
+        }];
+        if let Some(cid) = call_id {
+            content.push(ContentBlock::ToolCall {
+                id: cid.to_string(),
+                name: "read".to_string(),
+                arguments: json!({"path": "a.rs"}),
+                raw_arguments: r#"{"path":"a.rs"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            });
+        }
+        Message::Assistant(AssistantMessage {
+            content,
+            api,
+            provider: provider.to_string(),
+            model: m.to_string(),
+            usage: Usage::default(),
+            stop_reason: if call_id.is_some() {
+                StopReason::ToolUse
+            } else {
+                StopReason::Stop
+            },
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        })
+    };
+
+    let ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("turn 1"),
+            make_asst(
+                Api::OpenAiCompletions,
+                "openai",
+                "qwen3-235b-a22b",
+                "prior user turn thought",
+                Some("c0"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c0",
+                "read",
+                vec![UserContent::text("ok0")],
+                false,
+                2,
+            )),
+            Message::user_text("turn 2"),
+            make_asst(
+                Api::AnthropicMessages,
+                "anthropic",
+                "claude-sonnet-4-5",
+                "foreign thought",
+                Some("c1"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "read",
+                vec![UserContent::text("ok1")],
+                false,
+                3,
+            )),
+            make_asst(
+                Api::OpenAiCompletions,
+                "openai",
+                "qwen3-235b-a22b",
+                "active qwen3 thought",
+                Some("c2"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c2",
+                "read",
+                vec![UserContent::text("ok2")],
+                false,
+                4,
+            )),
+        ],
+        tools: vec![elfin_provider::ToolDefinition {
+            name: "read".to_string(),
+            description: "read".to_string(),
+            parameters: json!({"type": "object"}),
+            strict: None,
+        }],
+        tool_choice: None,
+    };
+
+    let built = OpenAiCompletionsAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let msgs = built.payload["messages"].as_array().unwrap();
+    assert!(
+        msgs[1].get("reasoning_content").is_none(),
+        "prior user turn must drop reasoning_content: {:?}",
+        msgs[1]
+    );
+    assert!(
+        msgs[4].get("reasoning_content").is_none(),
+        "cross-model assistant must not emit reasoning_content: {:?}",
+        msgs[4]
+    );
+    assert_eq!(
+        msgs[6]["reasoning_content"], "active qwen3 thought",
+        "same-model in-flight tool turn must preserve reasoning_content: {:?}",
+        msgs[6]
+    );
+
+    let disabled = OpenAiCompletionsAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                disable_reasoning: true,
+                ..Default::default()
+            },
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    assert!(
+        disabled.payload["messages"][6]
+            .get("reasoning_content")
+            .is_none(),
+        "disable_reasoning=true must suppress reasoning_content"
+    );
+}
