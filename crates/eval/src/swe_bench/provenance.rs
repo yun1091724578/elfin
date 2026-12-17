@@ -85,6 +85,7 @@ pub fn comparable(a: &SweEvalReport, b: &SweEvalReport) -> Result<(), String> {
         || x.verifier_id != y.verifier_id
         || a.agent != b.agent
         || a.model != b.model
+        || a.reasoning_effort != b.reasoning_effort
         || a.patch_source != b.patch_source
         || a.host_os != b.host_os
         || a.approval_mode != b.approval_mode

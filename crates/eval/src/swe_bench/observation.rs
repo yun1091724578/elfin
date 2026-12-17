@@ -482,6 +482,7 @@ pub(super) fn report(
     };
 
     let require_commit = cfg.needs_commit();
+    let is_native_runner = cfg.is_native_runner();
     let attribution_summary = Some(summarize_report_attribution(&results));
     let governance = Some(compute_governance_summary(
         &results,
@@ -536,6 +537,11 @@ pub(super) fn report(
             String::new()
         } else {
             cfg.model
+        },
+        reasoning_effort: if is_native_runner {
+            cfg.reasoning.map(|setting| setting.as_str().to_string())
+        } else {
+            None
         },
         tasks_total: n,
         tasks_resolved: resolved_cnt,

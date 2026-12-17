@@ -34,6 +34,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         agent: "elfin".to_string(),
         split: "dev".to_string(),
         model: "m".to_string(),
+        reasoning_effort: None,
         tasks_total: 2,
         tasks_delivered: None,
         require_new_branch: false,
@@ -596,6 +597,18 @@ fn fixed_ruler_comparison_enforces_provenance_and_computes_exact_sign_test() {
         .f2p_selection = "drifted".into();
     assert!(compare_swe_reports(&base, &node_drift).is_err());
 
+    let mut reasoning_drift = mock_report(1.0, 1.0, true);
+    reasoning_drift.reasoning_effort = Some("max".into());
+    assert!(compare_swe_reports(&base, &reasoning_drift).is_err());
+
+    let mut base_max = mock_report(0.5, 0.8, true);
+    base_max.reasoning_effort = Some("max".into());
+    assert!(compare_swe_reports(&base_max, &reasoning_drift).is_ok());
+
+    let mut reasoning_low = mock_report(1.0, 1.0, true);
+    reasoning_low.reasoning_effort = Some("low".into());
+    assert!(compare_swe_reports(&base_max, &reasoning_low).is_err());
+
     // 2. Exact two-sided binomial sign-test matching audited 20-task replay (wins=4, losses=2 -> 0.6875).
     assert!(
         (two_sided_sign_test_p_value(4, 2) - 0.6875).abs() < 1e-12,
@@ -742,4 +755,47 @@ fn governance_summary_computes_precision_false_done_coverage_and_repeat_variance
     let mut drifted = r1.clone();
     drifted.inputs.as_mut().unwrap().verifier_id = "changed-ruler".into();
     assert!(aggregate_repeated_reports(&[r1, drifted]).is_err());
+}
+
+#[test]
+fn swe_eval_config_validate_fails_closed_for_non_native_combinations() {
+    let native = SweEvalConfig {
+        reasoning: Some(elfin_ir::ReasoningSetting::Max),
+        ..SweEvalConfig::default()
+    };
+    assert!(native.is_native_runner());
+    assert!(native.validate().is_ok());
+
+    let ext_reasoning = SweEvalConfig {
+        external_agent: Some("dsh".into()),
+        ..native.clone()
+    };
+    assert!(!ext_reasoning.is_native_runner());
+    assert!(ext_reasoning.validate().is_err());
+
+    let pi_reasoning = SweEvalConfig {
+        pi_cli: Some(std::path::PathBuf::from("pi")),
+        ..native.clone()
+    };
+    assert!(pi_reasoning.validate().is_err());
+
+    let replay_reasoning = SweEvalConfig {
+        replay_dir: Some(std::path::PathBuf::from("replay")),
+        ..native
+    };
+    assert!(replay_reasoning.validate().is_err());
+
+    let both_external = SweEvalConfig {
+        external_agent: Some("dsh".into()),
+        pi_cli: Some(std::path::PathBuf::from("pi")),
+        ..SweEvalConfig::default()
+    };
+    assert!(both_external.validate().is_err());
+
+    let ext_prod = SweEvalConfig {
+        external_agent: Some("dsh".into()),
+        prod_stack: crate::ProdStackOptions::enabled_defaults(),
+        ..SweEvalConfig::default()
+    };
+    assert!(ext_prod.validate().is_err());
 }

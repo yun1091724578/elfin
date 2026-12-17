@@ -723,6 +723,7 @@ pub struct SweEvalConfig {
     pub task_filter: Vec<String>,
     pub base_url: String,
     pub model: String,
+    pub reasoning: Option<elfin_ir::ReasoningSetting>,
     pub max_turns: u32,
     pub max_tool_calls: u32,
     pub max_wall_time_ms: u64,
@@ -734,6 +735,42 @@ pub struct SweEvalConfig {
 impl SweEvalConfig {
     pub fn needs_commit(&self) -> bool {
         self.require_commit || self.require_new_branch
+    }
+
+    pub fn is_native_runner(&self) -> bool {
+        self.replay_dir.is_none() && self.external_agent.is_none() && self.pi_cli.is_none()
+    }
+
+    /// Fail-closed SSOT validation for all SWE runner mode & native-only option combinations.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.replay_dir.is_some()
+            && (self.pi_cli.is_some()
+                || self.external_agent.is_some()
+                || self.artifact_dir.is_some())
+        {
+            return Err("replay reads existing artifacts and cannot launch another agent or overwrite artifacts".into());
+        }
+        if self.pi_cli.is_some() && self.external_agent.is_some() {
+            return Err("cannot combine `--swe-pi-cli` with `--swe-external-agent`".into());
+        }
+        if !self.is_native_runner() {
+            if self.prod_stack.enabled {
+                return Err("--prod-stack requires the native Elfin SWE runner".into());
+            }
+            if self.needs_commit() {
+                return Err("delivery checks require a live Elfin workspace".into());
+            }
+            if self.reasoning.is_some() {
+                return Err(
+                    "`--swe-reasoning-effort` requires the native Elfin SWE runner (fail-closed)"
+                        .into(),
+                );
+            }
+        }
+        if self.prod_stack.enabled {
+            self.prod_stack.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -758,6 +795,7 @@ impl Default for SweEvalConfig {
             task_filter: Vec::new(),
             base_url: "https://api.deepseek.com/v1".to_string(),
             model: "deepseek-flash".to_string(),
+            reasoning: None,
             max_turns: 200,
             max_tool_calls: 320,
             max_wall_time_ms: 900_000,
@@ -933,6 +971,8 @@ pub struct SweEvalReport {
     pub approval_mode: String,
     pub split: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub tasks_total: usize,
     pub tasks_resolved: usize,
     /// Report separately from patch correctness for clean, commit-required runs.

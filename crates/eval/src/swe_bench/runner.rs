@@ -517,6 +517,7 @@ async fn run_single_swe_task_inner(
                 max_wall_time_ms: Some(cfg.max_wall_time_ms),
                 max_cost_usd: None,
             });
+            elfin_ir::ReasoningSetting::apply_to(cfg.reasoning, &mut req.provider_options);
             let run_res: Result<RunResult, String> = match engine
                 .run_stream_with(req, CallOptions::new())
             {
@@ -992,21 +993,7 @@ use std::sync::Arc;
 
 /// Run live DeepSWE task-success-rate evaluation across selected verified tasks.
 pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
-    if cfg.replay_dir.is_some()
-        && (cfg.pi_cli.is_some() || cfg.external_agent.is_some() || cfg.artifact_dir.is_some())
-    {
-        return Err("replay reads existing artifacts and cannot launch another agent or overwrite artifacts".into());
-    }
-    if cfg.prod_stack.enabled
-        && (cfg.replay_dir.is_some() || cfg.external_agent.is_some() || cfg.pi_cli.is_some())
-    {
-        return Err("--prod-stack requires the native Elfin SWE runner".into());
-    }
-    if cfg.needs_commit()
-        && (cfg.replay_dir.is_some() || cfg.external_agent.is_some() || cfg.pi_cli.is_some())
-    {
-        return Err("delivery checks require a live Elfin workspace".into());
-    }
+    cfg.validate()?;
     let loopback = cfg.replay_dir.is_some() || is_loopback(&cfg.base_url);
     if let Some(cli) = &cfg.pi_cli {
         let base_trimmed = cfg.base_url.trim();
