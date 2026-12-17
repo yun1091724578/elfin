@@ -386,11 +386,24 @@ fn exec_edit_file_inner(
         let mut matches = working.matches(&norm_old).count();
         let mut explicit_span: Option<(usize, usize)> = None;
         if matches == 0 && !hunk.replace_all {
-            if let Ok((s, e, indent_adj)) = find_unique_fuzzy_text_span(&working, &norm_old) {
-                explicit_span = Some((s, e));
-                norm_old = working[s..e].to_string();
-                norm_new = indent_adj.apply_to_text(&norm_new);
-                matches = 1;
+            match find_unique_fuzzy_text_span(&working, &norm_old) {
+                Ok((s, e, indent_adj)) => {
+                    explicit_span = Some((s, e));
+                    norm_old = working[s..e].to_string();
+                    norm_new = indent_adj.apply_to_text(&norm_new);
+                    matches = 1;
+                }
+                Err(crate::fs_tools::common::FuzzyMatchError::Ambiguous(starts)) => {
+                    let hay_lines: Vec<&str> = working.split('\n').collect();
+                    let locations = crate::fs_tools::common::format_ambiguous_line_matches(
+                        &hay_lines, &starts, 8,
+                    );
+                    return Ok(ToolExecutionOutput::err_text(format_hunk_err(format!(
+                        "old_text matched {} locations fuzzily in `{rel}`; provide more surrounding context or set replace_all: true:{locations}",
+                        starts.len()
+                    ))));
+                }
+                Err(crate::fs_tools::common::FuzzyMatchError::NotFound) => {}
             }
         }
         if matches == 0 {

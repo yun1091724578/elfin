@@ -665,3 +665,167 @@ async fn p1_apply_patch_accepts_input_alias() {
         "hello alias\n"
     );
 }
+
+#[tokio::test]
+async fn p1_ambiguous_match_reports_line_numbers_in_both_apply_patch_and_edit_file() {
+    let ws = TempWorkspace::new("ambiguous_line_diag");
+    let sample = "def first():\n    return None\n\ndef second():\n    return None\n";
+    std::fs::write(ws.path().join("dup.py"), sample).unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_write: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let _ = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "r1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "dup.py" }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+
+    let patch_err = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ap_amb".into(),
+                name: "apply_patch".into(),
+                arguments: json!({
+                    "patch": "*** Begin Patch\n*** Update File: dup.py\n@@\n-    return None\n+    return 1\n*** End Patch\n"
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(patch_err.is_error);
+    let patch_text = text_of(&patch_err);
+    assert!(
+        patch_text.contains("line 2:")
+            && patch_text.contains("line 5:")
+            && patch_text.contains("def first()")
+            && patch_text.contains("def second()"),
+        "apply_patch ambiguous error must list matching line numbers and context: {patch_text}"
+    );
+
+    // Fuzzy ambiguous match in edit_file (trailing whitespace breaks exact match so fuzzy fires).
+    let edit_err = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ed_amb".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "dup.py",
+                    "old_text": "    return None   ",
+                    "new_text": "    return 1"
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(edit_err.is_error);
+    let edit_text = text_of(&edit_err);
+    assert!(
+        edit_text.contains("matched 2 locations fuzzily")
+            && edit_text.contains("line 2:")
+            && edit_text.contains("line 5:"),
+        "edit_file must surface fuzzy ambiguous line locations instead of reporting not-found: {edit_text}"
+    );
+}
+
+#[tokio::test]
+async fn p1_shell_accepts_argv_only_and_preserves_security_guards() {
+    let ws = TempWorkspace::new("argv_only_shell");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    #[cfg(windows)]
+    let argv_payload = json!([
+        std::env::var("COMSPEC").unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".into()),
+        "/C",
+        "echo",
+        "argv-only-ok"
+    ]);
+    #[cfg(not(windows))]
+    let argv_payload = json!(["/bin/echo", "argv-only-ok"]);
+
+    let ok = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ao1".into(),
+                name: "shell".into(),
+                arguments: json!({ "argv": argv_payload }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok.is_error, "{}", text_of(&ok));
+    assert!(text_of(&ok).contains("argv-only-ok"), "{}", text_of(&ok));
+    assert_eq!(
+        ok.metadata.as_ref().and_then(|m| m.get("shell_program")),
+        Some(&json!("direct"))
+    );
+
+    let empty_rej = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ao_empty".into(),
+                name: "shell".into(),
+                arguments: json!({ "argv": [] }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(empty_rej.is_error, "empty argv without command must fail");
+
+    #[cfg(windows)]
+    {
+        let bat_rej = svc
+            .execute(
+                ToolExecutionRequest {
+                    scope: None,
+                    tool_call_id: "ao_bat".into(),
+                    name: "shell".into(),
+                    arguments: json!({ "argv": ["evil.bat", "arg1"] }),
+                    timeout_ms: None,
+                    session_id: None,
+                    run_id: None,
+                },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(
+            bat_rej.is_error,
+            "argv-only Windows batch script must still be rejected: {}",
+            text_of(&bat_rej)
+        );
+    }
+}

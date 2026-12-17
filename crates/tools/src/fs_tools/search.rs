@@ -1,4 +1,6 @@
-use super::common::{default_true, read_text_file_bounded, truncate_line};
+use super::common::{
+    default_true, read_non_binary_bytes_into, read_text_file_bounded, truncate_line,
+};
 use super::regex_engine::{contains_ascii_ci, SimpleRegex};
 use super::targets::{test_path, Targets};
 use crate::config::ToolsPluginConfig;
@@ -196,12 +198,10 @@ fn exec_search_files_inner(
     let mut capped_files = 0usize;
 
     let start_dir_for_glob = start_path.is_dir().then(|| start_path.clone());
+    let mut file_scratch: Vec<u8> = Vec::new();
     let mut process_file = |file: PathBuf| -> bool {
         if cancel.is_cancelled() {
             return false;
-        }
-        if sandbox.is_sensitive_canonical(&file) {
-            return true;
         }
         let rel = sandbox.display_rel(&file);
         if let Some(pat) = glob {
@@ -240,10 +240,24 @@ fn exec_search_files_inner(
             return true;
         };
 
-        let Ok((_, text)) = read_text_file_bounded(&file, cfg.max_file_bytes) else {
+        if read_non_binary_bytes_into(&file, cfg.max_file_bytes, &mut file_scratch).is_err() {
+            return true;
+        }
+        // Whole-buffer byte pre-filter: skip UTF-8 validation and line splitting on non-matching
+        // files (especially large generated fixtures/snapshots).
+        if let Some(finder) = &literal_cs_finder {
+            if finder.find(&file_scratch).is_none() {
+                return true;
+            }
+        } else if let Some((ref lower, first_lo, first_hi)) = literal_ci_ascii {
+            if !contains_ascii_ci(&file_scratch, lower, first_lo, first_hi) {
+                return true;
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&file_scratch) else {
             return true;
         };
-        let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut line_matches = |line: &str| -> bool {
             if let (Some(re), Some(exec)) = (&compiled_regex, &mut regex_exec) {
                 re.is_match(line, exec)
@@ -318,7 +332,9 @@ fn exec_search_files_inner(
 
     let start_rel = sandbox.display_rel(&start_path);
     if start_path.is_file() {
-        let _ = process_file(start_path);
+        if !sandbox.is_sensitive_canonical(&start_path) {
+            let _ = process_file(start_path);
+        }
     } else {
         let initial_gitignore = if cfg.respect_gitignore {
             preload_ancestor_gitignore(sandbox, &start_path)

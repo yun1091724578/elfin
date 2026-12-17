@@ -16,8 +16,9 @@ pub(crate) use poll::{exec_proc_poll, proc_poll_spec};
 pub(crate) use state::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
 
 use super::platform::{
-    build_invocation_command, format_partial_streams, resolve_shell_cwd, resolve_shell_program,
-    validate_shell_invocation, ShellInvocation, TempOutputFiles,
+    build_invocation_command, format_partial_streams, normalize_shell_command_and_argv,
+    resolve_shell_cwd, resolve_shell_program, validate_shell_invocation, ShellInvocation,
+    TempOutputFiles,
 };
 use super::sandbox_seam::{launch_shell_with_boundary, ShellExecutionBoundary, ShellStdio};
 use crate::config::ToolsPluginConfig;
@@ -100,7 +101,8 @@ pub(crate) fn proc_kill_spec() -> ToolSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProcStartArgs {
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
     #[serde(default)]
     argv: Option<Vec<String>>,
     #[serde(default)]
@@ -137,11 +139,12 @@ pub(crate) async fn exec_proc_start(
             )));
         }
     };
+    let (raw_command, spawn_argv) = normalize_shell_command_and_argv(parsed.command, parsed.argv);
     let (spawn_cmd, shell_prog) = match validate_shell_invocation(
         "proc_start",
         cfg,
-        &parsed.command,
-        parsed.argv.as_deref(),
+        &raw_command,
+        spawn_argv.as_deref(),
         &parsed.env,
     ) {
         Ok(v) => v,
@@ -168,7 +171,6 @@ pub(crate) async fn exec_proc_start(
     let sandbox_owned = sandbox.clone();
     let shell_sandbox_owned = shell_sandbox.cloned();
     let cwd_arg = parsed.cwd;
-    let spawn_argv = parsed.argv;
     let spawn_cfg = cfg.clone();
     let spawn_env = parsed.env;
 

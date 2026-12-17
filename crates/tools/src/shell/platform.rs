@@ -189,6 +189,27 @@ pub(crate) fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
     out_len.saturating_add(err_len)
 }
 
+/// Normalize `(command, argv)` for `shell` and `proc_start` (SSOT):
+/// when callers omit `command` (or pass blank `command`) and supply a full POSIX-style
+/// `argv: [exe, arg1, ...]`, promote `argv[0]` into `command` and keep `argv[1..]` as args
+/// before running full [`validate_shell_invocation`] security checks.
+pub(crate) fn normalize_shell_command_and_argv(
+    command: Option<String>,
+    argv: Option<Vec<String>>,
+) -> (String, Option<Vec<String>>) {
+    let raw = command.unwrap_or_default();
+    if raw.trim().is_empty() {
+        if let Some(mut args) = argv {
+            if !args.is_empty() {
+                let exe = args.remove(0);
+                return (exe, Some(args));
+            }
+            return (raw, Some(args));
+        }
+    }
+    (raw, argv)
+}
+
 /// Shared pure validation for `shell` and `proc_start` invocations (both shell-command and direct
 /// `argv` modes): validates non-empty command, NUL bytes, single-line `cmd.exe` constraints,
 /// direct-executable rules, and the controlled `env` allowlist.
@@ -218,7 +239,7 @@ pub(crate) fn validate_shell_invocation(
             || (cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")))
         {
             return Err(
-                "argv requires a single executable without embedded quotes or newlines; Windows batch scripts require shell mode"
+                "argv requires a single executable in `command` without embedded quotes or newlines (e.g. command=\"python\", argv=[\"-m\", \"pytest\"]); Windows batch scripts require shell mode"
                     .to_string(),
             );
         }

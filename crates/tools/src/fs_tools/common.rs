@@ -167,14 +167,16 @@ pub(crate) fn read_regular_file_bounded(
     Ok((meta, buf))
 }
 
-/// Read a bounded UTF-8 text file, rejecting binary files after probing at most
-/// [`BINARY_PROBE_BYTES`] so large binary files are never read into memory in full.
-pub(crate) fn read_text_file_bounded(
+/// Read bounded raw bytes from a non-binary regular file into a reusable `buf`, rejecting
+/// binary files after probing at most [`BINARY_PROBE_BYTES`].
+pub(crate) fn read_non_binary_bytes_into(
     path: &Path,
     max_bytes: usize,
-) -> Result<(std::fs::Metadata, String), ReadTextError> {
+    buf: &mut Vec<u8>,
+) -> Result<std::fs::Metadata, ReadTextError> {
     use std::io::Read;
 
+    buf.clear();
     let mut file = std::fs::File::open(path).map_err(ReadTextError::Io)?;
     let meta = file.metadata().map_err(ReadTextError::Io)?;
     if !meta.is_file() {
@@ -190,10 +192,10 @@ pub(crate) fn read_text_file_bounded(
     let max_read = max_bytes.saturating_add(1);
     let probe_limit = BINARY_PROBE_BYTES.min(max_read);
     let probe_cap = (meta.len() as usize).min(probe_limit);
-    let mut buf = Vec::with_capacity(probe_cap);
+    buf.reserve(probe_cap.saturating_sub(buf.capacity()));
     std::io::Read::by_ref(&mut file)
         .take(probe_limit as u64)
-        .read_to_end(&mut buf)
+        .read_to_end(buf)
         .map_err(ReadTextError::Io)?;
     if buf.len() > max_bytes {
         return Err(ReadTextError::TooLarge {
@@ -201,7 +203,7 @@ pub(crate) fn read_text_file_bounded(
             limit: max_bytes,
         });
     }
-    if is_binary_bytes(&buf) {
+    if is_binary_bytes(buf) {
         return Err(ReadTextError::Binary);
     }
 
@@ -214,7 +216,7 @@ pub(crate) fn read_text_file_bounded(
             buf.reserve(expected_rest);
             std::io::Read::by_ref(&mut file)
                 .take(remaining as u64)
-                .read_to_end(&mut buf)
+                .read_to_end(buf)
                 .map_err(ReadTextError::Io)?;
         }
         if buf.len() > max_bytes {
@@ -225,6 +227,17 @@ pub(crate) fn read_text_file_bounded(
         }
     }
 
+    Ok(meta)
+}
+
+/// Read a bounded UTF-8 text file, rejecting binary files after probing at most
+/// [`BINARY_PROBE_BYTES`] so large binary files are never read into memory in full.
+pub(crate) fn read_text_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(std::fs::Metadata, String), ReadTextError> {
+    let mut buf = Vec::new();
+    let meta = read_non_binary_bytes_into(path, max_bytes, &mut buf)?;
     let text = String::from_utf8(buf).map_err(|_| ReadTextError::InvalidUtf8)?;
     Ok((meta, text))
 }
@@ -382,10 +395,51 @@ pub(crate) fn splice_mixed_eol(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FuzzyMatchError {
     NotFound,
-    Ambiguous(usize),
+    /// 0-based starting line indices of every ambiguous match.
+    Ambiguous(Vec<usize>),
+}
+
+/// Format concise 1-based line numbers and context snippets for ambiguous match sites
+/// (shared across `edit_file` and `apply_patch` so models can disambiguate in one turn).
+pub(crate) fn format_ambiguous_line_matches(
+    lines: &[&str],
+    match_starts: &[usize],
+    max_examples: usize,
+) -> String {
+    let mut out = String::new();
+    for &start in match_starts.iter().take(max_examples) {
+        let matched = lines.get(start).copied().unwrap_or("").trim();
+        let display = if matched.is_empty() {
+            lines.get(start + 1).copied().unwrap_or("").trim()
+        } else {
+            matched
+        };
+        let prev = (0..start).rev().find_map(|i| {
+            let t = lines[i].trim();
+            (!t.is_empty()).then_some((i + 1, t))
+        });
+        out.push_str(&format!(
+            "\n- line {}: {}",
+            start + 1,
+            truncate_line(display, 100)
+        ));
+        if let Some((prev_no, prev_text)) = prev {
+            out.push_str(&format!(
+                " (after L{prev_no}: {})",
+                truncate_line(prev_text, 60)
+            ));
+        }
+    }
+    if match_starts.len() > max_examples {
+        out.push_str(&format!(
+            "\n- ... ({} more matching location(s))",
+            match_starts.len() - max_examples
+        ));
+    }
+    out
 }
 
 fn normalize_unicode_punct(s: &str) -> String {
@@ -583,7 +637,9 @@ pub(crate) fn find_unique_fuzzy_line_match(
                     return Ok(entry);
                 }
             }
-            Err(FuzzyMatchError::Ambiguous(many.len()))
+            Err(FuzzyMatchError::Ambiguous(
+                many.iter().map(|(pos, _)| *pos).collect(),
+            ))
         }
     }
 }

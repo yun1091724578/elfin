@@ -307,10 +307,15 @@ fn apply_hunk_lines(
             );
             Ok(())
         }
-        Err(crate::fs_tools::common::FuzzyMatchError::Ambiguous(_)) => Err(format!(
-            "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] hunk matched multiple locations in `{rel}`; include more surrounding context lines or a `@@ <symbol>` anchor",
-            hunk_idx + 1
-        )),
+        Err(crate::fs_tools::common::FuzzyMatchError::Ambiguous(starts)) => {
+            let locations =
+                crate::fs_tools::common::format_ambiguous_line_matches(&haystack_refs, &starts, 8);
+            Err(format!(
+                "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] hunk matched {} locations in `{rel}`; include more surrounding context lines or a `@@ <symbol>` anchor:{locations}",
+                hunk_idx + 1,
+                starts.len()
+            ))
+        }
         Err(crate::fs_tools::common::FuzzyMatchError::NotFound) => {
             let probe = hunk
                 .old_lines

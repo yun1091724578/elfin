@@ -171,7 +171,7 @@ pub(crate) fn powershell_parser_hint(stderr: &str) -> Option<&'static str> {
             || stderr.contains("You must provide a value expression"))
     {
         return Some(
-            "\n[hint: PowerShell parser error — invoke quoted executable paths with `& \"...\"`, avoid bash `<<` heredocs, or pass `argv` + `stdin` directly to avoid shell quoting]",
+            "\n[hint: PowerShell parser error — invoke quoted executable paths with `& \"...\"`, avoid bash `<<` heredocs, or pass `command` + `argv` + `stdin` directly to avoid shell quoting]",
         );
     }
     None
@@ -186,7 +186,7 @@ pub(crate) fn posix_sh_bashism_hint(stderr: &str) -> Option<&'static str> {
         || (lower.contains("sh:") && lower.contains("bad substitution"))
     {
         return Some(
-            "\n[hint: POSIX sh does not support bashisms (`[[`, `set -o pipefail`, `source`, bash parameter expansion); use POSIX syntax (`[`, `.`), invoke `bash -c ...`, or use `argv` + `stdin`]",
+            "\n[hint: POSIX sh does not support bashisms (`[[`, `set -o pipefail`, `source`, bash parameter expansion); use POSIX syntax (`[`, `.`), invoke `bash -c ...`, or pass `command` + `argv` + `stdin`]",
         );
     }
     None

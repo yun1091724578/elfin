@@ -36,9 +36,9 @@ use elfin_ir::{
 };
 use platform::{
     build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
-    format_shell_output, read_bounded_file, read_delta_chunk, resolve_shell_cwd,
-    resolve_shell_program, temp_files_total_bytes, validate_shell_invocation, ShellInvocation,
-    TempOutputFiles, MAX_SHELL_STDIN_BYTES,
+    format_shell_output, normalize_shell_command_and_argv, read_bounded_file, read_delta_chunk,
+    resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes, validate_shell_invocation,
+    ShellInvocation, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
@@ -155,7 +155,8 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShellArgs {
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
     argv: Option<Vec<String>>,
     tail_bytes: Option<usize>,
     #[serde(default)]
@@ -288,16 +289,12 @@ pub(crate) async fn execute_shell_with_internal_env(
             )));
         }
     };
-    let (cmd_owned, shell_prog) = match validate_shell_invocation(
-        "shell",
-        cfg,
-        &parsed.command,
-        parsed.argv.as_deref(),
-        &parsed.env,
-    ) {
-        Ok(v) => v,
-        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
-    };
+    let (raw_command, argv) = normalize_shell_command_and_argv(parsed.command, parsed.argv);
+    let (cmd_owned, shell_prog) =
+        match validate_shell_invocation("shell", cfg, &raw_command, argv.as_deref(), &parsed.env) {
+            Ok(v) => v,
+            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+        };
     if parsed.tail_bytes == Some(0) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "tail_bytes must be positive",
@@ -378,7 +375,7 @@ pub(crate) async fn execute_shell_with_internal_env(
         let mut cmd = build_invocation_command(
             ShellInvocation {
                 command: &cmd_owned,
-                argv: parsed.argv.as_deref(),
+                argv: argv.as_deref(),
                 cwd: &cwd,
                 env: &extra_env,
             },
@@ -405,7 +402,7 @@ pub(crate) async fn execute_shell_with_internal_env(
             match launch_shell_with_boundary(&mut cmd, stdio, shell_sandbox_owned.as_ref()) {
                 Ok(g) => g,
                 Err(e) => {
-                    let hint = if parsed.argv.is_some() && e.kind() == std::io::ErrorKind::NotFound
+                    let hint = if argv.is_some() && e.kind() == std::io::ErrorKind::NotFound
                         && cmd_owned.contains(char::is_whitespace) {
                         " With argv, command must be a single executable name or full path. Put each argument in argv without repeating the executable."
                     } else { "" };
