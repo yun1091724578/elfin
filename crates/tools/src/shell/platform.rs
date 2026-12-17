@@ -341,7 +341,28 @@ pub(crate) fn split_streamable_chunk(buf: &[u8]) -> usize {
     }
 }
 
-pub(crate) fn resolve_shell_program(cfg: &ToolsPluginConfig) -> &'static str {
+#[cfg(unix)]
+fn default_unix_shell_program() -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+    static DEFAULT: OnceLock<&'static str> = OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let ok = |p: &str| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        };
+        if ok("/bin/bash") || ok("/usr/bin/bash") {
+            "bash"
+        } else {
+            "sh"
+        }
+    })
+}
+
+pub(crate) fn resolve_shell_program_with(
+    cfg: &ToolsPluginConfig,
+    is_windows: bool,
+    unix_default: &'static str,
+) -> &'static str {
     match cfg
         .shell_program
         .as_deref()
@@ -353,9 +374,17 @@ pub(crate) fn resolve_shell_program(cfg: &ToolsPluginConfig) -> &'static str {
         Some("bash") => "bash",
         Some("sh") => "sh",
         Some("cmd") => "cmd",
-        _ if cfg!(windows) => "cmd",
-        _ => "sh",
+        _ if is_windows => "cmd",
+        _ => unix_default,
     }
+}
+
+pub(crate) fn resolve_shell_program(cfg: &ToolsPluginConfig) -> &'static str {
+    #[cfg(unix)]
+    let unix_default = default_unix_shell_program();
+    #[cfg(not(unix))]
+    let unix_default = "sh";
+    resolve_shell_program_with(cfg, cfg!(windows), unix_default)
 }
 
 /// Built-in safe positive allowlist for per-call `shell` / `proc_start` `env` overrides.
@@ -828,77 +857,7 @@ pub(crate) fn format_shell_output(
     out
 }
 
-fn is_missing_optional_linter(combined_lower: &str) -> bool {
-    const LINTERS: &[&str] = &["ruff", "mypy", "flake8", "pylint", "black", "isort"];
-    if combined_lower.contains("no module named") {
-        return LINTERS.iter().any(|name| {
-            combined_lower.contains(&format!("no module named '{name}'"))
-                || combined_lower.contains(&format!("no module named \"{name}\""))
-                || combined_lower.contains(&format!("no module named {name}"))
-        });
-    }
-    if combined_lower.contains("command not found")
-        || combined_lower.contains("is not recognized as an internal or external command")
-        || combined_lower.contains("不是内部或外部命令")
-    {
-        return LINTERS.iter().any(|name| {
-            combined_lower.contains(&format!("'{name}'"))
-                || combined_lower.contains(&format!("\"{name}\""))
-                || combined_lower.contains(&format!("{name}:"))
-        });
-    }
-    false
-}
-
-/// Append a short, actionable hint for common non-zero exits so the model can self-correct instead
-/// of burning further turns on blind retries.
-pub(crate) fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
-    if exit_code == 0 {
-        return String::new();
-    }
-    let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
-    if is_missing_optional_linter(&combined_lower) {
-        return "\n[hint: optional linter/formatter is not installed in this environment; check the selected environment before drawing conclusions]"
-            .to_string();
-    }
-    if combined_lower.contains("no module named") {
-        return "\n[hint: missing Python module — check that the interpreter path is correct and the \
-                package name refers to the installed distribution name, not the import name]"
-            .to_string();
-    }
-    if exit_code == 9009
-        || combined_lower.contains("command not found")
-        || combined_lower.contains("is not recognized as an internal or external command")
-        || stderr.contains("不是内部或外部命令")
-        || stdout.contains("不是内部或外部命令")
-    {
-        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths]"
-            .to_string();
-    }
-    if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
-        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; pass the script via stdin to python - or write a temporary `.py` file with `write_file` and run it instead]"
-            .to_string();
-    }
-    if let Some(ps_hint) = super::diagnostics::powershell_parser_hint(stderr) {
-        return ps_hint.to_string();
-    }
-    if combined_lower.contains("the syntax of the command is incorrect")
-        || combined_lower.contains("was unexpected at this time")
-        || stderr.contains("命令语法不正确")
-        || stderr.contains("此时不应有")
-    {
-        return "\n[hint: Windows cmd.exe syntax error — use double quotes (not single quotes), chain commands with &&, and avoid bash/heredoc syntax]"
-            .to_string();
-    }
-    if exit_code == 2 && combined_lower.contains("usage") {
-        return "\n[hint: exit code 2 usually indicates a usage/argument error]".to_string();
-    }
-    if combined_lower.contains("error: ") && exit_code != 0 {
-        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]"
-            .to_string();
-    }
-    String::new()
-}
+pub(crate) use super::diagnostics::shell_exit_hint;
 
 pub(crate) fn format_partial_streams(stdout: &str, stderr: &str) -> String {
     let mut out = String::new();

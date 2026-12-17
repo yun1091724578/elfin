@@ -177,6 +177,96 @@ pub(crate) fn powershell_parser_hint(stderr: &str) -> Option<&'static str> {
     None
 }
 
+/// Emit a targeted hint when a POSIX `sh` (`dash`/`ash`) fails on common bash-only syntax.
+pub(crate) fn posix_sh_bashism_hint(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("illegal option -o pipefail")
+        || lower.contains("[[: not found")
+        || lower.contains("source: not found")
+        || (lower.contains("sh:") && lower.contains("bad substitution"))
+    {
+        return Some(
+            "\n[hint: POSIX sh does not support bashisms (`[[`, `set -o pipefail`, `source`, bash parameter expansion); use POSIX syntax (`[`, `.`), invoke `bash -c ...`, or use `argv` + `stdin`]",
+        );
+    }
+    None
+}
+
+fn is_missing_optional_linter(combined_lower: &str) -> bool {
+    const LINTERS: &[&str] = &["ruff", "mypy", "flake8", "pylint", "black", "isort"];
+    if combined_lower.contains("no module named") {
+        return LINTERS.iter().any(|name| {
+            combined_lower.contains(&format!("no module named '{name}'"))
+                || combined_lower.contains(&format!("no module named \"{name}\""))
+                || combined_lower.contains(&format!("no module named {name}"))
+        });
+    }
+    if combined_lower.contains("command not found")
+        || combined_lower.contains("is not recognized as an internal or external command")
+        || combined_lower.contains("不是内部或外部命令")
+    {
+        return LINTERS.iter().any(|name| {
+            combined_lower.contains(&format!("'{name}'"))
+                || combined_lower.contains(&format!("\"{name}\""))
+                || combined_lower.contains(&format!("{name}:"))
+        });
+    }
+    false
+}
+
+/// Append a short, actionable hint for common non-zero exits so the model can self-correct instead
+/// of burning further turns on blind retries.
+pub(crate) fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
+    if exit_code == 0 {
+        return String::new();
+    }
+    let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
+    if is_missing_optional_linter(&combined_lower) {
+        return "\n[hint: optional linter/formatter is not installed in this environment; check the selected environment before drawing conclusions]"
+            .to_string();
+    }
+    if combined_lower.contains("no module named") {
+        return "\n[hint: missing Python module — check that the interpreter path is correct and the \
+                package name refers to the installed distribution name, not the import name]"
+            .to_string();
+    }
+    if exit_code == 9009
+        || combined_lower.contains("command not found")
+        || combined_lower.contains("is not recognized as an internal or external command")
+        || stderr.contains("不是内部或外部命令")
+        || stdout.contains("不是内部或外部命令")
+    {
+        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths]"
+            .to_string();
+    }
+    if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
+        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; pass the script via stdin to python - or write a temporary `.py` file with `write_file` and run it instead]"
+            .to_string();
+    }
+    if let Some(ps_hint) = powershell_parser_hint(stderr) {
+        return ps_hint.to_string();
+    }
+    if let Some(sh_hint) = posix_sh_bashism_hint(stderr) {
+        return sh_hint.to_string();
+    }
+    if combined_lower.contains("the syntax of the command is incorrect")
+        || combined_lower.contains("was unexpected at this time")
+        || stderr.contains("命令语法不正确")
+        || stderr.contains("此时不应有")
+    {
+        return "\n[hint: Windows cmd.exe syntax error — use double quotes (not single quotes), chain commands with &&, and avoid bash/heredoc syntax]"
+            .to_string();
+    }
+    if exit_code == 2 && combined_lower.contains("usage") {
+        return "\n[hint: exit code 2 usually indicates a usage/argument error]".to_string();
+    }
+    if combined_lower.contains("error: ") && exit_code != 0 {
+        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]"
+            .to_string();
+    }
+    String::new()
+}
+
 /// Classify a non-zero command exit under an active OS sandbox into a typed [`SandboxBlockInfo`].
 pub(crate) fn classify_sandbox_denial(
     exit_code: i32,
@@ -550,6 +640,43 @@ mod tests {
         assert_eq!(
             powershell_parser_hint("Traceback (most recent call last):\nValueError: bad"),
             None
+        );
+    }
+
+    #[test]
+    fn posix_sh_bashism_hint_detects_dash_failures_and_respects_unix_shell_resolution() {
+        for sample in [
+            "sh: 1: set: Illegal option -o pipefail",
+            "sh: 1: [[: not found",
+            "sh: 1: source: not found",
+            "sh: 1: Bad substitution",
+        ] {
+            let hint = posix_sh_bashism_hint(sample)
+                .unwrap_or_else(|| panic!("expected bashism hint for `{sample}`"));
+            assert!(hint.contains("POSIX sh"), "{hint}");
+        }
+        assert_eq!(posix_sh_bashism_hint("grep: file: No such file"), None);
+
+        let default_cfg = crate::ToolsPluginConfig::default();
+        assert_eq!(
+            super::super::platform::resolve_shell_program_with(&default_cfg, false, "bash"),
+            "bash"
+        );
+        assert_eq!(
+            super::super::platform::resolve_shell_program_with(&default_cfg, false, "sh"),
+            "sh"
+        );
+        assert_eq!(
+            super::super::platform::resolve_shell_program_with(&default_cfg, true, "bash"),
+            "cmd"
+        );
+        let explicit_sh = crate::ToolsPluginConfig {
+            shell_program: Some("sh".into()),
+            ..crate::ToolsPluginConfig::default()
+        };
+        assert_eq!(
+            super::super::platform::resolve_shell_program_with(&explicit_sh, false, "bash"),
+            "sh"
         );
     }
 }
