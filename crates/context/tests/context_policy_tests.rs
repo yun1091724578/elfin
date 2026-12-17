@@ -298,6 +298,7 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
     ];
     let uc_level1 = UsageCheckpoint {
         measured_prompt_tokens: 520,
+        heuristic_prompt_tokens: 0,
         authoritative_len: msgs.len(),
         covered_until: 0,
         pruned_until: 0,
@@ -985,23 +986,36 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
     {
         let reqs = captured.lock();
         assert_eq!(reqs.len(), 3);
-        assert!(reqs[0].options.disable_reasoning);
+        // Same-model level-0 compaction with live system prompt uses the Cache-Safe Fork path:
+        // preserves live system prompt + session cache_key + reasoning mode while still raising
+        // `max_tokens` to `REASONING_MIN_SUMMARY_TOKENS` (and putting summary instructions in the
+        // appended user directive).
+        assert!(!reqs[0].options.disable_reasoning);
         assert_eq!(
             reqs[0].options.max_tokens,
             Some(REASONING_MIN_SUMMARY_TOKENS)
         );
-        assert_eq!(
-            reqs[0].options.cache_key.as_deref(),
-            Some("compact:sess-r1")
+        assert_eq!(reqs[0].options.cache_key.as_deref(), Some("sess-r1"));
+        assert_eq!(reqs[0].context.system_prompt.as_deref(), Some("sys"));
+        let directive_text = match reqs[0].context.messages.last() {
+            Some(Message::User { content, .. }) => content
+                .iter()
+                .filter_map(|c| match c {
+                    UserContent::Text { text } => Some(text.as_str()),
+                    UserContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        assert!(
+            directive_text.contains("Failed Approaches / Dead Ends"),
+            "cache-safe directive must carry summary rubric: {directive_text}"
         );
-        assert!(reqs[0]
-            .context
-            .system_prompt
-            .as_deref()
-            .unwrap()
-            .contains("Failed Approaches / Dead Ends"));
         assert_eq!(reqs[1].options.max_tokens, Some(4_096));
-        assert!(reqs[1].options.disable_reasoning);
+        assert!(!reqs[1].options.disable_reasoning);
+        assert_eq!(reqs[1].options.cache_key.as_deref(), Some("sess-r1"));
+        // Dedicated summarizer_model uses standalone summarization with `compact:<session_id>`.
         assert!(matches!(
             reqs[2].model.as_ref(),
             Some(ModelRef::Alias(alias)) if alias == "deepseek-chat"
@@ -1015,6 +1029,12 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             reqs[2].options.cache_key.as_deref(),
             Some("compact:sess-r1")
         );
+        assert!(reqs[2]
+            .context
+            .system_prompt
+            .as_deref()
+            .unwrap()
+            .contains("Failed Approaches / Dead Ends"));
     }
     app.close().await;
 
@@ -1349,6 +1369,7 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
     // plausibility, AND delta_user counts its stripped image as 0 tokens (~5 tokens total).
     let uc_stripped = elfin_ir::UsageCheckpoint {
         measured_prompt_tokens: 30,
+        heuristic_prompt_tokens: 0,
         authoritative_len: 2,
         covered_until: 0,
         pruned_until: 0,

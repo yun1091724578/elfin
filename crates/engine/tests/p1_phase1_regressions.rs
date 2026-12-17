@@ -98,6 +98,7 @@ async fn top05_compact_session_resolves_active_model_tools_bills_usage_and_emits
                         cut_at: Some(2),
                         tokens_before: 12_000,
                         tokens_after: 1_500,
+                        heuristic_tokens_after: 1_500,
                         compaction_level: 1,
                         summarizer_degraded: true,
                     },
@@ -1204,6 +1205,7 @@ async fn p2_compact_observer_order_reasoning_false_and_lru_eviction_cleanup() {
                         cut_at: Some(1),
                         tokens_before: 100,
                         tokens_after: 10,
+                        heuristic_tokens_after: 10,
                         compaction_level: 1,
                         summarizer_degraded: false,
                     },
@@ -1664,6 +1666,7 @@ async fn p2_transient_list_models_failure_preserves_recovery_and_usage_checkpoin
     initial_rec.mark_strip_images("oai:no-vision");
     let uc = elfin_ir::UsageCheckpoint {
         measured_prompt_tokens: 100,
+        heuristic_prompt_tokens: 0,
         authoritative_len: 1,
         covered_until: 0,
         pruned_until: 0,

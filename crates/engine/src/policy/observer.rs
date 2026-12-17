@@ -16,6 +16,8 @@ pub const EVENT_AGENT_TOOL_FINISHED: &str = "agent/tool_finished";
 pub const EVENT_AGENT_STEER_APPLIED: &str = "agent/steer_applied";
 pub const EVENT_AGENT_CONTEXT_COMPACTED: &str = "agent/context_compacted";
 pub const EVENT_AGENT_CONTEXT_OVERFLOW_RETRY: &str = "agent/context_overflow_retry";
+pub const EVENT_AGENT_PROMPT_CACHE_MISS: &str = "agent/prompt_cache_miss";
+pub const EVENT_AGENT_COMPACTION_THRASH: &str = "agent/compaction_thrash";
 pub const EVENT_AGENT_TURN_WITHDRAWN: &str = "agent/turn_withdrawn";
 pub const EVENT_AGENT_RUN_FINISHED: &str = "agent/run_finished";
 
@@ -103,6 +105,8 @@ impl RunObserver for CorinEventObserver {
             AgentEvent::SteerApplied { .. } => Some(EVENT_AGENT_STEER_APPLIED),
             AgentEvent::ContextCompacted { .. } => Some(EVENT_AGENT_CONTEXT_COMPACTED),
             AgentEvent::ContextOverflowRetry { .. } => Some(EVENT_AGENT_CONTEXT_OVERFLOW_RETRY),
+            AgentEvent::PromptCacheMiss { .. } => Some(EVENT_AGENT_PROMPT_CACHE_MISS),
+            AgentEvent::CompactionThrash { .. } => Some(EVENT_AGENT_COMPACTION_THRASH),
             AgentEvent::TurnWithdrawn { .. } => Some(EVENT_AGENT_TURN_WITHDRAWN),
             AgentEvent::RunCompleted { .. }
             | AgentEvent::RunBudgetExceeded { .. }

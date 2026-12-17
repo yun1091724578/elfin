@@ -58,6 +58,7 @@ impl ContextPolicy for PassThroughContextPolicy {
                     cut_at: None,
                     tokens_before: 0,
                     tokens_after: 0,
+                    heuristic_tokens_after: 0,
                     compaction_level: level,
                     summarizer_degraded: false,
                 },

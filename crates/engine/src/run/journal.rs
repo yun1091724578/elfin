@@ -601,6 +601,7 @@ mod tests {
         });
         journal.record.usage_checkpoint = Some(UsageCheckpoint {
             measured_prompt_tokens: 1000,
+            heuristic_prompt_tokens: 0,
             authoritative_len: 4,
             covered_until: 4,
             pruned_until: 4,

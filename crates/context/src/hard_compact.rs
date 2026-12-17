@@ -1,6 +1,7 @@
-//! Stage 2/3 hard compaction (LLM/deterministic summarization + extreme overflow shrink)
-//! separated from Stage 0/1 synchronous projection so checkpoint folding and overflow recovery
-//! stay modular and KV-cache aligned with `build_working_and_scan`.
+//! Stage 2/3 hard compaction (Cache-Safe LLM/deterministic summarization, cumulative file-ops
+//! tracking, strict shrink verification, and extreme overflow shrink) separated from Stage 0/1
+//! synchronous projection so checkpoint folding and overflow recovery stay modular and KV-cache
+//! aligned with `build_working_and_scan`.
 
 use crate::artifacts::{persist_folded_artifacts_best_effort, strip_failed_artifact_pointers};
 use crate::config::ContextPolicyConfig;
@@ -9,13 +10,22 @@ use crate::estimate::{
     measure_messages_with_options, message_len_and_tokens_with_options, message_timestamp,
     EstimateOptions, HistoryScan,
 };
+use crate::file_ops::{append_file_tracking_sections, TrackedFileOps};
 use crate::prune::{
-    clone_with_fold, deterministic_prefix_digest, format_checkpoint_message,
-    prune_old_tool_results, shrink_extreme_messages, FoldedArtifact, DEFAULT_PRUNE_PREVIEW_BYTES,
+    clone_with_fold, deterministic_prefix_digest, effective_prune_preview_bytes,
+    format_checkpoint_message, prune_old_tool_results, shrink_extreme_messages, FoldedArtifact,
+    PruneOptions,
 };
 use crate::summarizer::{ContextSummarizer, SummarizeRequest};
 use corin::core::{CancelToken, Ctx};
-use elfin_ir::{CompactionCheckpoint, CompactionDecision, CompactionStage, Message, Usage};
+use elfin_ir::{
+    CompactionCheckpoint, CompactionDecision, CompactionStage, Message, ToolDefinition, Usage,
+};
+
+/// Minimum replaced-prefix size before enforcing the strict-shrink gate (`cp_tokens < prefix_tokens`).
+/// Prevents anti-shrinking checkpoints on real conversations while keeping tiny synthetic unit-test
+/// fixtures with mock summarizers predictable.
+const STRICT_SHRINK_MIN_PREFIX_TOKENS: usize = 1_024;
 
 pub(crate) struct HardCompactPlan {
     pub(crate) working: Vec<Message>,
@@ -31,6 +41,7 @@ pub(crate) struct HardCompactPlan {
     pub(crate) compaction_level: u32,
     pub(crate) pending_artifacts: Vec<FoldedArtifact>,
     pub(crate) estimate_opts: EstimateOptions,
+    pub(crate) file_ops: TrackedFileOps,
 }
 
 pub(crate) struct HardCompactEnv<'a> {
@@ -40,6 +51,8 @@ pub(crate) struct HardCompactEnv<'a> {
     pub(crate) model_max_output_tokens: Option<u32>,
     pub(crate) model_reasoning: bool,
     pub(crate) summarizer_model: Option<&'a str>,
+    pub(crate) live_system_prompt: Option<&'a str>,
+    pub(crate) live_tools: &'a [ToolDefinition],
     pub(crate) ctx: &'a Ctx,
     pub(crate) cancel: &'a CancelToken,
     pub(crate) emit_artifact_pointers: bool,
@@ -71,9 +84,11 @@ pub(crate) async fn finish_hard_compact(
         compaction_level,
         mut pending_artifacts,
         estimate_opts,
+        file_ops,
     } = plan;
     let prefix = &working[..cut_idx];
-    let (summary_text, summarizer_usage, summarizer_degraded) = match summarizer {
+    let prefix_tokens = measure_messages_with_options(prefix, estimate_opts).tokens;
+    let (raw_summary, summarizer_usage, mut summarizer_degraded) = match summarizer {
         Some(_) if env.cancel.is_cancelled() => {
             return Err(crate::error::ContextError::cancelled(
                 "compaction summarizer cancelled",
@@ -88,6 +103,9 @@ pub(crate) async fn finish_hard_compact(
                     model_max_output_tokens: env.model_max_output_tokens,
                     model_reasoning: env.model_reasoning,
                     summarizer_model: env.summarizer_model,
+                    live_system_prompt: env.live_system_prompt,
+                    live_tools: env.live_tools,
+                    compaction_level,
                     messages: prefix,
                     ctx: env.ctx,
                     cancel: env.cancel,
@@ -101,6 +119,7 @@ pub(crate) async fn finish_hard_compact(
         }
         None => (deterministic_prefix_digest(prefix), None, false),
     };
+    let summary_text = append_file_tracking_sections(&raw_summary, &file_ops);
     let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
     // Preserve Stage 1's folding watermark across both normal compaction and overflow recovery so
     // oversized tail tool results never rebound to raw text on `compaction_level >= 1`.
@@ -110,7 +129,8 @@ pub(crate) async fn finish_hard_compact(
     } else {
         cfg.folded_result_min_bytes
     };
-    let new_cp = CompactionCheckpoint {
+    let tail_preview_bytes = effective_prune_preview_bytes(tail_fold_min_bytes, 0);
+    let mut new_cp = CompactionCheckpoint {
         covered_until: new_covered_until,
         pruned_until: effective_pruned_until,
         summary: summary_text,
@@ -118,12 +138,34 @@ pub(crate) async fn finish_hard_compact(
         folded_min_bytes: (effective_pruned_until > new_covered_until)
             .then_some(tail_fold_min_bytes),
     };
+    let mut cp_msg = format_checkpoint_message(&new_cp);
+    let (mut cp_bytes, mut cp_tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
+
+    // Strict shrink guard: on real-sized prefixes, never commit a summary checkpoint that is as
+    // large as (or larger than) the prefix it replaces; fall back to deterministic digest if smaller.
+    if prefix_tokens >= STRICT_SHRINK_MIN_PREFIX_TOKENS && cp_tokens >= prefix_tokens {
+        let fallback_with_files =
+            append_file_tracking_sections(&deterministic_prefix_digest(prefix), &file_ops);
+        let candidate_cp = CompactionCheckpoint {
+            summary: fallback_with_files,
+            ..new_cp.clone()
+        };
+        let candidate_msg = format_checkpoint_message(&candidate_cp);
+        let (cand_bytes, cand_tokens) =
+            message_len_and_tokens_with_options(&candidate_msg, estimate_opts);
+        if cand_tokens < cp_tokens {
+            new_cp = candidate_cp;
+            cp_msg = candidate_msg;
+            cp_bytes = cand_bytes;
+            cp_tokens = cand_tokens;
+            summarizer_degraded = true;
+        }
+    }
+
     let fold_count = effective_pruned_until
         .saturating_sub(new_covered_until)
         .min(auth_tail.len());
     let mut compacted = Vec::with_capacity(1 + auth_tail.len());
-    let cp_msg = format_checkpoint_message(&new_cp);
-    let (cp_bytes, cp_tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
     compacted.push(cp_msg);
     let mut tail_scan = HistoryScan::default();
     for (idx, msg) in auth_tail.into_iter().enumerate() {
@@ -131,7 +173,7 @@ pub(crate) async fn finish_hard_compact(
             clone_with_fold(
                 &msg,
                 tail_fold_min_bytes,
-                DEFAULT_PRUNE_PREVIEW_BYTES,
+                tail_preview_bytes,
                 env.emit_artifact_pointers,
             )
         } else {
@@ -155,11 +197,14 @@ pub(crate) async fn finish_hard_compact(
         if let Some(pruned) = prune_old_tool_results(
             &mut compacted[1..],
             &mut tail_scan,
-            tail_keep_recent,
-            tail_fold_min_bytes,
-            DEFAULT_PRUNE_PREVIEW_BYTES,
-            env.emit_artifact_pointers,
-            estimate_opts,
+            PruneOptions {
+                keep_recent: tail_keep_recent,
+                retain_tokens: 0,
+                min_fold_bytes: tail_fold_min_bytes,
+                preview_bytes: tail_preview_bytes,
+                emit_artifact_pointers: env.emit_artifact_pointers,
+                estimate_opts,
+            },
         ) {
             pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
                 art.message_idx = new_covered_until.saturating_add(art.message_idx);
@@ -239,6 +284,7 @@ pub(crate) async fn finish_hard_compact(
             cut_at,
             tokens_before,
             tokens_after: compacted_tokens,
+            heuristic_tokens_after: compacted_tokens,
             compaction_level,
             summarizer_degraded,
         },

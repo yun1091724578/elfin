@@ -40,7 +40,7 @@ pub use context::{
     compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,
     CompactionDecision, CompactionStage, ContextEstimateRequest, ContextEstimateResponse,
     ContextOverflowRequest, ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse,
-    UsageCheckpoint, CONTEXT_SERVICE_KEY,
+    PromptCacheMissCause, UsageCheckpoint, CONTEXT_SERVICE_KEY,
 };
 pub use engine::{
     validate_safe_session_prefix, AgentEvent, AgentEventEnvelope, BudgetExceededReason,

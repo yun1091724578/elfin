@@ -214,12 +214,7 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
     let Some(uc) = usage_checkpoint else {
         return heuristic_total;
     };
-    if uc.measured_prompt_tokens == 0
-        || uc.covered_until != covered_until
-        || uc.pruned_until != pruned_until
-        || uc.compaction_level != compaction_level
-        || uc.authoritative_len > authoritative_messages.len()
-    {
+    if uc.measured_prompt_tokens == 0 {
         return heuristic_total;
     }
     let req_fp = context_request_fingerprint(
@@ -232,23 +227,52 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
     if uc.request_fingerprint != req_fp {
         return heuristic_total;
     }
-    let prefix_fp = messages_prefix_fingerprint(&authoritative_messages[..uc.authoritative_len]);
-    if uc.prefix_fingerprint != prefix_fp {
-        return heuristic_total;
+
+    // Tier 1: exact prefix anchor (measured prompt + heuristic delta for newly appended suffix).
+    if uc.covered_until == covered_until
+        && uc.pruned_until == pruned_until
+        && uc.compaction_level == compaction_level
+        && uc.authoritative_len <= authoritative_messages.len()
+    {
+        let prefix_fp =
+            messages_prefix_fingerprint(&authoritative_messages[..uc.authoritative_len]);
+        if uc.prefix_fingerprint == prefix_fp {
+            let delta_tokens = authoritative_messages[uc.authoritative_len..]
+                .iter()
+                .map(|m| estimate_message_tokens_with_options(m, estimate_opts))
+                .fold(0usize, usize::saturating_add);
+            let heuristic_prefix = heuristic_total.saturating_sub(delta_tokens);
+            let plausible = heuristic_prefix < 64
+                || (uc.measured_prompt_tokens.saturating_mul(4) >= heuristic_prefix
+                    && uc.measured_prompt_tokens <= heuristic_prefix.saturating_mul(4).max(4096));
+            if plausible {
+                return uc.measured_prompt_tokens.saturating_add(delta_tokens);
+            }
+            // Exact prefix matched structurally, yet the provider's usage number failed sanity
+            // bounds (e.g. a mock returning a tiny dummy count); fall back straight to heuristic
+            // instead of scaling via Tier 2.
+            return heuristic_total;
+        }
     }
 
-    let delta_tokens = authoritative_messages[uc.authoritative_len..]
-        .iter()
-        .map(|m| estimate_message_tokens_with_options(m, estimate_opts))
-        .fold(0usize, usize::saturating_add);
-    let heuristic_prefix = heuristic_total.saturating_sub(delta_tokens);
-    let plausible = heuristic_prefix < 64
-        || (uc.measured_prompt_tokens.saturating_mul(4) >= heuristic_prefix
-            && uc.measured_prompt_tokens <= heuristic_prefix.saturating_mul(4).max(4096));
-    if !plausible {
-        return heuristic_total;
+    // Tier 2: post-compaction tokenizer-drift calibration (modeled on iCode `TokenCalibration`).
+    // When compaction advances `covered_until` / `pruned_until` under the same request envelope,
+    // scale `heuristic_total` by the previously observed `measured / heuristic` drift ratio
+    // clamped to [0.50, 1.50] so the first turn after compaction never snaps back to raw drift.
+    if heuristic_total > 0 && uc.heuristic_prompt_tokens >= 64 {
+        let ratio_plausible = uc.measured_prompt_tokens.saturating_mul(4)
+            >= uc.heuristic_prompt_tokens
+            && uc.measured_prompt_tokens <= uc.heuristic_prompt_tokens.saturating_mul(4).max(4096);
+        if ratio_plausible {
+            let num = uc.measured_prompt_tokens as u128;
+            let den = uc.heuristic_prompt_tokens as u128;
+            let clamped_milli = ((num.saturating_mul(1_000)) / den).clamp(500, 1_500);
+            let scaled = (heuristic_total as u128).saturating_mul(clamped_milli) / 1_000;
+            return usize::try_from(scaled).unwrap_or(usize::MAX).max(1);
+        }
     }
-    uc.measured_prompt_tokens.saturating_add(delta_tokens)
+
+    heuristic_total
 }
 
 pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {

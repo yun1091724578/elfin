@@ -2,19 +2,20 @@
 //! prefix freezing, deterministic `microCompact`, head+tail summarization, and overflow recovery.
 
 use crate::artifacts::{persist_folded_artifacts_best_effort, strip_failed_artifact_pointers};
-use crate::config::{effective_token_thresholds, ContextPolicyConfig};
+use crate::config::{effective_budgets, ContextPolicyConfig};
 use crate::error::ContextResult;
 use crate::estimate::{
     estimate_text_tokens, measure_messages_with_options, resolve_calibrated_tokens, tools_tokens,
     CalibrationInput, EstimateOptions,
 };
+use crate::file_ops::collect_file_ops;
 use crate::hard_compact::{
     finish_hard_compact, initial_overflow_step_budget, HardCompactEnv, HardCompactPlan,
 };
 use crate::prune::{
-    build_working_and_scan, estimate_prunable_token_savings, find_safe_compaction_cut,
-    prune_old_tool_results, shrink_extreme_messages, FoldedArtifact, COMPACT_PRUNE_PREVIEW_BYTES,
-    DEFAULT_PRUNE_PREVIEW_BYTES,
+    build_working_and_scan, effective_prune_preview_bytes, estimate_prunable_token_savings,
+    find_safe_compaction_cut_with_budget, prune_old_tool_results, shrink_extreme_messages,
+    FoldedArtifact, PruneOptions,
 };
 
 /// Once Stage 1 `MicroPrune` has folded at least this many tool results since `base_offset` AND
@@ -165,6 +166,8 @@ impl DefaultContextPolicy {
                                 model_max_output_tokens: envelope.model_max_output_tokens,
                                 model_reasoning: envelope.model_reasoning,
                                 summarizer_model: envelope.summarizer_model.as_deref(),
+                                live_system_prompt: envelope.system_prompt.as_deref(),
+                                live_tools: &envelope.tools,
                                 ctx: &ctx,
                                 cancel: &cancel,
                                 emit_artifact_pointers,
@@ -458,14 +461,24 @@ fn sync_project_stage0_and_1(
         .filter(|cp| cp.pruned_until <= authoritative_messages.len())
         .map_or(0, |cp| cp.pruned_until)
         .max(base_offset);
+    let budgets = effective_budgets(cfg, model_context_window, model_max_output_tokens);
+    let soft_tokens = budgets.trigger_tokens;
+    let satisfied_tokens = budgets.satisfied_tokens;
+    let hard_tokens = budgets.hard_tokens;
+    let default_min_fold_bytes = budgets.min_fold_bytes;
     // Pin the folding threshold used for already-pruned prefixes so hot-reloading
     // `folded_result_min_bytes` never silently rewrites frozen prefixes and breaks KV-cache.
     let frozen_fold_min_bytes = checkpoint
         .and_then(|cp| cp.folded_min_bytes)
-        .unwrap_or(cfg.folded_result_min_bytes);
-
-    let (soft_tokens, hard_tokens) =
-        effective_token_thresholds(cfg, model_context_window, model_max_output_tokens);
+        .filter(|&b| b > 0)
+        .unwrap_or(default_min_fold_bytes);
+    let retain_tokens = if compaction_level == 0 {
+        budgets.retain_tokens
+    } else if compaction_level == 1 {
+        budgets.retain_tokens / 2
+    } else {
+        0
+    };
     let overhead_tokens = system_prompt
         .map_or(0, estimate_text_tokens)
         .saturating_add(tools_tokens(tools));
@@ -473,8 +486,9 @@ fn sync_project_stage0_and_1(
     let precomputed =
         if compaction_level == 0 && !has_cp_prefix && existing_pruned_until <= base_offset {
             let measured = measure_messages_with_options(authoritative_messages, estimate_opts);
+            let heuristic_total = measured.tokens.saturating_add(overhead_tokens);
             let calibrated = resolve_calibrated_tokens(&CalibrationInput {
-                heuristic_total: measured.tokens.saturating_add(overhead_tokens),
+                heuristic_total,
                 usage_checkpoint,
                 covered_until: base_offset,
                 pruned_until: existing_pruned_until,
@@ -491,6 +505,7 @@ fn sync_project_stage0_and_1(
                     cut_at: None,
                     tokens_before: calibrated,
                     tokens_after: calibrated,
+                    heuristic_tokens_after: heuristic_total,
                     compaction_level,
                     summarizer_degraded: false,
                 }));
@@ -548,6 +563,7 @@ fn sync_project_stage0_and_1(
                 cut_at: None,
                 tokens_before,
                 tokens_after: tokens_before,
+                heuristic_tokens_after: initial_heuristic,
                 compaction_level,
                 summarizer_degraded: false,
             },
@@ -564,17 +580,13 @@ fn sync_project_stage0_and_1(
         _ => 0,
     };
     let min_fold_bytes = if compaction_level >= 1 {
-        cfg.folded_result_min_bytes.min(128)
+        default_min_fold_bytes.min(128)
     } else if existing_pruned_until > base_offset {
         frozen_fold_min_bytes
     } else {
-        cfg.folded_result_min_bytes
+        default_min_fold_bytes
     };
-    let preview_bytes = if compaction_level >= 2 {
-        COMPACT_PRUNE_PREVIEW_BYTES
-    } else {
-        DEFAULT_PRUNE_PREVIEW_BYTES
-    };
+    let preview_bytes = effective_prune_preview_bytes(min_fold_bytes, compaction_level);
     let mut new_pruned_until = existing_pruned_until;
     let mut did_prune = false;
     let mut pending_artifacts = Vec::new();
@@ -592,11 +604,14 @@ fn sync_project_stage0_and_1(
         let reclaimable = estimate_prunable_token_savings(
             &working,
             tr_count,
-            keep_recent_tr,
-            min_fold_bytes,
-            preview_bytes,
-            emit_artifact_pointers,
-            estimate_opts,
+            PruneOptions {
+                keep_recent: keep_recent_tr,
+                retain_tokens,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+                estimate_opts,
+            },
         );
         reclaimable >= min_reclaim_tokens
     } else {
@@ -621,11 +636,14 @@ fn sync_project_stage0_and_1(
         if let Some(pruned) = prune_old_tool_results(
             &mut working,
             &mut current,
-            keep_recent_tr,
-            min_fold_bytes,
-            preview_bytes,
-            emit_artifact_pointers,
-            estimate_opts,
+            PruneOptions {
+                keep_recent: keep_recent_tr,
+                retain_tokens,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+                estimate_opts,
+            },
         ) {
             apply_prune(
                 pruned,
@@ -640,6 +658,7 @@ fn sync_project_stage0_and_1(
                             did_prune: bool,
                             target_pruned_until: usize,
                             tokens_after: usize,
+                            heuristic_tokens_after: usize,
                             pending_artifacts: Vec<FoldedArtifact>| {
         let cp =
             (compaction_level == 0 && target_pruned_until > existing_pruned_until).then(|| {
@@ -664,6 +683,7 @@ fn sync_project_stage0_and_1(
                 cut_at: did_prune.then_some(target_pruned_until),
                 tokens_before,
                 tokens_after,
+                heuristic_tokens_after,
                 compaction_level,
                 summarizer_degraded: false,
             },
@@ -681,31 +701,50 @@ fn sync_project_stage0_and_1(
                 >= HARD_COMPACT_PRUNED_TR_ESCALATION
     };
 
-    let est_after_prune = calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
+    let prune_satisfied = |est_after: usize, pruned_any: bool| -> bool {
+        if est_after <= satisfied_tokens {
+            return true;
+        }
+        // When pruning reclaimed substantial pressure (>= 20% of hard_tokens) and restored at
+        // least 10% free runway below hard_tokens (e.g. when a single newest verbatim tool result
+        // alone approaches `satisfied_tokens`), accept Stage 1 without burning an LLM summary call.
+        pruned_any
+            && est_after <= hard_tokens
+            && hard_tokens.saturating_sub(est_after) >= (hard_tokens / 10).max(1)
+            && tokens_before.saturating_sub(est_after) >= (hard_tokens / 5).max(1)
+    };
+
+    let heuristic_after_prune = current.tokens.saturating_add(overhead_tokens);
+    let est_after_prune = calibrate_tokens(heuristic_after_prune);
     let escalate_to_summary = needs_working_memory_summary(est_after_prune, new_pruned_until);
-    if compaction_level == 0 && est_after_prune <= hard_tokens && !escalate_to_summary {
+    if compaction_level == 0 && prune_satisfied(est_after_prune, did_prune) && !escalate_to_summary
+    {
         return make_prune_ready(
             working,
             did_prune,
             new_pruned_until,
             est_after_prune,
+            heuristic_after_prune,
             pending_artifacts,
         );
     }
 
-    // Only attempt aggressive `keep_recent = 1` micro-pruning when trying to stay under
-    // `hard_tokens` WITHOUT escalating to Stage 2 working-memory summary; when `>= 24` tool
-    // results have already been pruned, go straight to Stage 2 `HardCompact` so we preserve the
-    // full verbatim recent tail (`keep_recent_messages`) instead of wiping it to stubs.
+    // Only attempt Stage 1 pass-2 (`keep_recent = 1`) when trying to satisfy pressure WITHOUT
+    // escalating to Stage 2 working-memory summary; `retain_tokens` stays enforced so recent
+    // verbatim tail context is still protected while older massive outputs outside `retain_tokens`
+    // (when total_tool_results <= keep_recent_tr) can fold cleanly for free.
     if compaction_level == 0 && !escalate_to_summary && tr_count > 1 && keep_recent_tr > 1 {
         if let Some(pruned) = prune_old_tool_results(
             &mut working,
             &mut current,
-            1,
-            min_fold_bytes,
-            preview_bytes,
-            emit_artifact_pointers,
-            estimate_opts,
+            PruneOptions {
+                keep_recent: 1,
+                retain_tokens,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+                estimate_opts,
+            },
         ) {
             apply_prune(
                 pruned,
@@ -714,9 +753,9 @@ fn sync_project_stage0_and_1(
                 &mut new_pruned_until,
             );
         }
-        let est_after_aggressive_prune =
-            calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
-        if est_after_aggressive_prune <= hard_tokens
+        let heuristic_after_aggressive = current.tokens.saturating_add(overhead_tokens);
+        let est_after_aggressive_prune = calibrate_tokens(heuristic_after_aggressive);
+        if prune_satisfied(est_after_aggressive_prune, did_prune)
             && !needs_working_memory_summary(est_after_aggressive_prune, new_pruned_until)
         {
             return make_prune_ready(
@@ -724,6 +763,7 @@ fn sync_project_stage0_and_1(
                 did_prune,
                 new_pruned_until,
                 est_after_aggressive_prune,
+                heuristic_after_aggressive,
                 pending_artifacts,
             );
         }
@@ -738,14 +778,22 @@ fn sync_project_stage0_and_1(
     };
     let min_cut = if has_cp_prefix { 2 } else { 1 };
     let allow_short_cut =
-        compaction_level >= 1 || est_after_prune > hard_tokens || escalate_to_summary;
-    if let Some(cut_idx) = find_safe_compaction_cut(&working, keep_tail, allow_short_cut, min_cut) {
+        compaction_level >= 1 || est_after_prune > satisfied_tokens || escalate_to_summary;
+    if let Some(cut_idx) = find_safe_compaction_cut_with_budget(
+        &working,
+        keep_tail,
+        retain_tokens,
+        allow_short_cut,
+        min_cut,
+        estimate_opts,
+    ) {
         let new_covered_until = if has_cp_prefix {
             base_offset.saturating_add(cut_idx - 1)
         } else {
             cut_idx
         };
         let auth_tail = authoritative_messages[new_covered_until..].to_vec();
+        let file_ops = collect_file_ops(&authoritative_messages[..new_covered_until]);
         return SyncProjectionOutcome::NeedsHardCompact(Box::new(HardCompactPlan {
             working,
             auth_tail,
@@ -760,6 +808,7 @@ fn sync_project_stage0_and_1(
             compaction_level,
             pending_artifacts,
             estimate_opts,
+            file_ops,
         }));
     }
 
@@ -804,6 +853,7 @@ fn sync_project_stage0_and_1(
             cut_at,
             tokens_before,
             tokens_after,
+            heuristic_tokens_after: tokens_after,
             compaction_level,
             summarizer_degraded: false,
         },

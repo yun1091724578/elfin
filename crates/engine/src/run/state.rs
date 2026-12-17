@@ -5,6 +5,7 @@ use crate::budget::{BudgetGuard, SoftBudgetConfig};
 use crate::error::EngineError;
 use crate::event::EventSink;
 use crate::policy::UsageCheckpoint;
+use crate::run::cache_telemetry::PromptCacheTelemetry;
 use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
 use crate::session::Clock;
@@ -55,6 +56,7 @@ pub(crate) struct RunState {
     pub(crate) strip_images: bool,
     pub(crate) strip_reasoning: bool,
     pub(crate) usage_checkpoint: Option<UsageCheckpoint>,
+    pub(crate) cache_telemetry: PromptCacheTelemetry,
     pub(crate) consecutive_thinking_truncations: u32,
     pub(crate) pending_thinking_truncation_hint: Option<String>,
 }

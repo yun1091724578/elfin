@@ -35,9 +35,15 @@ pub struct CompactionCheckpoint {
 }
 
 /// Calibrated prompt-token checkpoint anchored by an actual upstream `Usage` report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageCheckpoint {
     pub measured_prompt_tokens: usize,
+    /// Raw uncalibrated heuristic token estimate for the exact prompt that produced
+    /// `measured_prompt_tokens`. Preserved across compactions (under the same `request_fingerprint`)
+    /// so post-compaction turns retain tokenizer drift calibration even after exact-prefix anchors
+    /// are invalidated by `covered_until` / `pruned_until` advances.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub heuristic_prompt_tokens: usize,
     pub authoritative_len: usize,
     pub covered_until: usize,
     pub pruned_until: usize,
@@ -46,6 +52,18 @@ pub struct UsageCheckpoint {
     pub compaction_level: u32,
     pub request_fingerprint: u64,
     pub prefix_fingerprint: u64,
+}
+
+/// Attribution for a provider prompt KV-cache miss observed between consecutive turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheMissCause {
+    /// Expected miss caused by a compaction or recovery prefix rewrite initiated by the engine.
+    Compaction,
+    /// Expected miss caused by an inter-request idle gap exceeding upstream cache TTL.
+    Idle,
+    /// Unexpected miss with neither compaction nor idle expiry (potential prefix-drift regression).
+    Unknown,
 }
 
 /// Stage selected by `context@1` when projecting authoritative session history.
@@ -67,6 +85,10 @@ pub struct CompactionDecision {
     pub cut_at: Option<usize>,
     pub tokens_before: usize,
     pub tokens_after: usize,
+    /// Raw uncalibrated heuristic token estimate of the projected context (`messages + overhead`)
+    /// recorded alongside `UsageCheckpoint` so drift calibration survives subsequent compactions.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub heuristic_tokens_after: usize,
     pub compaction_level: u32,
     /// Set to `true` when Stage 2 hard compaction fell back from an LLM summarizer to the
     /// deterministic prefix digest due to a non-cancellation error or empty summary.

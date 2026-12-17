@@ -242,6 +242,19 @@ pub fn extract_target_path(args: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Extract all candidate `apply_patch` body strings (`patch` and its serde alias `input`).
+/// Inspecting BOTH keys prevents parser-differential bypasses of Hard Deny and `path_glob` rules
+/// while matching `ApplyPatchArgs` (`#[serde(alias = "input")] patch: String`) in `elfin-tools`.
+pub(crate) fn extract_apply_patch_bodies(args: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["patch", "input"] {
+        if let Some(body) = args.get(key).and_then(Value::as_str) {
+            out.push(body);
+        }
+    }
+    out
+}
+
 /// Extract raw (pre-normalization) candidate target paths from tool JSON arguments so boundary
 /// checks can reject absolute, home-tilde, drive-relative, and verbatim/UNC paths before lexical
 /// normalization strips prefixes.
@@ -256,7 +269,7 @@ pub(crate) fn extract_raw_target_paths(tool_name: &str, args: &Value) -> Vec<Str
         }
     }
     if tool_name == "apply_patch" {
-        if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+        for patch in extract_apply_patch_bodies(args) {
             // Normalize CRLF and bare CR to LF to match `elfin-tools`'s `normalize_lf` parser
             // so a bare `\r` cannot create a parser-differential bypass of Hard Deny / path_glob.
             let norm_patch = patch.replace("\r\n", "\n").replace('\r', "\n");

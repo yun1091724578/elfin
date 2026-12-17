@@ -291,6 +291,7 @@ mod tests {
                 cut_at: Some(2),
                 tokens_before: 100,
                 tokens_after: 10,
+                heuristic_tokens_after: 10,
                 compaction_level: 1,
                 summarizer_degraded: false,
             },

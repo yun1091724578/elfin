@@ -6,7 +6,7 @@ use crate::estimate::{
 use crate::policy::{ContextPolicy, ContextView, DefaultContextPolicy};
 use crate::prune::{
     deterministic_prefix_digest, find_safe_compaction_cut, prune_old_tool_results,
-    render_messages_for_summary,
+    render_messages_for_summary, PruneOptions,
 };
 use corin::core::CancelToken;
 use elfin_ir::{
@@ -102,11 +102,14 @@ fn deterministic_pruning_keeps_recent_and_folds_older_tool_results() {
     prune_old_tool_results(
         &mut msgs,
         &mut totals,
-        1,
-        512,
-        64,
-        false,
-        crate::estimate::EstimateOptions::default(),
+        PruneOptions {
+            keep_recent: 1,
+            retain_tokens: 0,
+            min_fold_bytes: 512,
+            preview_bytes: 64,
+            emit_artifact_pointers: false,
+            estimate_opts: crate::estimate::EstimateOptions::default(),
+        },
     );
     let Message::ToolResult(old_tr) = &msgs[2] else {
         panic!("expected tool result");
@@ -145,17 +148,16 @@ fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
 
     let (soft, hard) =
         effective_token_thresholds(&ContextPolicyConfig::default(), Some(8_192), Some(2_048));
-    assert!(
-        soft < 4_000 && hard < 5_000 && soft < hard,
-        "soft={soft} hard={hard}"
-    );
+    assert_eq!((soft, hard), (4_608, 4_608), "soft={soft} hard={hard}");
 
-    // Large-window models scale default thresholds up (bounded to 160k / 240k) instead of
-    // prematurely breaking KV-cache at 48k, while explicit caller overrides stay honored.
+    // Large-window models scale the unified pressure gate purely from the model window (no static
+    // 160K/240K cap), keeping sessions append-only until real window pressure arrives, while
+    // explicit caller overrides stay honored.
     let (soft_128k, hard_128k) =
         effective_token_thresholds(&ContextPolicyConfig::default(), Some(128_000), Some(8_192));
-    assert!(
-        soft_128k > 60_000 && hard_128k > 90_000 && soft_128k < hard_128k,
+    assert_eq!(
+        (soft_128k, hard_128k),
+        (102_400, 102_400),
         "soft_128k={soft_128k} hard_128k={hard_128k}"
     );
     let (soft_1m, hard_1m) = effective_token_thresholds(
@@ -163,8 +165,8 @@ fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
         Some(1_048_576),
         Some(16_384),
     );
-    assert_eq!(soft_1m, 160_000);
-    assert_eq!(hard_1m, 240_000);
+    assert_eq!(soft_1m, 838_860);
+    assert_eq!(hard_1m, 838_860);
 
     let custom = ContextPolicyConfig {
         soft_prune_tokens: 12_000,
@@ -415,6 +417,7 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
     let prefix_fp = messages_prefix_fingerprint(&prefix);
     let calibrated_uc = UsageCheckpoint {
         measured_prompt_tokens: 520,
+        heuristic_prompt_tokens: 0,
         authoritative_len: prefix.len(),
         covered_until: 0,
         pruned_until: 0,
@@ -447,6 +450,7 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
     ];
     let dummy_uc = UsageCheckpoint {
         measured_prompt_tokens: 20,
+        heuristic_prompt_tokens: 0,
         authoritative_len: huge_msgs.len(),
         covered_until: 0,
         pruned_until: 0,
@@ -535,36 +539,32 @@ fn prune_folds_content_while_preserving_typed_context_blocks_and_estimating_thei
 }
 
 #[test]
-fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows() {
+fn effective_token_thresholds_scale_from_model_window_without_static_cap() {
     let default_cfg = ContextPolicyConfig::default();
 
-    // 32K window scales down below default (48K / 80K).
+    // 32K window scales down below default (48K / 80K) and honors output + safety headroom.
     let (soft_32k, hard_32k) = effective_token_thresholds(&default_cfg, Some(32_768), Some(8_192));
-    assert!(
-        soft_32k < default_cfg.soft_prune_tokens && hard_32k < default_cfg.hard_compact_tokens,
-        "32K should scale down: soft={soft_32k}, hard={hard_32k}"
-    );
-    assert!(soft_32k < hard_32k);
+    assert_eq!((soft_32k, hard_32k), (19_576, 19_576));
 
-    // 128K window scales default thresholds proportionally (~65.9K / ~93.4K).
+    // 128K/8K scales to 80% of window (102.4K).
     let (soft_128k, hard_128k) =
         effective_token_thresholds(&default_cfg, Some(128_000), Some(8_192));
-    assert!(
-        soft_128k > default_cfg.soft_prune_tokens
-            && soft_128k <= crate::config::MAX_AUTO_SOFT_PRUNE_TOKENS
-            && hard_128k > default_cfg.hard_compact_tokens
-            && hard_128k <= crate::config::MAX_AUTO_HARD_COMPACT_TOKENS
-            && soft_128k < hard_128k,
-        "128K should scale up cleanly: soft={soft_128k}, hard={hard_128k}"
-    );
+    assert_eq!((soft_128k, hard_128k), (102_400, 102_400));
 
-    // 1M window caps at MAX_AUTO_* (160K / 240K), never upscaled to ~574K / ~814K.
+    // 400K/64K reserves real output headroom (64K) + 5% safety margin (20K) -> 316K trigger,
+    // never prematurely wiping KV cache at 160K/240K.
+    let b_400k = crate::config::effective_budgets(&default_cfg, Some(400_000), Some(64_000));
+    assert_eq!(b_400k.trigger_tokens, 316_000);
+    assert_eq!(b_400k.hard_tokens, 316_000);
+    assert_eq!(b_400k.satisfied_tokens, 237_000);
+    assert_eq!(b_400k.retain_tokens, 50_400);
+
+    // 1M window scales proportionally to 80% (~838.9K) with no static 160K/240K ceiling.
     let (soft_1m, hard_1m) =
         effective_token_thresholds(&default_cfg, Some(1_048_576), Some(16_384));
-    assert_eq!(soft_1m, crate::config::MAX_AUTO_SOFT_PRUNE_TOKENS);
-    assert_eq!(hard_1m, crate::config::MAX_AUTO_HARD_COMPACT_TOKENS);
+    assert_eq!((soft_1m, hard_1m), (838_860, 838_860));
 
-    // Explicit larger caller override on 1M window is still honored up to window capacity.
+    // Explicit caller override on 1M window is still honored up to model window capacity.
     let large_cfg = ContextPolicyConfig {
         soft_prune_tokens: 120_000,
         hard_compact_tokens: 200_000,
@@ -575,19 +575,19 @@ fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows(
     assert_eq!(soft_custom, 120_000);
     assert_eq!(hard_custom, 200_000);
 
-    // 128K/64K (DeepSeek-R1/V3.2) and 200K/64K (Claude 4) cap reserved_out at 20K (<= win/4).
+    // 128K/64K and 200K/64K cap reserved_out at win/4 (32K / 50K) instead of a fixed 20K cap.
     assert_eq!(
         effective_token_thresholds(&default_cfg, Some(128_000), Some(64_000)),
-        (59_400, 84_240)
+        (89_600, 89_600)
     );
     assert_eq!(
         effective_token_thresholds(&default_cfg, Some(200_000), Some(64_000)),
-        (99_000, 140_400)
+        (140_000, 140_000)
     );
-    // Small window with huge max_output caps reserved_out at win/4 (not win/2).
+    // Small window with huge max_output caps reserved_out at win/4 (4K) + safety_margin (3K) -> 9K.
     assert_eq!(
         effective_token_thresholds(&default_cfg, Some(16_000), Some(64_000)),
-        (6_600, 9_360)
+        (9_000, 9_000)
     );
 }
 
@@ -682,6 +682,9 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
             model_max_output_tokens: None,
             model_reasoning: false,
             summarizer_model: None,
+            live_system_prompt: None,
+            live_tools: &[],
+            compaction_level: 0,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,
@@ -949,6 +952,7 @@ async fn calibrated_tokens_trigger_stage2_hard_compaction_when_raw_heuristic_is_
     ];
     let uc = UsageCheckpoint {
         measured_prompt_tokens: 550, // > hard_compact_tokens (400), while raw heuristic is ~120
+        heuristic_prompt_tokens: 0,
         authoritative_len: msgs.len(),
         covered_until: 0,
         pruned_until: 0,

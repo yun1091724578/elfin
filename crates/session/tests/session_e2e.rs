@@ -1083,6 +1083,7 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
     // UsageCheckpoint persists across append -> load -> reopen.
     let uc = elfin_ir::UsageCheckpoint {
         measured_prompt_tokens: 1234,
+        heuristic_prompt_tokens: 0,
         authoritative_len: 1,
         covered_until: 0,
         pruned_until: 0,

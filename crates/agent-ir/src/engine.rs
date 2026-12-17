@@ -965,6 +965,21 @@ pub enum AgentEvent {
         attempt: u32,
         compaction_level: u32,
     },
+    /// Emitted when consecutive turns experience a prompt KV-cache shortfall above threshold,
+    /// attributed to compaction/recovery, idle TTL expiry, or an unexpected (`Unknown`) drift.
+    PromptCacheMiss {
+        turn: u32,
+        cause: crate::context::PromptCacheMissCause,
+        missed_tokens: u64,
+        prompt_tokens: u64,
+        previous_prompt_tokens: u64,
+        cache_read_tokens: u64,
+    },
+    /// Emitted when prefix-rewriting compaction fires repeatedly within a short sliding window.
+    CompactionThrash {
+        turn: u32,
+        rewrite_turns: Vec<u32>,
+    },
     RunCompleted {
         result: RunResult,
     },

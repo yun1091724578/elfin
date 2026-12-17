@@ -352,6 +352,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
     // 1. Valid checkpoint reporting 520 measured prompt tokens for prefix -> 520 + delta > 500 -> prunes!
     let mismatched_uc = UsageCheckpoint {
         measured_prompt_tokens: 520,
+        heuristic_prompt_tokens: 0,
         authoritative_len: prefix.len(),
         covered_until: 0,
         pruned_until: 0,
@@ -432,6 +433,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
     ];
     let dummy_uc = UsageCheckpoint {
         measured_prompt_tokens: 20,
+        heuristic_prompt_tokens: 0,
         authoritative_len: huge_msgs.len(),
         covered_until: 0,
         pruned_until: 0,

@@ -20,8 +20,9 @@ use elfin_ir::{
     path_glob_match, PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations,
 };
 use path::{
-    compose_cwd_path, is_absolute_like_path, is_execution_trigger_path_lexical,
-    is_execution_trigger_path_with_workspace, match_sensitive_path_with_workspace,
+    compose_cwd_path, extract_apply_patch_bodies, is_absolute_like_path,
+    is_execution_trigger_path_lexical, is_execution_trigger_path_with_workspace,
+    match_sensitive_path_with_workspace,
 };
 use serde_json::Value;
 use shell::{
@@ -160,10 +161,12 @@ pub fn is_workspace_edit_only_with_workspace(
     match tool_name {
         "edit_file" | "write_file" => !annotations.destructive,
         "apply_patch" => {
-            let Some(patch) = arguments.get("patch").and_then(Value::as_str) else {
+            let bodies = extract_apply_patch_bodies(arguments);
+            // Fail closed on missing patch OR ambiguous dual `patch` + `input` keys.
+            if bodies.len() != 1 {
                 return false;
-            };
-            let norm = patch.replace("\r\n", "\n").replace('\r', "\n");
+            }
+            let norm = bodies[0].replace("\r\n", "\n").replace('\r', "\n");
             !norm.split('\n').any(|line| {
                 line.starts_with("*** Delete File:") || line.starts_with("*** Move to:")
             })

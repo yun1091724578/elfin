@@ -723,14 +723,22 @@ async fn scenario2_128k_reasoning_stage2_compaction_rescue() {
         "expected 5 model turns + 1 summarizer call"
     );
 
+    let prev_turn_body: Value =
+        serde_json::from_str(&captured[1].2).expect("parse Run 1 Turn 2 JSON body");
     let summarizer_body: Value =
         serde_json::from_str(&captured[2].2).expect("parse summarizer JSON body");
-    // (b) Summarizer receives disable_reasoning: true (wire: thinking.type == "disabled")
-    //     AND max_tokens >= 8192 + "Failed Approaches / Dead Ends" prompt + tail traceback text!
+    // (b) Same-model level-0 HardCompact uses Cache-Safe Fork: preserves wire-identical
+    //     `thinking.type == "enabled"` and `tools` schema from the preceding turn for KV cache
+    //     reuse, while keeping max_tokens >= 8192 + "Failed Approaches / Dead Ends" directive +
+    //     full tail traceback text!
     assert_eq!(
         summarizer_body["thinking"]["type"].as_str(),
-        Some("disabled"),
-        "summarizer call must disable reasoning on wire: {summarizer_body}"
+        Some("enabled"),
+        "cache-safe same-model summarizer must preserve reasoning config for KV cache reuse: {summarizer_body}"
+    );
+    assert_eq!(
+        summarizer_body["tools"], prev_turn_body["tools"],
+        "cache-safe summarizer must reuse identical live tools schema"
     );
     let sum_max_tokens = summarizer_body["max_tokens"]
         .as_u64()
@@ -766,12 +774,14 @@ async fn scenario2_128k_reasoning_stage2_compaction_rescue() {
         "RunResult.usage.cost must reflect billed tokens including summarizer"
     );
 
-    // (d) ToolResultMessage::context_blocks survives compaction untouched in wire payload AND session!
+    // (d) Under the unified 89.6K pressure gate for 128K/64K, Run 2 Turn 3 at ~74.5K stays
+    //     verbatim without prematurely pruning a file read 1 turn earlier, preserving both its
+    //     body and `ToolResultMessage::context_blocks` untouched in wire payload AND session!
     assert!(
-        captured[5]
+        !captured[5]
             .2
             .contains("[pruned old tool_result for `read_file`"),
-        "Run 2 Turn 3 wire payload should fold read_file's huge body while keeping context_blocks"
+        "Run 2 Turn 3 (~74.5K < 89.6K trigger) must NOT prematurely prune a just-read file"
     );
     assert!(
         captured[5].2.contains("CONTEXT_BLOCK_SURVIVAL_SENTINEL"),
@@ -1421,6 +1431,7 @@ async fn scenario4_recovery_persistence_strip_aware_checkpoint_and_midstream_ste
 
         let uc = UsageCheckpoint {
             measured_prompt_tokens: 180,
+            heuristic_prompt_tokens: 0,
             authoritative_len: prefix.len(),
             covered_until: 0,
             pruned_until: 0,

@@ -479,17 +479,30 @@ pub(crate) async fn run_one_turn(
     };
 
     let ephemeral_turn_hint = state.pending_thinking_truncation_hint.take();
-    let (mut context, mut sent_bytes, mut ephemeral_projection) =
+    let (mut context, mut sent_bytes, mut ephemeral_projection, mut sent_heuristic_tokens) =
         match assemble_context(plan, &ctx_env, turn, state).await {
             ContextStep::Ready(mut prepared) => {
                 let mut is_ephemeral = prepared.decision.stage != CompactionStage::None
                     && prepared.new_checkpoint.is_none();
                 let summarizer_degraded = prepared.summarizer_degraded();
+                let heuristic_after = prepared.decision.heuristic_tokens_after;
                 if let Some(cp) = prepared.new_checkpoint {
                     state.journal.stage_compaction_checkpoint(cp);
                     state.compaction_level = 0;
                 }
                 if prepared.decision.stage != CompactionStage::None {
+                    if let Some(rewrite_turns) = state.cache_telemetry.note_prefix_rewrite(turn) {
+                        state
+                            .sink
+                            .emit(
+                                AgentEvent::CompactionThrash {
+                                    turn,
+                                    rewrite_turns,
+                                },
+                                &state.budget,
+                            )
+                            .await;
+                    }
                     state
                         .sink
                         .emit(
@@ -527,7 +540,7 @@ pub(crate) async fn run_one_turn(
                     // are never discarded.
                 }
                 let sz = context_byte_size(&prepared.context);
-                (prepared.context, sz, is_ephemeral)
+                (prepared.context, sz, is_ephemeral, heuristic_after)
             }
             ContextStep::Stop(directive) => return *directive,
         };
@@ -551,6 +564,7 @@ pub(crate) async fn run_one_turn(
             )
         });
         let sent_prefix_fp = state.journal.messages_prefix_fingerprint();
+        let request_sent_at = tokio::time::Instant::now();
 
         let outcome = call_provider_turn(
             env.ctx,
@@ -684,6 +698,7 @@ pub(crate) async fn run_one_turn(
                             ))) => {
                                 overflow_attempt = used_attempt;
                                 let summarizer_degraded = prepared.summarizer_degraded();
+                                sent_heuristic_tokens = prepared.decision.heuristic_tokens_after;
                                 ephemeral_projection = prepared.decision.stage
                                     != CompactionStage::None
                                     && prepared.new_checkpoint.is_none();
@@ -703,6 +718,7 @@ pub(crate) async fn run_one_turn(
                                     )
                                     .await;
                                 if prepared.decision.stage != CompactionStage::None {
+                                    let _ = state.cache_telemetry.note_prefix_rewrite(turn);
                                     state
                                         .sink
                                         .emit(
@@ -744,6 +760,7 @@ pub(crate) async fn run_one_turn(
                     }
                     RecoveryDecision::StripImages { notice } => {
                         state.strip_images = true;
+                        let _ = state.cache_telemetry.note_prefix_rewrite(turn);
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.cached_request_fingerprint = None;
@@ -767,6 +784,7 @@ pub(crate) async fn run_one_turn(
                     }
                     RecoveryDecision::StripReasoning => {
                         state.strip_reasoning = true;
+                        let _ = state.cache_telemetry.note_prefix_rewrite(turn);
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.cached_request_fingerprint = None;
@@ -806,9 +824,30 @@ pub(crate) async fn run_one_turn(
                 }
                 env.cfg.scope = std::sync::Arc::new(projected);
                 let prompt_toks = assistant_msg.usage.prompt_tokens();
+                if let Some(miss) = state.cache_telemetry.observe_response(
+                    prompt_toks,
+                    assistant_msg.usage.cache_read,
+                    request_sent_at,
+                ) {
+                    state
+                        .sink
+                        .emit(
+                            AgentEvent::PromptCacheMiss {
+                                turn,
+                                cause: miss.cause,
+                                missed_tokens: miss.missed_tokens,
+                                prompt_tokens: miss.prompt_tokens,
+                                previous_prompt_tokens: miss.previous_prompt_tokens,
+                                cache_read_tokens: miss.cache_read_tokens,
+                            },
+                            &state.budget,
+                        )
+                        .await;
+                }
                 if prompt_toks > 0 && !ephemeral_projection {
                     let uc = UsageCheckpoint {
                         measured_prompt_tokens: usize::try_from(prompt_toks).unwrap_or(usize::MAX),
+                        heuristic_prompt_tokens: sent_heuristic_tokens,
                         authoritative_len: sent_auth_len,
                         covered_until: sent_covered_until,
                         pruned_until: sent_pruned_until,

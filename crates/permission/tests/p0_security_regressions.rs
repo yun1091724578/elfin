@@ -715,3 +715,69 @@ fn shell_interpreter_state_machines_and_posix_redirects_block_evasions_without_f
         );
     }
 }
+
+#[test]
+fn apply_patch_input_alias_hard_deny_and_workspace_edit_only_parity() {
+    let safe_patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
+    let env_patch = "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch";
+    let hook_patch =
+        "*** Begin Patch\n*** Update File: .git/hooks/pre-commit\n@@\n-a\n+b\n*** End Patch";
+    let delete_patch = "*** Begin Patch\n*** Delete File: src/old.rs\n*** End Patch";
+    let move_patch =
+        "*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n-a\n+b\n*** End Patch";
+
+    let ann = ToolAnnotations {
+        source: Some("builtin".to_string()),
+        ..ToolAnnotations::default()
+    };
+
+    // 1. Both canonical `patch` and serde alias `input` extract target paths and auto-allow safe
+    //    workspace edits identically (prevents parser-differential denial in --full-access / auto-edit).
+    for key in ["patch", "input"] {
+        let args = json!({ key: safe_patch });
+        assert_eq!(
+            extract_target_paths("apply_patch", &args),
+            vec!["src/lib.rs".to_string()],
+            "key `{key}` must extract patched file path"
+        );
+        assert!(
+            check_hard_deny("apply_patch", &args, &[]).is_none(),
+            "safe workspace patch via `{key}` must not hit Hard Deny"
+        );
+        assert!(
+            is_workspace_edit_only("apply_patch", &args, &ann),
+            "safe workspace patch via `{key}` must satisfy workspace-edit-only"
+        );
+    }
+
+    // 2. Security: Hard Deny MUST block sensitive paths supplied via the `input` alias too.
+    for sensitive in [env_patch, hook_patch] {
+        assert!(
+            check_hard_deny("apply_patch", &json!({ "input": sensitive }), &[]).is_some(),
+            "sensitive path via `input` alias must hit Hard Deny: {sensitive}"
+        );
+    }
+
+    // 3. Execution-trigger files, workspace escapes, Delete / Move via `input` alias must remain
+    //    non-auto-allowed (same as `patch`), and ambiguous dual-key payloads (`patch` + `input`
+    //    together) must be rejected from auto-allow while still Hard Denying if either key touches
+    //    a sensitive path.
+    let build_patch = "*** Begin Patch\n*** Update File: Cargo.toml\n@@\n-a\n+b\n*** End Patch";
+    let escape_patch = "*** Begin Patch\n*** Update File: ../escape.rs\n@@\n-a\n+b\n*** End Patch";
+    for non_edit in [build_patch, escape_patch, delete_patch, move_patch] {
+        assert!(
+            !is_workspace_edit_only("apply_patch", &json!({ "input": non_edit }), &ann),
+            "non-safe edit via `input` alias must not qualify as workspace-edit-only: {non_edit}"
+        );
+    }
+    let dual_safe = json!({ "patch": safe_patch, "input": safe_patch });
+    assert!(
+        !is_workspace_edit_only("apply_patch", &dual_safe, &ann),
+        "ambiguous dual `patch` + `input` payload must not auto-allow"
+    );
+    let dual_smuggled = json!({ "patch": safe_patch, "input": env_patch });
+    assert!(
+        check_hard_deny("apply_patch", &dual_smuggled, &[]).is_some(),
+        "sensitive path smuggled in `input` alongside safe `patch` must hit Hard Deny"
+    );
+}

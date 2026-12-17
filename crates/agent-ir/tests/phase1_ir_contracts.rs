@@ -92,6 +92,7 @@ fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
             cut_at: Some(4),
             tokens_before: 10_000,
             tokens_after: 2_000,
+            heuristic_tokens_after: 2_000,
             compaction_level: 1,
             summarizer_degraded: true,
         },

@@ -1,7 +1,8 @@
 //! Deterministic tool-output pruning (`microCompact`), safe exchange cuts, head+tail summary
 //! rendering, and extreme-overflow block shrinking.
 
-use crate::config::{ceil_char_boundary, floor_char_boundary};
+use crate::config::floor_char_boundary;
+use crate::digest::utf8_head_tail;
 use crate::estimate::{
     assistant_len_and_tokens_with_options, estimate_text_tokens,
     estimate_user_content_tokens_with_options, message_len_and_tokens_with_options,
@@ -12,12 +13,25 @@ use elfin_ir::{
     AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
 };
 
-/// Default preview byte budget for folded `ToolResult` markers at compaction level 0/1.
-/// Shared by `build_working_and_scan` and `prune_old_tool_results` so frozen KV-Cache prefixes
-/// remain byte-identical across turns.
-pub(crate) const DEFAULT_PRUNE_PREVIEW_BYTES: usize = 320;
+/// Default generous head+tail preview budget for folded `ToolResult` markers at normal pressure
+/// (`compaction_level < 2` with default 8 KiB `min_fold_bytes`), preventing post-prune amnesia and
+/// repeated file re-reads while still reclaiming large multi-tens-of-KB tool outputs.
+pub(crate) const DEFAULT_PRUNE_PREVIEW_BYTES: usize = 3_072;
 /// Compact preview byte budget at high overflow escalation (`compaction_level >= 2`).
 pub(crate) const COMPACT_PRUNE_PREVIEW_BYTES: usize = 128;
+
+/// Deterministic preview byte budget derived from `(min_fold_bytes, compaction_level)` so both
+/// `build_working_and_scan` (frozen prefix replay) and `prune_old_tool_results` always produce
+/// byte-identical markers for any given `folded_min_bytes` watermark.
+pub(crate) fn effective_prune_preview_bytes(min_fold_bytes: usize, compaction_level: u32) -> usize {
+    if compaction_level >= 2 {
+        COMPACT_PRUNE_PREVIEW_BYTES
+    } else if min_fold_bytes < 1_024 {
+        320
+    } else {
+        ((min_fold_bytes * 3) / 8).clamp(320, DEFAULT_PRUNE_PREVIEW_BYTES)
+    }
+}
 /// Minimum serialized argument byte size before an old `ToolCall` inside `..pruned_until` has
 /// oversized string fields (such as `write_file.content` or `apply_patch.patch`) compacted.
 const FOLDED_TOOL_CALL_ARGS_MIN_BYTES: usize = 2_048;
@@ -63,12 +77,13 @@ pub(crate) fn build_working_and_scan(
     let fold_count = existing_pruned_until
         .saturating_sub(base_offset)
         .min(tail.len());
+    let frozen_preview_bytes = effective_prune_preview_bytes(min_fold_bytes, 0);
     for (idx, msg) in tail.iter().enumerate() {
         let out_msg = if idx < fold_count {
             clone_with_fold(
                 msg,
                 min_fold_bytes,
-                DEFAULT_PRUNE_PREVIEW_BYTES,
+                frozen_preview_bytes,
                 emit_artifact_pointers,
             )
         } else {
@@ -105,21 +120,55 @@ fn find_fold_cutoff_index(
     messages: &[Message],
     total_tool_results: usize,
     keep_recent: usize,
+    retain_tokens: usize,
+    estimate_opts: EstimateOptions,
 ) -> Option<usize> {
     if total_tool_results <= keep_recent {
         return None;
     }
     let fold_count = total_tool_results - keep_recent;
     let mut seen = 0usize;
+    let mut count_cutoff = None;
     for (idx, msg) in messages.iter().enumerate() {
         if matches!(msg, Message::ToolResult(_)) {
             seen += 1;
             if seen == fold_count {
-                return Some(idx);
+                count_cutoff = Some(idx);
+                break;
             }
         }
     }
-    None
+    let count_cutoff = count_cutoff?;
+    if retain_tokens == 0 {
+        return Some(count_cutoff);
+    }
+    // Also protect a trailing `retain_tokens` verbatim window so recent context is never folded
+    // solely because the model executed > `keep_recent` tiny tool calls.
+    let mut tail_tokens = 0usize;
+    let mut keep_from = messages.len();
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        let (_, toks) = message_len_and_tokens_with_options(msg, estimate_opts);
+        tail_tokens = tail_tokens.saturating_add(toks);
+        keep_from = idx;
+        if tail_tokens >= retain_tokens {
+            break;
+        }
+    }
+    if keep_from == 0 {
+        return None;
+    }
+    Some(count_cutoff.min(keep_from - 1))
+}
+
+/// Bundled parameters governing deterministic tool-result & old-turn folding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PruneOptions {
+    pub(crate) keep_recent: usize,
+    pub(crate) retain_tokens: usize,
+    pub(crate) min_fold_bytes: usize,
+    pub(crate) preview_bytes: usize,
+    pub(crate) emit_artifact_pointers: bool,
+    pub(crate) estimate_opts: EstimateOptions,
 }
 
 /// Dry-run estimate of net tokens that [`prune_old_tool_results`] would reclaim without mutating
@@ -129,13 +178,15 @@ fn find_fold_cutoff_index(
 pub(crate) fn estimate_prunable_token_savings(
     messages: &[Message],
     total_tool_results: usize,
-    keep_recent: usize,
-    min_fold_bytes: usize,
-    preview_bytes: usize,
-    emit_artifact_pointers: bool,
-    estimate_opts: EstimateOptions,
+    opts: PruneOptions,
 ) -> usize {
-    let Some(cutoff_idx) = find_fold_cutoff_index(messages, total_tool_results, keep_recent) else {
+    let Some(cutoff_idx) = find_fold_cutoff_index(
+        messages,
+        total_tool_results,
+        opts.keep_recent,
+        opts.retain_tokens,
+        opts.estimate_opts,
+    ) else {
         return 0;
     };
     let mut saved_tokens = 0usize;
@@ -144,12 +195,12 @@ pub(crate) fn estimate_prunable_token_savings(
             Message::ToolResult(tr) => {
                 if let Some((folded, _)) = try_fold_tool_result_content(
                     tr,
-                    min_fold_bytes,
-                    preview_bytes,
-                    emit_artifact_pointers,
+                    opts.min_fold_bytes,
+                    opts.preview_bytes,
+                    opts.emit_artifact_pointers,
                     false,
                 ) {
-                    let (_, before) = tool_result_len_and_tokens(tr, estimate_opts);
+                    let (_, before) = tool_result_len_and_tokens(tr, opts.estimate_opts);
                     let context_block_tokens = tr
                         .context_blocks
                         .iter()
@@ -159,19 +210,19 @@ pub(crate) fn estimate_prunable_token_savings(
                         .saturating_add(estimate_text_tokens(&tr.tool_name))
                         .saturating_add(estimate_user_content_tokens_with_options(
                             &folded,
-                            estimate_opts,
+                            opts.estimate_opts,
                         ))
                         .saturating_add(context_block_tokens);
                     saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
                 }
             }
             Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
-                let (_, before) = message_len_and_tokens_with_options(msg, estimate_opts);
+                let (_, before) = message_len_and_tokens_with_options(msg, opts.estimate_opts);
                 let mut cloned = asst.clone();
                 if fold_old_assistant_in_place(&mut cloned) {
                     let (_, after) = message_len_and_tokens_with_options(
                         &Message::Assistant(cloned),
-                        estimate_opts,
+                        opts.estimate_opts,
                     );
                     saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
                 }
@@ -185,30 +236,34 @@ pub(crate) fn estimate_prunable_token_savings(
 pub(crate) fn prune_old_tool_results(
     messages: &mut [Message],
     totals: &mut HistoryScan,
-    keep_recent: usize,
-    min_fold_bytes: usize,
-    preview_bytes: usize,
-    emit_artifact_pointers: bool,
-    estimate_opts: EstimateOptions,
+    opts: PruneOptions,
 ) -> Option<PruneOutcome> {
-    let cutoff_idx = find_fold_cutoff_index(messages, totals.tool_results, keep_recent)?;
+    let cutoff_idx = find_fold_cutoff_index(
+        messages,
+        totals.tool_results,
+        opts.keep_recent,
+        opts.retain_tokens,
+        opts.estimate_opts,
+    )?;
     let mut last_folded: Option<usize> = None;
     let mut artifacts = Vec::new();
     for (idx, msg) in messages[..=cutoff_idx].iter_mut().enumerate() {
         match msg {
             Message::ToolResult(tr) => {
-                let (before_bytes, before_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
+                let (before_bytes, before_tokens) =
+                    tool_result_len_and_tokens(tr, opts.estimate_opts);
                 if let Some(maybe_art) = fold_tool_result_with_artifact(
                     tr,
-                    min_fold_bytes,
-                    preview_bytes,
-                    emit_artifact_pointers,
+                    opts.min_fold_bytes,
+                    opts.preview_bytes,
+                    opts.emit_artifact_pointers,
                 ) {
                     if let Some(mut art) = maybe_art {
                         art.message_idx = idx;
                         artifacts.push(art);
                     }
-                    let (after_bytes, after_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
+                    let (after_bytes, after_tokens) =
+                        tool_result_len_and_tokens(tr, opts.estimate_opts);
                     totals.bytes = totals
                         .bytes
                         .saturating_sub(before_bytes)
@@ -222,10 +277,10 @@ pub(crate) fn prune_old_tool_results(
             }
             Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
                 let (before_bytes, before_tokens) =
-                    assistant_len_and_tokens_with_options(asst, estimate_opts);
+                    assistant_len_and_tokens_with_options(asst, opts.estimate_opts);
                 if fold_old_assistant_in_place(asst) {
                     let (after_bytes, after_tokens) =
-                        assistant_len_and_tokens_with_options(asst, estimate_opts);
+                        assistant_len_and_tokens_with_options(asst, opts.estimate_opts);
                     totals.bytes = totals
                         .bytes
                         .saturating_sub(before_bytes)
@@ -553,12 +608,12 @@ fn pruned_marker(
     preview_bytes: usize,
     artifact_id: Option<&str>,
 ) -> String {
-    let tool_cap = if is_tail_heavy_tool(tool_name) {
+    let tool_cap = if is_tail_heavy_tool(tool_name) || preview_bytes > 320 {
         preview_bytes
     } else {
         preview_bytes.min(160)
     };
-    let effective_preview = tool_cap.min((orig_bytes / 3).max(64));
+    let effective_preview = tool_cap.min((orig_bytes / 2).max(64));
     let preview = format_prune_preview(tool_name, text, effective_preview);
     let img_note = if image_count > 0 {
         format!(", {image_count} image(s) omitted")
@@ -578,11 +633,33 @@ fn pruned_marker(
 
 /// Partition `messages` into indivisible atomic exchange groups so compaction NEVER splits an
 /// `Assistant(ToolCall)` from its immediately following `ToolResult` messages.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn find_safe_compaction_cut(
     messages: &[Message],
     keep_recent_messages: usize,
     allow_short_cut: bool,
     min_cut: usize,
+) -> Option<usize> {
+    find_safe_compaction_cut_with_budget(
+        messages,
+        keep_recent_messages,
+        0,
+        allow_short_cut,
+        min_cut,
+        EstimateOptions::default(),
+    )
+}
+
+/// Token-budgeted atomic exchange cut finder: preserves both at least `keep_recent_messages` AND
+/// approximately `retain_tokens` verbatim at the tail while snapping strictly to balanced group
+/// boundaries (`Assistant(ToolCall)` + its `ToolResult`s stay together).
+pub(crate) fn find_safe_compaction_cut_with_budget(
+    messages: &[Message],
+    keep_recent_messages: usize,
+    retain_tokens: usize,
+    allow_short_cut: bool,
+    min_cut: usize,
+    estimate_opts: EstimateOptions,
 ) -> Option<usize> {
     if !allow_short_cut && messages.len() <= keep_recent_messages {
         return None;
@@ -607,7 +684,23 @@ pub(crate) fn find_safe_compaction_cut(
         return None;
     }
 
-    let target_start = messages.len().saturating_sub(keep_recent_messages);
+    let count_target = messages.len().saturating_sub(keep_recent_messages);
+    let budget_target = if retain_tokens > 0 {
+        let mut acc = 0usize;
+        let mut keep_from = messages.len();
+        for (idx, msg) in messages.iter().enumerate().rev() {
+            let (_, toks) = message_len_and_tokens_with_options(msg, estimate_opts);
+            acc = acc.saturating_add(toks);
+            keep_from = idx;
+            if acc >= retain_tokens {
+                break;
+            }
+        }
+        keep_from
+    } else {
+        count_target
+    };
+    let target_start = count_target.min(budget_target);
     let candidate = group_starts
         .iter()
         .copied()
@@ -623,251 +716,7 @@ pub(crate) fn find_safe_compaction_cut(
     candidate.filter(|&cut| cut >= min_cut && cut < messages.len())
 }
 
-/// Deterministic structured digest prioritizing initial goals (head) + most recent exchanges (tail)
-/// so the most relevant recent context is preserved when no LLM summarizer is attached.
-pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
-    let mut entries: Vec<String> = Vec::new();
-    let mut tool_counts: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for msg in prefix {
-        match msg {
-            Message::User {
-                content, synthetic, ..
-            } => {
-                let text = content
-                    .iter()
-                    .filter_map(|c| match c {
-                        UserContent::Text { text } => Some(text.as_str()),
-                        UserContent::Image(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let trimmed = text.trim();
-                let limit = if *synthetic && trimmed.starts_with("<context_summary") {
-                    4_096
-                } else {
-                    160
-                };
-                let snippet = utf8_prefix(trimmed, limit).replace('\n', " ");
-                if !snippet.is_empty() {
-                    entries.push(format!("- user: {snippet}"));
-                }
-            }
-            Message::Assistant(asst) => {
-                let text = asst.text();
-                let snippet = utf8_prefix(text.trim(), 140).replace('\n', " ");
-                if !snippet.is_empty() {
-                    entries.push(format!("- assistant: {snippet}"));
-                }
-            }
-            Message::ToolResult(tr) => {
-                *tool_counts.entry(tr.tool_name.as_str()).or_insert(0) += 1;
-            }
-        }
-    }
-
-    const MAX_LINES: usize = 12;
-    let mut lines = if entries.len() <= MAX_LINES {
-        entries
-    } else {
-        let head_count = 2;
-        let tail_count = MAX_LINES - head_count;
-        let omitted = entries.len() - MAX_LINES;
-        let mut combined = Vec::with_capacity(MAX_LINES + 1);
-        combined.extend(entries[..head_count].iter().cloned());
-        combined.push(format!("- [... {omitted} earlier message(s) omitted ...]"));
-        combined.extend(entries[entries.len() - tail_count..].iter().cloned());
-        combined
-    };
-
-    if !tool_counts.is_empty() {
-        let summary: Vec<String> = tool_counts
-            .into_iter()
-            .map(|(name, count)| format!("{name}×{count}"))
-            .collect();
-        lines.push(format!("- earlier tools executed: {}", summary.join(", ")));
-    }
-    if lines.is_empty() {
-        format!("Compacted {} earlier message(s).", prefix.len())
-    } else {
-        lines.join("\n")
-    }
-}
-
-const SUMMARY_TOOL_RESULT_HEAD_BYTES: usize = 300;
-const SUMMARY_TOOL_RESULT_TAIL_BYTES: usize = 900;
-const SUMMARY_TOOL_CALL_ARGS_BYTES: usize = 160;
-const SUMMARY_TOOL_CALLS_MAX_BYTES: usize = 1_600;
-
-fn utf8_head_tail(s: &str, head_bytes: usize, tail_bytes: usize) -> String {
-    if s.len() <= head_bytes.saturating_add(tail_bytes) {
-        return s.to_string();
-    }
-    let head_end = floor_char_boundary(s, head_bytes);
-    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_bytes));
-    if head_end >= tail_start {
-        return s.to_string();
-    }
-    let omitted = tail_start - head_end;
-    format!(
-        "{} [... {omitted}B omitted ...] {}",
-        &s[..head_end],
-        &s[tail_start..]
-    )
-}
-
-fn format_tool_calls_for_summary(tool_calls: &[String], max_bytes: usize) -> String {
-    let mut out = String::new();
-    for (idx, call) in tool_calls.iter().enumerate() {
-        let sep = if idx == 0 { "" } else { ", " };
-        let needed = sep.len() + call.len();
-        if !out.is_empty() && out.len() + needed > max_bytes {
-            let remaining = tool_calls.len() - idx;
-            out.push_str(&format!(", ... (+{remaining} more)"));
-            break;
-        }
-        out.push_str(sep);
-        out.push_str(call);
-    }
-    out
-}
-
-fn render_single_message_for_summary(msg: &Message) -> Option<String> {
-    match msg {
-        Message::User {
-            content, synthetic, ..
-        } => {
-            let text = content
-                .iter()
-                .filter_map(|c| match c {
-                    UserContent::Text { text } => Some(text.as_str()),
-                    UserContent::Image(_) => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let limit = if *synthetic && text.trim_start().starts_with("<context_summary") {
-                8_192
-            } else {
-                1_200
-            };
-            Some(format!("USER: {}\n", utf8_prefix(&text, limit)))
-        }
-        Message::Assistant(asst) => {
-            let text = asst.text();
-            let tool_calls: Vec<String> = asst
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolCall {
-                        name,
-                        raw_arguments,
-                        arguments,
-                        ..
-                    } => {
-                        let args_str = if !raw_arguments.is_empty() {
-                            raw_arguments.as_str().to_string()
-                        } else {
-                            arguments.to_string()
-                        };
-                        Some(format!(
-                            "{name}({})",
-                            utf8_prefix(&args_str, SUMMARY_TOOL_CALL_ARGS_BYTES)
-                        ))
-                    }
-                    _ => None,
-                })
-                .collect();
-            match (text.is_empty(), tool_calls.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(format!("ASSISTANT: {}\n", utf8_prefix(&text, 600))),
-                (true, false) => Some(format!(
-                    "ASSISTANT [calls: {}]\n",
-                    format_tool_calls_for_summary(&tool_calls, SUMMARY_TOOL_CALLS_MAX_BYTES)
-                )),
-                (false, false) => Some(format!(
-                    "ASSISTANT: {} [calls: {}]\n",
-                    utf8_prefix(&text, 450),
-                    format_tool_calls_for_summary(&tool_calls, SUMMARY_TOOL_CALLS_MAX_BYTES)
-                )),
-            }
-        }
-        Message::ToolResult(tr) => {
-            let text = tr
-                .content
-                .iter()
-                .filter_map(|c| match c {
-                    UserContent::Text { text } => Some(text.as_str()),
-                    UserContent::Image(_) => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let err_tag = if tr.is_error { " [ERROR]" } else { "" };
-            Some(format!(
-                "TOOL({}){err_tag}: {}\n",
-                tr.tool_name,
-                utf8_head_tail(
-                    &text,
-                    SUMMARY_TOOL_RESULT_HEAD_BYTES,
-                    SUMMARY_TOOL_RESULT_TAIL_BYTES
-                )
-            ))
-        }
-    }
-}
-
-/// Render messages for LLM summarization using a head (20%) + tail (80%) byte budget so BOTH
-/// initial user goals / prior summary AND the most recent conversation history are preserved.
-pub(crate) fn render_messages_for_summary(messages: &[Message], max_bytes: usize) -> String {
-    let rendered: Vec<String> = messages
-        .iter()
-        .filter_map(render_single_message_for_summary)
-        .collect();
-    let total_bytes: usize = rendered.iter().map(String::len).sum();
-    if total_bytes <= max_bytes {
-        return rendered.concat();
-    }
-
-    let head_budget = max_bytes / 5;
-    let tail_budget = max_bytes.saturating_sub(head_budget);
-
-    let mut head_parts = Vec::new();
-    let mut head_used = 0usize;
-    let mut head_end = 0usize;
-    for (idx, line) in rendered.iter().enumerate() {
-        if head_used + line.len() > head_budget && !head_parts.is_empty() {
-            break;
-        }
-        head_used += line.len();
-        head_parts.push(line.as_str());
-        head_end = idx + 1;
-    }
-
-    let mut tail_parts = Vec::new();
-    let mut tail_used = 0usize;
-    for line in rendered[head_end..].iter().rev() {
-        if tail_used + line.len() > tail_budget && !tail_parts.is_empty() {
-            break;
-        }
-        tail_used += line.len();
-        tail_parts.push(line.as_str());
-    }
-    tail_parts.reverse();
-
-    let omitted = rendered
-        .len()
-        .saturating_sub(head_parts.len() + tail_parts.len());
-    let mut out = String::with_capacity(max_bytes + 64);
-    for p in head_parts {
-        out.push_str(p);
-    }
-    if omitted > 0 {
-        out.push_str(&format!("[... {omitted} middle message(s) omitted ...]\n"));
-    }
-    for p in tail_parts {
-        out.push_str(p);
-    }
-    out
-}
+pub(crate) use crate::digest::{deterministic_prefix_digest, render_messages_for_summary};
 
 const OVERFLOW_COMPACT_NOTICE: &str = "\n[... compacted due to context overflow ...]";
 

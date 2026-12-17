@@ -1,5 +1,7 @@
 //! Pluggable LLM compaction summarizer trait and default `"provider@1::complete"` client
-//! (structured first-time summary + incremental merge prompt for repeated compactions).
+//! supporting Cache-Safe prefix-reusing summarization (reusing the live conversation's warm
+//! provider KV cache) with automatic standalone fallback, strict truncation/tool-call rejection,
+//! and incremental checkpoint merging.
 
 use crate::config::{DEFAULT_MAX_SUMMARY_TOKENS, REASONING_MIN_SUMMARY_TOKENS};
 use crate::error::{ContextError, ContextResult};
@@ -7,8 +9,8 @@ use crate::estimate::SUMMARY_RENDER_MAX_BYTES;
 use crate::prune::render_messages_for_summary;
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
-    messages_prefix_fingerprint, Context, Message, ModelRef, ProviderCallRequest, Usage,
-    WireStreamOptions,
+    messages_prefix_fingerprint, AssistantMessage, ContentBlock, Context, Message, ModelRef,
+    ProviderCallRequest, StopReason, ToolDefinition, Usage, WireStreamOptions,
 };
 
 /// Request handed to a [`ContextSummarizer`] when condensing older history prefix messages.
@@ -19,6 +21,12 @@ pub struct SummarizeRequest<'a> {
     pub model_max_output_tokens: Option<u32>,
     pub model_reasoning: bool,
     pub summarizer_model: Option<&'a str>,
+    /// Live conversation system prompt (enables Cache-Safe prefix-reusing summarization).
+    pub live_system_prompt: Option<&'a str>,
+    /// Live conversation tool schemas (enables Cache-Safe prefix-reusing summarization).
+    pub live_tools: &'a [ToolDefinition],
+    /// Compaction escalation level (`0` = normal pressure or `/compact`; `>= 1` = overflow recovery).
+    pub compaction_level: u32,
     pub messages: &'a [Message],
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
@@ -69,6 +77,13 @@ pub const DEFAULT_INCREMENTAL_MERGE_PROMPT: &str = "Merge the existing <context_
 6. Verified Facts\n\
 Preserve all still-relevant constraints, decisions, dead ends, and file paths from the prior summary while incorporating newer progress and removing superseded items. Do not invent facts.";
 
+/// Trailing user instruction appended onto the live conversation prefix for Cache-Safe
+/// summarization (reusing the provider's warm KV cache over `system_prompt + tools + prefix`).
+const CACHE_SAFE_NO_TOOL_GUARD: &str = "\n\nCONTEXT CHECKPOINT COMPACTION DIRECTIVE:\n\
+- Output ONLY the checkpoint summary text in plain Markdown.\n\
+- Do NOT call any tool and do NOT continue executing the task in this reply.\n\
+- Do NOT mention this compaction directive inside the summary.";
+
 fn prefix_has_prior_summary(messages: &[Message]) -> bool {
     matches!(
         messages.first(),
@@ -78,6 +93,37 @@ fn prefix_has_prior_summary(messages: &[Message]) -> bool {
             ..
         }) if content.iter().any(|c| matches!(c, elfin_ir::UserContent::Text { text } if text.starts_with("<context_summary")))
     )
+}
+
+fn validate_summary_response(msg: &AssistantMessage) -> ContextResult<String> {
+    if msg.stop_reason == StopReason::Length {
+        return Err(ContextError::summarize_failed(
+            "compaction summarizer hit max_tokens (incomplete truncated checkpoint)",
+        ));
+    }
+    if msg
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
+    {
+        return Err(ContextError::summarize_failed(
+            "compaction summarizer attempted to invoke a tool",
+        ));
+    }
+    let text = msg.text();
+    if text.trim().is_empty() {
+        return Err(ContextError::summarize_failed(
+            "compaction summarizer returned empty summary",
+        ));
+    }
+    Ok(text)
+}
+
+fn merge_usage(acc: &mut Option<Usage>, next: &Usage) {
+    match acc {
+        Some(existing) => existing.saturating_add_assign(next),
+        None => *acc = Some(next.clone()),
+    }
 }
 
 /// Built-in summarizer delegating compaction summary generation to Corin `"provider@1::complete"`.
@@ -145,19 +191,37 @@ impl ContextSummarizer for ProviderContextSummarizer {
         let max_summary_tokens = self.max_summary_tokens;
         let req_model_reasoning = req.model_reasoning;
         let req_model_max_output_tokens = req.model_max_output_tokens.filter(|&cap| cap > 0);
-        let cache_key = if !req.session_id.trim().is_empty() {
-            Some(format!("compact:{}", req.session_id.trim()))
+        let trimmed_sid = req.session_id.trim();
+        let live_cache_key = (!trimmed_sid.is_empty()).then(|| trimmed_sid.to_string());
+        let standalone_cache_key = if !trimmed_sid.is_empty() {
+            Some(format!("compact:{trimmed_sid}"))
         } else {
             Some(format!(
                 "compact:{:016x}",
                 messages_prefix_fingerprint(req.messages)
             ))
         };
-        let system_prompt = self.custom_prompt.clone().unwrap_or_else(|| {
+        let summary_instruction = self.custom_prompt.clone().unwrap_or_else(|| {
             if prefix_has_prior_summary(req.messages) {
                 DEFAULT_INCREMENTAL_MERGE_PROMPT.to_string()
             } else {
                 DEFAULT_SUMMARY_PROMPT.to_string()
+            }
+        });
+        let can_try_cache_safe = !using_different_model
+            && req.compaction_level == 0
+            && !req.messages.is_empty()
+            && (req.live_system_prompt.is_some() || !req.live_tools.is_empty());
+        let cache_safe_ctx = can_try_cache_safe.then(|| {
+            let mut fork_msgs = req.messages.to_vec();
+            fork_msgs.push(Message::user_text(format!(
+                "{summary_instruction}{CACHE_SAFE_NO_TOOL_GUARD}"
+            )));
+            Context {
+                system_prompt: req.live_system_prompt.map(str::to_string),
+                messages: fork_msgs,
+                tools: req.live_tools.to_vec(),
+                tool_choice: None,
             }
         });
 
@@ -178,7 +242,6 @@ impl ContextSummarizer for ProviderContextSummarizer {
             if cancel.is_cancelled() {
                 return Err(ContextError::cancelled("compaction summarizer cancelled"));
             }
-            let disable_reasoning = effective_reasoning;
             let desired = if effective_reasoning {
                 Some(
                     max_summary_tokens
@@ -192,39 +255,81 @@ impl ContextSummarizer for ProviderContextSummarizer {
                 (Some(t), Some(cap)) => Some(t.min(cap)),
                 (other, _) => other,
             };
-            let call_req = ProviderCallRequest {
+
+            let mut total_usage: Option<Usage> = None;
+
+            // Primary path: Cache-Safe prefix-reusing fork over the live request's warm KV cache.
+            // Keeps `disable_reasoning: false` and the live `session_id` cache key so wire reasoning
+            // blocks and prompt-cache routing stay byte-aligned with the active conversation.
+            if let Some(fork_context) = cache_safe_ctx {
+                let fork_req = ProviderCallRequest {
+                    model: model.clone(),
+                    context: fork_context,
+                    options: WireStreamOptions {
+                        max_tokens,
+                        disable_reasoning: false,
+                        cache_key: live_cache_key.clone(),
+                        ..WireStreamOptions::default()
+                    },
+                };
+                match elfin_contracts::ProviderContractClient::new(&ctx)
+                    .with_options(CallOptions::new().with_cancel(cancel.clone()))
+                    .complete(fork_req)
+                    .await
+                {
+                    Ok(msg) => {
+                        merge_usage(&mut total_usage, &msg.usage);
+                        if let Ok(text) = validate_summary_response(&msg) {
+                            return Ok(SummaryOutput {
+                                text,
+                                usage: total_usage,
+                            });
+                        }
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        return Err(ContextError::cancelled("compaction summarizer cancelled"));
+                    }
+                    Err(_) => {
+                        // Fall through to standalone rendered-text summarization.
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                return Err(ContextError::cancelled("compaction summarizer cancelled"));
+            }
+
+            // Fallback (or dedicated summarizer model / overflow recovery): standalone text digest
+            // with tools omitted and reasoning disabled to minimize cold prefill and latency.
+            let standalone_req = ProviderCallRequest {
                 model,
                 context: Context {
-                    system_prompt: Some(system_prompt),
+                    system_prompt: Some(summary_instruction),
                     messages: vec![Message::user_text(digest_input)],
                     tools: Vec::new(),
                     tool_choice: None,
                 },
                 options: WireStreamOptions {
                     max_tokens,
-                    disable_reasoning,
-                    cache_key,
+                    disable_reasoning: effective_reasoning,
+                    cache_key: standalone_cache_key,
                     ..WireStreamOptions::default()
                 },
             };
             let msg = elfin_contracts::ProviderContractClient::new(&ctx)
                 .with_options(CallOptions::new().with_cancel(cancel))
-                .complete(call_req)
+                .complete(standalone_req)
                 .await
                 .map_err(|e| {
                     ContextError::summarize_failed(format!(
                         "compaction summarizer call failed: {e}"
                     ))
                 })?;
-            let text = msg.text();
-            if text.trim().is_empty() {
-                return Err(ContextError::summarize_failed(
-                    "compaction summarizer returned empty summary",
-                ));
-            }
+            merge_usage(&mut total_usage, &msg.usage);
+            let text = validate_summary_response(&msg)?;
             Ok(SummaryOutput {
                 text,
-                usage: Some(msg.usage),
+                usage: total_usage,
             })
         })
     }

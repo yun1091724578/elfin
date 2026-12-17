@@ -2,6 +2,7 @@
 //! `route`, `journal`, `settle`, `state`, `tool_phase`, `turn`.
 
 mod accumulator;
+mod cache_telemetry;
 mod journal;
 mod recovery;
 pub(crate) mod route;
@@ -97,6 +98,7 @@ impl RunExecution {
             strip_images: false,
             strip_reasoning: false,
             usage_checkpoint: None,
+            cache_telemetry: cache_telemetry::PromptCacheTelemetry::default(),
             consecutive_thinking_truncations: 0,
             pending_thinking_truncation_hint: None,
         };

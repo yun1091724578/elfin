@@ -11,8 +11,10 @@
 
 mod artifacts;
 pub mod config;
+mod digest;
 pub mod error;
 pub mod estimate;
+mod file_ops;
 mod hard_compact;
 pub mod plugin;
 pub mod policy;
