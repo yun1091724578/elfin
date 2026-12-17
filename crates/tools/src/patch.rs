@@ -52,8 +52,10 @@ pub(crate) fn apply_patch_spec() -> ToolSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplyPatchArgs {
-    #[serde(alias = "input")]
-    patch: String,
+    #[serde(default)]
+    patch: Option<String>,
+    #[serde(default)]
+    input: Option<String>,
 }
 
 #[derive(Debug)]
@@ -394,13 +396,22 @@ fn exec_apply_patch_inner(
             )));
         }
     };
-    if parsed.patch.len() > MAX_PATCH_INPUT_BYTES {
+    let patch_body =
+        match elfin_ir::select_apply_patch_body(parsed.patch.as_deref(), parsed.input.as_deref()) {
+            Ok(body) => body,
+            Err(msg) => {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "invalid apply_patch arguments: {msg}"
+                )));
+            }
+        };
+    if patch_body.len() > MAX_PATCH_INPUT_BYTES {
         return Ok(ToolExecutionOutput::err_text(format!(
             "patch input is {} bytes, exceeding maximum ({MAX_PATCH_INPUT_BYTES} bytes)",
-            parsed.patch.len()
+            patch_body.len()
         )));
     }
-    let ops = match parse_patch(&parsed.patch) {
+    let ops = match parse_patch(patch_body) {
         Ok(o) => o,
         Err(e) => return Ok(ToolExecutionOutput::err_text(e)),
     };

@@ -746,9 +746,9 @@ pub struct TimeoutConfig {
 impl Default for TimeoutConfig {
     fn default() -> Self {
         Self {
-            first_chunk: Duration::from_secs(60),
-            idle: Duration::from_secs(60),
-            total: Duration::from_secs(300),
+            first_chunk: Duration::from_secs(120),
+            idle: Duration::from_secs(120),
+            total: Duration::from_secs(600),
         }
     }
 }

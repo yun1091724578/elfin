@@ -46,6 +46,35 @@ pub struct ProviderError {
     pub provider_code: Option<String>,
 }
 
+impl ProviderErrorKind {
+    /// Whether this error kind represents a transient transport or upstream failure eligible for
+    /// bounded automatic retry (shared Tier-0 SSOT across `provider@1` pre-content retry and
+    /// `engine@1` mid-stream uncommitted turn withdrawal & retry).
+    pub fn is_transient_transport_or_upstream(&self, status: Option<u16>) -> bool {
+        match *self {
+            Self::RateLimited | Self::Network => true,
+            Self::Upstream {
+                status: kind_status,
+            } => matches!(
+                kind_status.or(status),
+                Some(408 | 429 | 500 | 502 | 503 | 504 | 520..=526 | 529) | None
+            ),
+            Self::Timeout {
+                phase: TimeoutPhase::FirstChunk | TimeoutPhase::Idle,
+            } => true,
+            Self::Auth
+            | Self::ContextLengthExceeded
+            | Self::BadRequest
+            | Self::Timeout { .. }
+            | Self::Cancelled
+            | Self::EmptyResponse { .. }
+            | Self::Protocol
+            | Self::Config
+            | Self::ModelNotFound => false,
+        }
+    }
+}
+
 impl ProviderError {
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
         Self {
@@ -102,25 +131,10 @@ impl ProviderError {
     /// Whether this error is eligible for automatic retry *before* any content
     /// has been emitted to the stream consumer.
     pub fn is_retryable_before_first_chunk(&self, retry_on_empty_response: bool) -> bool {
-        match self.kind {
-            ProviderErrorKind::RateLimited | ProviderErrorKind::Network => true,
-            ProviderErrorKind::Upstream { status } => matches!(
-                status.or(self.status),
-                Some(408 | 429 | 500 | 502 | 503 | 504 | 520..=526 | 529) | None
-            ),
-            ProviderErrorKind::Timeout {
-                phase: TimeoutPhase::FirstChunk | TimeoutPhase::Idle,
-            } => true,
-            ProviderErrorKind::EmptyResponse { .. } => retry_on_empty_response,
-            ProviderErrorKind::Auth
-            | ProviderErrorKind::ContextLengthExceeded
-            | ProviderErrorKind::BadRequest
-            | ProviderErrorKind::Timeout { .. }
-            | ProviderErrorKind::Cancelled
-            | ProviderErrorKind::Protocol
-            | ProviderErrorKind::Config
-            | ProviderErrorKind::ModelNotFound => false,
+        if self.kind.is_transient_transport_or_upstream(self.status) {
+            return true;
         }
+        matches!(self.kind, ProviderErrorKind::EmptyResponse { .. }) && retry_on_empty_response
     }
 
     /// Classify an HTTP error status and body from OpenAI/Anthropic/compatible APIs.

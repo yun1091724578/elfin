@@ -1,19 +1,41 @@
 //! Pure provider-error recovery state machine (bounded `ContextLengthExceeded` escalation,
-//! image rejection fallback, and reasoning replay stripping).
+//! image rejection fallback, reasoning replay stripping, and mid-stream transient withdrawal retry).
 
+use crate::budget::BudgetGuard;
 use crate::policy::context::{context_byte_size, sanitize_context_for_recovery, PreparedContext};
+use crate::session::SessionCoordinator;
 use elfin_ir::{AssistantMessage, Context, ProviderErrorKind};
+use std::time::Duration;
 
 pub(crate) const MAX_OVERFLOW_RETRIES_HARD_CAP: u32 = 8;
+pub(crate) const MAX_MID_STREAM_TRANSIENT_RETRIES: u32 = 2;
+pub(crate) const MAX_MID_STREAM_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+pub(crate) const MIN_WALL_HEADROOM_FOR_TRANSIENT_RETRY: Duration = Duration::from_secs(5);
 
 pub(crate) const IMAGE_STRIP_NOTICE: &str = "<harness_notice kind=\"image_strip\">Provider rejected an attached image; images in this session were replaced with text placeholders.</harness_notice>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryDecision {
-    RetryOverflow { next_attempt: u32 },
-    StripImages { notice: &'static str },
+    RetryOverflow {
+        next_attempt: u32,
+    },
+    RetryTransientMidStream {
+        next_attempt: u32,
+        backoff: Duration,
+    },
+    StripImages {
+        notice: &'static str,
+    },
     StripReasoning,
     Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryBackoffOutcome {
+    Ready,
+    Cancelled,
+    WallTimeExceeded,
+    Steered,
 }
 
 pub(crate) struct RecoveryInput<'a> {
@@ -21,12 +43,82 @@ pub(crate) struct RecoveryInput<'a> {
     pub message: &'a str,
     pub status: Option<u16>,
     pub provider_code: Option<&'a str>,
+    pub retry_after_ms: Option<u64>,
     pub partial: Option<&'a AssistantMessage>,
     pub budget_aborted: bool,
     pub overflow_attempt: u32,
+    pub transient_retry_attempt: u32,
+    pub remaining_wall_ms: Option<u64>,
     pub strip_images: bool,
     pub strip_reasoning: bool,
     pub has_reasoning_effort: bool,
+}
+
+/// Compute bounded exponential backoff for a mid-stream transient retry, honoring any server
+/// `Retry-After` strictly (failing instead of retrying early or exceeding the cap) and checking
+/// remaining run wall-time headroom.
+pub(crate) fn compute_mid_stream_retry_backoff(
+    next_attempt: u32,
+    retry_after_ms: Option<u64>,
+    remaining_wall_ms: Option<u64>,
+) -> Option<Duration> {
+    let shift = next_attempt.saturating_sub(1).min(4);
+    let mut delay = Duration::from_secs(1u64 << shift).min(MAX_MID_STREAM_RETRY_BACKOFF);
+    if let Some(ra_ms) = retry_after_ms {
+        let ra = Duration::from_millis(ra_ms);
+        if ra > MAX_MID_STREAM_RETRY_BACKOFF {
+            return None;
+        }
+        delay = delay.max(ra);
+    }
+    if let Some(rem_ms) = remaining_wall_ms {
+        let needed = delay.saturating_add(MIN_WALL_HEADROOM_FOR_TRANSIENT_RETRY);
+        if Duration::from_millis(rem_ms) < needed {
+            return None;
+        }
+    }
+    Some(delay)
+}
+
+/// Sleep for `backoff` while racing cancel, wall-time deadline, and mid-turn user steer so
+/// transient retry backoff never delays interruption.
+pub(crate) async fn wait_mid_stream_retry_backoff(
+    backoff: Duration,
+    session_id: &str,
+    coordinator: &SessionCoordinator,
+    budget: &BudgetGuard,
+) -> RetryBackoffOutcome {
+    let can_steer = budget.can_continue_after_current_turn();
+    let steer_notify = coordinator.steer_notify(session_id);
+    let sleep = tokio::time::sleep(backoff);
+    tokio::pin!(sleep);
+    loop {
+        if budget.is_cancelled() {
+            return RetryBackoffOutcome::Cancelled;
+        }
+        if budget.is_wall_time_expired() {
+            return RetryBackoffOutcome::WallTimeExceeded;
+        }
+        if can_steer && coordinator.has_pending_steer(session_id) {
+            return RetryBackoffOutcome::Steered;
+        }
+        tokio::select! {
+            biased;
+            _ = budget.cancelled() => return RetryBackoffOutcome::Cancelled,
+            _ = budget.wait_wall_deadline() => return RetryBackoffOutcome::WallTimeExceeded,
+            _ = async {
+                match (&steer_notify, can_steer) {
+                    (Some(notify), true) => notify.notified().await,
+                    _ => std::future::pending::<()>().await,
+                }
+            } => {
+                if coordinator.has_pending_steer(session_id) {
+                    return RetryBackoffOutcome::Steered;
+                }
+            }
+            _ = &mut sleep => return RetryBackoffOutcome::Ready,
+        }
+    }
 }
 
 pub(crate) fn classify_provider_error_recovery(
@@ -38,15 +130,37 @@ pub(crate) fn classify_provider_error_recovery(
         message,
         status,
         provider_code,
+        retry_after_ms,
         partial,
         budget_aborted,
         overflow_attempt,
+        transient_retry_attempt,
+        remaining_wall_ms,
         strip_images,
         strip_reasoning,
         has_reasoning_effort,
     } = *input;
+    if budget_aborted {
+        return RecoveryDecision::Fail;
+    }
     let empty_partial = partial.is_none_or(|p| p.content.is_empty());
-    if !empty_partial || budget_aborted {
+    if !empty_partial {
+        // Provider@1 never retries after emitting content downstream; engine@1 owns withdrawing
+        // the uncommitted partial turn (`TurnWithdrawn`) and retrying transient stream drops
+        // (e.g. Idle timeout mid-reasoning or upstream disconnect) before any tool executes.
+        if transient_retry_attempt < MAX_MID_STREAM_TRANSIENT_RETRIES
+            && kind.is_transient_transport_or_upstream(status)
+        {
+            let next_attempt = transient_retry_attempt.saturating_add(1);
+            if let Some(backoff) =
+                compute_mid_stream_retry_backoff(next_attempt, retry_after_ms, remaining_wall_ms)
+            {
+                return RecoveryDecision::RetryTransientMidStream {
+                    next_attempt,
+                    backoff,
+                };
+            }
+        }
         return RecoveryDecision::Fail;
     }
     if *kind == ProviderErrorKind::ContextLengthExceeded
@@ -128,9 +242,12 @@ mod tests {
                     message: "too long",
                     status: Some(400),
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: None,
                     budget_aborted: false,
                     overflow_attempt: 0,
+                    transient_retry_attempt: 0,
+                    remaining_wall_ms: None,
                     strip_images: false,
                     strip_reasoning: false,
                     has_reasoning_effort: false,
@@ -146,9 +263,12 @@ mod tests {
                     message: "too long",
                     status: Some(400),
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: None,
                     budget_aborted: false,
                     overflow_attempt: MAX_OVERFLOW_RETRIES_HARD_CAP,
+                    transient_retry_attempt: 0,
+                    remaining_wall_ms: None,
                     strip_images: false,
                     strip_reasoning: false,
                     has_reasoning_effort: false,
@@ -180,9 +300,12 @@ mod tests {
                     message: "too long",
                     status: Some(400),
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: Some(&non_empty_partial),
                     budget_aborted: false,
                     overflow_attempt: 0,
+                    transient_retry_attempt: 0,
+                    remaining_wall_ms: None,
                     strip_images: false,
                     strip_reasoning: false,
                     has_reasoning_effort: false,
@@ -216,9 +339,12 @@ mod tests {
                     message: "image input not supported by this model",
                     status: Some(400),
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: None,
                     budget_aborted: false,
                     overflow_attempt: 0,
+                    transient_retry_attempt: 0,
+                    remaining_wall_ms: None,
                     strip_images: false,
                     strip_reasoning: false,
                     has_reasoning_effort: false,
@@ -258,9 +384,12 @@ mod tests {
                     message: "invalid signature in thinking block",
                     status: Some(400),
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: None,
                     budget_aborted: false,
                     overflow_attempt: 0,
+                    transient_retry_attempt: 0,
+                    remaining_wall_ms: None,
                     strip_images: false,
                     strip_reasoning: false,
                     has_reasoning_effort: false,
@@ -306,5 +435,135 @@ mod tests {
             ..smaller
         };
         assert_eq!(settle_overflow_retry(1, 2, 100, &no_cp), Some((3, 2)));
+    }
+
+    #[test]
+    fn recovery_retries_mid_stream_transient_errors_with_bounds_and_headroom() {
+        let mut ctx = empty_ctx();
+        let thinking_partial = AssistantMessage {
+            content: vec![ContentBlock::Thinking {
+                thinking: "reasoning...".into(),
+                signature: None,
+                item_id: None,
+                is_summary: false,
+            }],
+            api: Api::OpenAiCompletions,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Error,
+            error_message: Some("idle timeout".into()),
+            response_id: None,
+            timestamp: 0,
+        };
+        // Mid-stream Timeout(Idle) triggers bounded withdrawal retry (attempt 1: 1s, attempt 2: 2s).
+        let d1 = classify_provider_error_recovery(
+            &RecoveryInput {
+                kind: &ProviderErrorKind::Timeout {
+                    phase: elfin_ir::TimeoutPhase::Idle,
+                },
+                message: "provider timeout during Idle",
+                status: None,
+                provider_code: None,
+                retry_after_ms: None,
+                partial: Some(&thinking_partial),
+                budget_aborted: false,
+                overflow_attempt: 0,
+                transient_retry_attempt: 0,
+                remaining_wall_ms: Some(120_000),
+                strip_images: false,
+                strip_reasoning: false,
+                has_reasoning_effort: true,
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            d1,
+            RecoveryDecision::RetryTransientMidStream {
+                next_attempt: 1,
+                backoff: Duration::from_secs(1),
+            }
+        );
+        // Server Retry-After is honored strictly and rejects values exceeding MAX_MID_STREAM_RETRY_BACKOFF.
+        assert_eq!(
+            compute_mid_stream_retry_backoff(1, Some(4_000), Some(60_000)),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            compute_mid_stream_retry_backoff(1, Some(60_000), Some(120_000)),
+            None
+        );
+        // Insufficient remaining wall-time headroom fails cleanly without stalling.
+        assert_eq!(compute_mid_stream_retry_backoff(1, None, Some(4_000)), None);
+        // Retry cap exhausted -> Fail.
+        let d_cap = classify_provider_error_recovery(
+            &RecoveryInput {
+                kind: &ProviderErrorKind::Network,
+                message: "reset",
+                status: None,
+                provider_code: None,
+                retry_after_ms: None,
+                partial: Some(&thinking_partial),
+                budget_aborted: false,
+                overflow_attempt: 0,
+                transient_retry_attempt: MAX_MID_STREAM_TRANSIENT_RETRIES,
+                remaining_wall_ms: Some(120_000),
+                strip_images: false,
+                strip_reasoning: false,
+                has_reasoning_effort: false,
+            },
+            &mut ctx,
+        );
+        assert_eq!(d_cap, RecoveryDecision::Fail);
+        // Empty partial does NOT double-retry in engine (provider@1 already owns pre-content retries).
+        let d_empty = classify_provider_error_recovery(
+            &RecoveryInput {
+                kind: &ProviderErrorKind::Timeout {
+                    phase: elfin_ir::TimeoutPhase::Idle,
+                },
+                message: "idle",
+                status: None,
+                provider_code: None,
+                retry_after_ms: None,
+                partial: None,
+                budget_aborted: false,
+                overflow_attempt: 0,
+                transient_retry_attempt: 0,
+                remaining_wall_ms: Some(120_000),
+                strip_images: false,
+                strip_reasoning: false,
+                has_reasoning_effort: false,
+            },
+            &mut ctx,
+        );
+        assert_eq!(d_empty, RecoveryDecision::Fail);
+        // TimeoutPhase::Total or Protocol error mid-stream must NOT retry.
+        for non_retryable in [
+            ProviderErrorKind::Timeout {
+                phase: elfin_ir::TimeoutPhase::Total,
+            },
+            ProviderErrorKind::Protocol,
+            ProviderErrorKind::Auth,
+        ] {
+            let d = classify_provider_error_recovery(
+                &RecoveryInput {
+                    kind: &non_retryable,
+                    message: "fatal",
+                    status: None,
+                    provider_code: None,
+                    retry_after_ms: None,
+                    partial: Some(&thinking_partial),
+                    budget_aborted: false,
+                    overflow_attempt: 0,
+                    transient_retry_attempt: 0,
+                    remaining_wall_ms: Some(120_000),
+                    strip_images: false,
+                    strip_reasoning: false,
+                    has_reasoning_effort: false,
+                },
+                &mut ctx,
+            );
+            assert_eq!(d, RecoveryDecision::Fail, "{non_retryable:?}");
+        }
     }
 }

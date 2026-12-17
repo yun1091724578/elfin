@@ -7,7 +7,10 @@ use crate::error::{classify_provider_call_error, EngineError};
 use crate::policy::context::{context_byte_size, sanitize_context_for_recovery};
 use crate::policy::UsageCheckpoint;
 use crate::run::accumulator::PartialAccumulator;
-use crate::run::recovery::{classify_provider_error_recovery, RecoveryDecision, RecoveryInput};
+use crate::run::recovery::{
+    classify_provider_error_recovery, wait_mid_stream_retry_backoff, RecoveryDecision,
+    RecoveryInput, RetryBackoffOutcome,
+};
 use crate::run::route::{
     canonicalize_and_extract_tool_calls_with_used, classify_turn_output_shape, route_done_message,
     strip_all_tool_calls, RouteAction,
@@ -16,8 +19,9 @@ use crate::run::settle::TurnDirective;
 use crate::run::state::{FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::run::turn_context::{
-    add_partial_usage, assemble_context, record_partial_turn_usage, record_turn_usage,
-    retry_context_after_overflow, ContextStep, TurnContextEnv,
+    add_partial_usage, assemble_context, attach_ephemeral_turn_hint, emit_turn_withdrawn_if_needed,
+    record_partial_turn_usage, record_turn_usage, retry_context_after_overflow,
+    settle_steered_turn, ContextStep, TurnContextEnv,
 };
 use crate::session::{Clock, SessionCoordinator, SessionRunGuard};
 use corin::core::{CallOptions, Ctx};
@@ -39,28 +43,14 @@ const MAX_THINKING_TRUNCATION_RECOVERIES: u32 = 2;
 
 const THINKING_TRUNCATED_RECOVERY_HINT: &str = "<thinking_truncated>Your previous response exhausted the output token limit during internal reasoning before emitting a tool call or visible answer. Keep your reasoning brief and directly emit your next tool call or concise final response.</thinking_truncated>";
 
-fn attach_ephemeral_turn_hint(context: &mut Context, hint: &str) {
-    match context.messages.last_mut() {
-        Some(elfin_ir::Message::ToolResult(tr)) => {
-            tr.context_blocks.push(hint.to_string());
-        }
-        Some(elfin_ir::Message::User { content, .. }) => {
-            content.push(elfin_ir::UserContent::text(format!("\n\n{hint}")));
-        }
-        _ => {
-            context
-                .messages
-                .push(elfin_ir::Message::synthetic_user_text(hint.to_string(), 0));
-        }
-    }
-}
-
 pub(crate) struct ProviderFailure {
     kind: ProviderErrorKind,
     message: String,
     status: Option<u16>,
     provider_code: Option<String>,
+    retry_after_ms: Option<u64>,
     partial: Option<AssistantMessage>,
+    withdrawn_chars: usize,
     from_error_event: bool,
 }
 
@@ -137,13 +127,15 @@ fn open_provider_stream(
         if state.budget.is_wall_time_expired() {
             return Box::new(ProviderStreamOutcome::WallTimeExceeded { withdrawn_chars: 0 });
         }
-        let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
+        let classified = classify_provider_call_error(&err);
         Box::new(ProviderStreamOutcome::ProviderError(ProviderFailure {
-            kind,
-            message: msg,
-            status,
-            provider_code,
+            kind: classified.kind,
+            message: classified.message,
+            status: classified.status,
+            provider_code: classified.provider_code,
+            retry_after_ms: classified.retry_after_ms,
             partial: None,
+            withdrawn_chars: 0,
             from_error_event: false,
         }))
     })
@@ -269,7 +261,9 @@ pub(crate) async fn call_provider_turn(
                         .to_string(),
                     status: None,
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: failure.partial,
+                    withdrawn_chars: failure.withdrawn_chars,
                     from_error_event: false,
                 }),
                 Ok(Some(_)) => ProviderStreamOutcome::ProviderError(ProviderFailure {
@@ -278,7 +272,9 @@ pub(crate) async fn call_provider_turn(
                         .to_string(),
                     status: None,
                     provider_code: None,
+                    retry_after_ms: None,
                     partial: failure.partial,
+                    withdrawn_chars: failure.withdrawn_chars,
                     from_error_event: false,
                 }),
             };
@@ -334,7 +330,9 @@ async fn handle_provider_stream_item(
                         ),
                         status: None,
                         provider_code: None,
+                        retry_after_ms: None,
                         partial,
+                        withdrawn_chars: acc.streamed_text_chars(),
                         from_error_event: false,
                     }));
                 }
@@ -364,6 +362,7 @@ async fn handle_provider_stream_item(
                     message,
                     status,
                     provider_code,
+                    retry_after_ms,
                     partial,
                     ..
                 } => {
@@ -379,7 +378,9 @@ async fn handle_provider_stream_item(
                         message,
                         status,
                         provider_code,
+                        retry_after_ms,
                         partial: Some(partial),
+                        withdrawn_chars: acc.streamed_text_chars(),
                         from_error_event: true,
                     }))
                 }
@@ -398,7 +399,9 @@ async fn handle_provider_stream_item(
                     .to_string(),
                 status: None,
                 provider_code: None,
+                retry_after_ms: None,
                 partial,
+                withdrawn_chars: acc.streamed_text_chars(),
                 from_error_event: false,
             }))
         }
@@ -420,37 +423,18 @@ async fn handle_provider_stream_item(
                     withdrawn_chars,
                 });
             }
-            let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
+            let classified = classify_provider_call_error(&err);
             Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
-                kind,
-                message: msg,
-                status,
-                provider_code,
+                kind: classified.kind,
+                message: classified.message,
+                status: classified.status,
+                provider_code: classified.provider_code,
+                retry_after_ms: classified.retry_after_ms,
                 partial,
+                withdrawn_chars,
                 from_error_event: false,
             }))
         }
-    }
-}
-
-async fn emit_turn_withdrawn_if_needed(
-    turn: u32,
-    reason: &str,
-    withdrawn_chars: usize,
-    state: &mut RunState,
-) {
-    if withdrawn_chars > 0 {
-        state
-            .sink
-            .emit(
-                AgentEvent::TurnWithdrawn {
-                    turn,
-                    reason: reason.to_string(),
-                    withdrawn_chars,
-                },
-                &state.budget,
-            )
-            .await;
     }
 }
 
@@ -547,6 +531,7 @@ pub(crate) async fn run_one_turn(
 
     let base_compaction_level = state.compaction_level;
     let mut overflow_attempt = 0u32;
+    let mut transient_retry_attempt = 0u32;
 
     loop {
         let projected =
@@ -614,48 +599,29 @@ pub(crate) async fn run_one_turn(
                 llm_called,
             } => {
                 emit_turn_withdrawn_if_needed(turn, "steered", withdrawn_chars, state).await;
-                let steers = env.coordinator.drain_steers(&plan.session_id);
-                return match state
-                    .journal
-                    .apply_steers(steers, env.clock.as_ref(), &state.budget)
-                    .await
-                {
-                    Ok(appended) => {
-                        if !appended.is_empty() {
-                            state
-                                .sink
-                                .emit(
-                                    AgentEvent::SteerApplied {
-                                        turn,
-                                        messages: appended,
-                                    },
-                                    &state.budget,
-                                )
-                                .await;
-                        }
-                        if llm_called {
-                            state.budget.record_turn_completed();
-                        }
-                        TurnDirective::Continue
-                    }
-                    Err(error) => {
-                        state
-                            .settle_journal_error(error, None, env.clock.as_ref())
-                            .await
-                    }
-                };
+                return settle_steered_turn(
+                    turn,
+                    llm_called,
+                    &plan.session_id,
+                    env.coordinator,
+                    env.clock.as_ref(),
+                    state,
+                )
+                .await;
             }
             ProviderStreamOutcome::ProviderError(ProviderFailure {
                 kind,
                 message,
                 status,
                 provider_code,
+                retry_after_ms,
                 partial,
+                withdrawn_chars,
                 ..
             }) => {
                 // Recovery would start another request. Do not bypass admission
                 // after a partial response consumed an unknown or exhausted budget.
-                if !state.budget.has_remaining_cost_budget() {
+                if state.budget.missing_metering() || !state.budget.has_remaining_cost_budget() {
                     return TurnDirective::Failed {
                         error: EngineError::from_provider(kind, message),
                         partial,
@@ -667,9 +633,12 @@ pub(crate) async fn run_one_turn(
                         message: &message,
                         status,
                         provider_code: provider_code.as_deref(),
+                        retry_after_ms,
                         partial: partial.as_ref(),
                         budget_aborted: state.budget.is_aborted(),
                         overflow_attempt,
+                        transient_retry_attempt,
+                        remaining_wall_ms: state.budget.remaining_wall_ms(),
                         strip_images: state.strip_images,
                         strip_reasoning: state.strip_reasoning,
                         has_reasoning_effort: plan.provider_options.reasoning_effort.is_some()
@@ -678,6 +647,68 @@ pub(crate) async fn run_one_turn(
                     &mut context,
                 );
                 match decision {
+                    RecoveryDecision::RetryTransientMidStream {
+                        next_attempt,
+                        backoff,
+                    } => {
+                        state
+                            .sink
+                            .emit(
+                                AgentEvent::TurnWithdrawn {
+                                    turn,
+                                    reason: "transient_stream_retry".to_string(),
+                                    withdrawn_chars,
+                                },
+                                &state.budget,
+                            )
+                            .await;
+                        match wait_mid_stream_retry_backoff(
+                            backoff,
+                            &plan.session_id,
+                            env.coordinator,
+                            &state.budget,
+                        )
+                        .await
+                        {
+                            RetryBackoffOutcome::Ready => {
+                                transient_retry_attempt = next_attempt;
+                                continue;
+                            }
+                            RetryBackoffOutcome::Cancelled => {
+                                state
+                                    .journal
+                                    .append_turn_aborted_best_effort(
+                                        AbortReason::Cancelled.turn_aborted_label(),
+                                        env.clock.as_ref(),
+                                    )
+                                    .await;
+                                return TurnDirective::Cancelled { partial };
+                            }
+                            RetryBackoffOutcome::WallTimeExceeded => {
+                                state
+                                    .journal
+                                    .append_turn_aborted_best_effort(
+                                        AbortReason::WallTime.turn_aborted_label(),
+                                        env.clock.as_ref(),
+                                    )
+                                    .await;
+                                return TurnDirective::BudgetExceeded(
+                                    BudgetExceededReason::WallTime,
+                                );
+                            }
+                            RetryBackoffOutcome::Steered => {
+                                return settle_steered_turn(
+                                    turn,
+                                    true,
+                                    &plan.session_id,
+                                    env.coordinator,
+                                    env.clock.as_ref(),
+                                    state,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     RecoveryDecision::RetryOverflow { next_attempt } => {
                         match retry_context_after_overflow(
                             plan,

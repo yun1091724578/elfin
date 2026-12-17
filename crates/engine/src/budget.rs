@@ -242,7 +242,7 @@ impl BudgetGuard {
         self.recent_turn_ms.push_back(duration_ms);
     }
 
-    fn remaining_wall_ms(&self) -> Option<u64> {
+    pub(crate) fn remaining_wall_ms(&self) -> Option<u64> {
         self.wall_deadline
             .map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64)
     }

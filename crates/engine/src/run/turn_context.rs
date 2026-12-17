@@ -14,8 +14,8 @@ use crate::tools::FrozenToolCatalog;
 use corin::core::{CallOptions, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
-    context_request_fingerprint, AssistantMessage, BudgetExceededReason, Message,
-    SessionRecoveryState, ToolChoice, Usage,
+    context_request_fingerprint, AgentEvent, AssistantMessage, BudgetExceededReason, Context,
+    Message, SessionRecoveryState, ToolChoice, Usage,
 };
 use std::sync::Arc;
 
@@ -477,5 +477,78 @@ pub(crate) fn add_partial_usage(state: &mut RunState, partial: &Option<Assistant
         if has_usage {
             record_partial_turn_usage(state, &p.usage);
         }
+    }
+}
+
+pub(crate) fn attach_ephemeral_turn_hint(context: &mut Context, hint: &str) {
+    match context.messages.last_mut() {
+        Some(Message::ToolResult(tr)) => {
+            tr.context_blocks.push(hint.to_string());
+        }
+        Some(Message::User { content, .. }) => {
+            content.push(elfin_ir::UserContent::text(format!("\n\n{hint}")));
+        }
+        _ => {
+            context
+                .messages
+                .push(Message::synthetic_user_text(hint.to_string(), 0));
+        }
+    }
+}
+
+pub(crate) async fn emit_turn_withdrawn_if_needed(
+    turn: u32,
+    reason: &str,
+    withdrawn_chars: usize,
+    state: &mut RunState,
+) {
+    if withdrawn_chars > 0 {
+        state
+            .sink
+            .emit(
+                AgentEvent::TurnWithdrawn {
+                    turn,
+                    reason: reason.to_string(),
+                    withdrawn_chars,
+                },
+                &state.budget,
+            )
+            .await;
+    }
+}
+
+pub(crate) async fn settle_steered_turn(
+    turn: u32,
+    llm_called: bool,
+    session_id: &str,
+    coordinator: &SessionCoordinator,
+    clock: &dyn Clock,
+    state: &mut RunState,
+) -> TurnDirective {
+    let steers = coordinator.drain_steers(session_id);
+    match state
+        .journal
+        .apply_steers(steers, clock, &state.budget)
+        .await
+    {
+        Ok(appended) => {
+            if !appended.is_empty() {
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::SteerApplied {
+                            turn,
+                            messages: appended,
+                        },
+                        &state.budget,
+                    )
+                    .await;
+            }
+            if llm_called {
+                state.budget.record_turn_completed();
+            }
+            TurnDirective::Continue
+        }
+        Err(error) => state.settle_journal_error(error, None, clock).await,
     }
 }

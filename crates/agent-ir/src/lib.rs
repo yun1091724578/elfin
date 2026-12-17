@@ -68,9 +68,9 @@ pub use net::{
 pub use path_policy::{
     extract_apply_patch_bodies, extract_apply_patch_header_paths, has_ntfs_ads_colon,
     is_absolute_or_home_like_path, is_windows_reserved_device_name, normalize_lexical_path,
-    path_glob_match, wildcard_match, SensitivePathMatch, SensitivePathMatchKind,
-    SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS, HOME_SECRET_FILES, HOME_SECRET_SUBDIRS,
-    SAFE_ENV_TEMPLATE_FILENAMES,
+    path_glob_match, select_apply_patch_body, wildcard_match, SensitivePathMatch,
+    SensitivePathMatchKind, SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS,
+    HOME_SECRET_FILES, HOME_SECRET_SUBDIRS, SAFE_ENV_TEMPLATE_FILENAMES,
 };
 pub use permission::{
     AccessProfile, ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,

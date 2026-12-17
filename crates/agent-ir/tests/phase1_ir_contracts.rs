@@ -347,3 +347,45 @@ fn message_content_byte_size_counts_all_carriers_including_tool_context_blocks()
         (5 + 8) + expected_asst + expected_tr
     );
 }
+
+#[test]
+fn timeout_defaults_transient_ssot_and_apply_patch_body_selection() {
+    use elfin_ir::{select_apply_patch_body, ProviderErrorKind, TimeoutConfig, TimeoutPhase};
+    use std::time::Duration;
+
+    let def = TimeoutConfig::default();
+    assert_eq!(def.first_chunk, Duration::from_secs(120));
+    assert_eq!(def.idle, Duration::from_secs(120));
+    assert_eq!(def.total, Duration::from_secs(600));
+
+    assert!(ProviderErrorKind::Timeout {
+        phase: TimeoutPhase::Idle
+    }
+    .is_transient_transport_or_upstream(None));
+    assert!(ProviderErrorKind::Network.is_transient_transport_or_upstream(None));
+    assert!(
+        ProviderErrorKind::Upstream { status: Some(503) }.is_transient_transport_or_upstream(None)
+    );
+    assert!(!ProviderErrorKind::Timeout {
+        phase: TimeoutPhase::Total
+    }
+    .is_transient_transport_or_upstream(None));
+    assert!(!ProviderErrorKind::Auth.is_transient_transport_or_upstream(Some(401)));
+
+    let valid_patch = "*** Begin Patch\n*** Add File: a.txt\n+ok\n*** End Patch";
+    assert_eq!(
+        select_apply_patch_body(Some(valid_patch), Some("placeholder")),
+        Ok(valid_patch)
+    );
+    assert_eq!(
+        select_apply_patch_body(Some("placeholder"), Some(valid_patch)),
+        Ok(valid_patch)
+    );
+    assert_eq!(
+        select_apply_patch_body(Some(valid_patch), Some(valid_patch)),
+        Ok(valid_patch)
+    );
+    let other_patch = "*** Begin Patch\n*** Add File: b.txt\n+no\n*** End Patch";
+    assert!(select_apply_patch_body(Some(valid_patch), Some(other_patch)).is_err());
+    assert!(select_apply_patch_body(None, None).is_err());
+}

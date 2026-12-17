@@ -880,3 +880,136 @@ async fn p1_shell_accepts_argv_only_and_preserves_security_guards() {
         );
     }
 }
+
+#[tokio::test]
+async fn apply_patch_dual_field_placeholder_tolerated_and_ambiguous_rejected() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = ToolsPluginConfig {
+        workspace_root: Some(dir.path().to_string_lossy().into_owned()),
+        enable_write: true,
+        ..ToolsPluginConfig::default()
+    };
+    let svc = ToolsService::new(cfg).unwrap();
+
+    // 1. Model supplies dummy `input: "placeholder"` alongside real `patch` -> accepted cleanly.
+    let ok1 = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ap_dual_1".into(),
+                name: "apply_patch".into(),
+                arguments: json!({
+                    "input": "placeholder",
+                    "patch": "*** Begin Patch\n*** Add File: a.txt\n+from_patch\n*** End Patch"
+                }),
+                timeout_ms: None,
+                session_id: Some("s1".into()),
+                run_id: Some("r1".into()),
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok1.is_error, "{}", text_of(&ok1));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "from_patch\n"
+    );
+
+    // 2. Model supplies dummy `patch: "placeholder"` alongside real `input` -> accepted cleanly.
+    let ok2 = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ap_dual_2".into(),
+                name: "apply_patch".into(),
+                arguments: json!({
+                    "patch": "placeholder",
+                    "input": "*** Begin Patch\n*** Add File: b.txt\n+from_input\n*** End Patch"
+                }),
+                timeout_ms: None,
+                session_id: Some("s1".into()),
+                run_id: Some("r1".into()),
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok2.is_error, "{}", text_of(&ok2));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "from_input\n"
+    );
+
+    // 3. Both fields carry distinct `*** Begin Patch` envelopes -> fail closed, zero writes!
+    let ambig = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ap_dual_ambig".into(),
+                name: "apply_patch".into(),
+                arguments: json!({
+                    "patch": "*** Begin Patch\n*** Add File: c.txt\n+1\n*** End Patch",
+                    "input": "*** Begin Patch\n*** Add File: d.txt\n+2\n*** End Patch"
+                }),
+                timeout_ms: None,
+                session_id: Some("s1".into()),
+                run_id: Some("r1".into()),
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(ambig.is_error, "distinct dual patches must fail closed");
+    assert!(
+        text_of(&ambig).contains("ambiguous"),
+        "unexpected error: {}",
+        text_of(&ambig)
+    );
+    assert!(!dir.path().join("c.txt").exists());
+    assert!(!dir.path().join("d.txt").exists());
+}
+
+#[tokio::test]
+async fn shell_injects_non_interactive_env_defaults_without_forcing_ci() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = ToolsPluginConfig {
+        workspace_root: Some(dir.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        shell_inherit_all_env: false,
+        ..ToolsPluginConfig::default()
+    };
+    let svc = ToolsService::new(cfg).unwrap();
+
+    #[cfg(windows)]
+    let cmd = "echo GTP=%GIT_TERMINAL_PROMPT% GP=%GIT_PAGER% CP=%COREPACK_ENABLE_DOWNLOAD_PROMPT% CI=%CI%";
+    #[cfg(not(windows))]
+    let cmd = "printf 'GTP=%s GP=%s CP=%s CI=%s' \"$GIT_TERMINAL_PROMPT\" \"$GIT_PAGER\" \"$COREPACK_ENABLE_DOWNLOAD_PROMPT\" \"$CI\"";
+
+    let out = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ni_env".into(),
+                name: "shell".into(),
+                arguments: json!({ "command": cmd }),
+                timeout_ms: Some(15_000),
+                session_id: Some("s1".into()),
+                run_id: Some("r1".into()),
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!out.is_error, "{}", text_of(&out));
+    let txt = text_of(&out);
+    assert!(
+        txt.contains("GTP=0"),
+        "missing GIT_TERMINAL_PROMPT=0: {txt}"
+    );
+    assert!(txt.contains("GP=cat"), "missing GIT_PAGER=cat: {txt}");
+    assert!(
+        txt.contains("CP=0"),
+        "missing COREPACK_ENABLE_DOWNLOAD_PROMPT=0: {txt}"
+    );
+    assert!(
+        !txt.contains("CI=true") && !txt.contains("CI=1"),
+        "must not force CI env var: {txt}"
+    );
+}

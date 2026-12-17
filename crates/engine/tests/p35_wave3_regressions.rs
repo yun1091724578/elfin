@@ -477,3 +477,131 @@ async fn corin_event_observer_is_opt_in_by_default_and_works_when_enabled() {
         app.close().await;
     }
 }
+
+// ============================================================================
+// 4. Mid-stream Idle timeout during reasoning withdraws partial turn & retries cleanly
+// ============================================================================
+#[tokio::test]
+async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
+    struct MidStreamIdleThenOkTransport {
+        attempts: Arc<AtomicUsize>,
+        request_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for MidStreamIdleThenOkTransport {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            self.request_bodies.lock().unwrap().push(req.body.to_vec());
+            let idx = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "text/event-stream".to_string());
+            if idx == 0 {
+                // Attempt 1 emits a reasoning_content delta and then stalls past idle timeout.
+                let body = Box::pin(futures_util::stream::unfold(0u8, |step| async move {
+                    match step {
+                        0 => {
+                            let chunk = "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"deep reasoning...\"}}]}\n\n";
+                            Some((Ok(Bytes::from_static(chunk.as_bytes())), 1))
+                        }
+                        1 => {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            None
+                        }
+                        _ => None,
+                    }
+                }));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers,
+                    body,
+                })
+            } else {
+                // Attempt 2 completes cleanly.
+                let payload = concat!(
+                    "data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"recovered cleanly\"}}]}\n\n",
+                    "data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let body = Box::pin(futures_util::stream::once(async move {
+                    Ok(Bytes::from_static(payload.as_bytes()))
+                }));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers,
+                    body,
+                })
+            }
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let request_bodies = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(MidStreamIdleThenOkTransport {
+        attempts: Arc::clone(&attempts),
+        request_bodies: Arc::clone(&request_bodies),
+    });
+
+    let app = App::new();
+    let mut cfg = provider_cfg_oai();
+    cfg["default_timeouts"] = json!({
+        "first_chunk": { "secs": 5, "nanos": 0 },
+        "idle": { "secs": 0, "nanos": 150_000_000 },
+        "total": { "secs": 10, "nanos": 0 }
+    });
+    app.plugin(Arc::new(ProviderPlugin::with_transport(transport)), cfg)
+        .await
+        .unwrap();
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new(),
+        json!({ "approval_mode": "allow_all" }),
+    )
+    .await;
+
+    let mut st = engine
+        .run_stream(RunRequest::user_text("idle-retry-sess", "solve it"), None)
+        .await
+        .unwrap();
+    let mut withdrawn = None;
+    let res = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = st.next().await {
+            if let AgentEvent::TurnWithdrawn {
+                turn,
+                reason,
+                withdrawn_chars,
+            } = ev.event
+            {
+                withdrawn = Some((turn, reason, withdrawn_chars));
+            }
+        }
+        st.result().await.unwrap()
+    })
+    .await
+    .expect("mid-stream idle retry must finish well within 10s");
+
+    assert_eq!(res.status, RunStatus::Completed, "result: {res:?}");
+    assert_eq!(
+        res.final_message.as_ref().map(|m| m.text()),
+        Some("recovered cleanly".to_string())
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        withdrawn,
+        Some((
+            1,
+            "transient_stream_retry".to_string(),
+            "deep reasoning...".len()
+        ))
+    );
+    // Both attempts sent byte-identical request payloads (KV-cache prefix preserved!).
+    {
+        let bodies = request_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+    }
+
+    // Session history contains ONLY [User("solve it"), Assistant("recovered cleanly")], zero leaked partial.
+    let snap = engine.get_session("idle-retry-sess").await.unwrap();
+    assert_eq!(snap.messages.len(), 2);
+    app.close().await;
+}

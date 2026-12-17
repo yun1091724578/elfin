@@ -104,12 +104,20 @@ pub(crate) fn preserve_remote_error(
     err
 }
 
+pub(crate) struct ClassifiedProviderCallError {
+    pub(crate) kind: ProviderErrorKind,
+    pub(crate) message: String,
+    pub(crate) status: Option<u16>,
+    pub(crate) provider_code: Option<String>,
+    pub(crate) retry_after_ms: Option<u64>,
+}
+
 /// Extract a best-effort [`ProviderErrorKind`], human-readable message, optional HTTP status,
-/// and optional upstream `provider_code` from an opaque Corin service call error returned by
-/// `provider@1`, walking the full `Error::source()` chain.
+/// optional upstream `provider_code`, and optional `retry_after_ms` from an opaque Corin service
+/// call error returned by `provider@1`, walking the full `Error::source()` chain.
 pub(crate) fn classify_provider_call_error(
     err: &corin::core::Error,
-) -> (ProviderErrorKind, String, Option<u16>, Option<String>) {
+) -> ClassifiedProviderCallError {
     let payload = corin::core::to_error_payload(err.as_ref());
     let status = payload
         .detail
@@ -121,9 +129,19 @@ pub(crate) fn classify_provider_call_error(
         .get("provider_code")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let retry_after_ms = payload
+        .detail
+        .get("retry_after_ms")
+        .and_then(|v| v.as_u64());
     if let Some(kind_val) = payload.detail.get("kind") {
         if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
-            return (parsed, payload.error, status, provider_code);
+            return ClassifiedProviderCallError {
+                kind: parsed,
+                message: payload.error,
+                status,
+                provider_code,
+                retry_after_ms,
+            };
         }
     }
     let kind = match payload.code.as_str() {
@@ -156,5 +174,11 @@ pub(crate) fn classify_provider_call_error(
         _ if payload.category == "cancel" => ProviderErrorKind::Cancelled,
         _ => ProviderErrorKind::Protocol,
     };
-    (kind, payload.error, status, provider_code)
+    ClassifiedProviderCallError {
+        kind,
+        message: payload.error,
+        status,
+        provider_code,
+        retry_after_ms,
+    }
 }

@@ -470,6 +470,30 @@ pub(crate) fn validate_shell_env_overrides(
     Ok(())
 }
 
+/// Default non-interactive pager and download-prompt suppressors injected when unset so headless
+/// agent subprocesses never stall on interactive TTY prompts or pagers. Never forces `CI=true`
+/// because test suites frequently branch on `CI`.
+const NON_INTERACTIVE_ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_PAGER", "cat"),
+    ("GH_PAGER", ""),
+    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+    #[cfg(unix)]
+    ("PAGER", "cat"),
+];
+
+fn apply_non_interactive_env_defaults(cmd: &mut Command, inherit_all: bool) {
+    for &(key, val) in NON_INTERACTIVE_ENV_DEFAULTS {
+        let in_cmd = cmd
+            .get_envs()
+            .any(|(k, v)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case(key)) && v.is_some());
+        let in_host = inherit_all && std::env::var_os(key).is_some();
+        if !in_cmd && !in_host {
+            cmd.env(key, val);
+        }
+    }
+}
+
 fn apply_shell_env(
     cmd: &mut Command,
     cfg: &ToolsPluginConfig,
@@ -502,6 +526,7 @@ fn apply_shell_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    apply_non_interactive_env_defaults(cmd, cfg.shell_inherit_all_env);
     strip_relative_from_command_path(cmd, cfg.shell_inherit_all_env);
 }
 

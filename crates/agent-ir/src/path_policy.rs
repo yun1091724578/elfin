@@ -701,10 +701,10 @@ impl SensitivePathPolicy {
     }
 }
 
-/// Extract all candidate `apply_patch` body strings (`patch` and its serde alias `input`).
+/// Extract all candidate `apply_patch` body strings (`patch` and its legacy alias `input`).
 ///
 /// Tier-0 SSOT shared across `elfin-permission`, `elfin-tools`, and `elfin-context` so every
-/// security guard, preflight gate, and file-tracking scanner observes the exact same key aliases
+/// security guard, preflight gate, and file-tracking scanner observes all candidate bodies
 /// without parser differentials.
 pub fn extract_apply_patch_bodies(args: &serde_json::Value) -> Vec<&str> {
     let mut out = Vec::new();
@@ -714,6 +714,38 @@ pub fn extract_apply_patch_bodies(args: &serde_json::Value) -> Vec<&str> {
         }
     }
     out
+}
+
+/// Resolve the single authoritative `apply_patch` body when a model supplies `patch`, `input`, or
+/// both (e.g. a real `*** Begin Patch` envelope in `patch` alongside a dummy `"placeholder"` in
+/// `input`, common across models trained on both Codex and Elfin schemas).
+///
+/// Fails closed if both fields contain distinct `*** Begin Patch` envelopes so ambiguous or
+/// smuggling payloads are never silently disambiguated.
+pub fn select_apply_patch_body<'a>(
+    patch: Option<&'a str>,
+    input: Option<&'a str>,
+) -> std::result::Result<&'a str, &'static str> {
+    match (patch, input) {
+        (Some(p), None) => Ok(p),
+        (None, Some(i)) => Ok(i),
+        (None, None) => Err("missing required field `patch`"),
+        (Some(p), Some(i)) => {
+            if p == i {
+                return Ok(p);
+            }
+            let p_has_env = p.contains("*** Begin Patch");
+            let i_has_env = i.contains("*** Begin Patch");
+            match (p_has_env, i_has_env) {
+                (true, false) => Ok(p),
+                (false, true) => Ok(i),
+                (true, true) => Err(
+                    "ambiguous apply_patch arguments: both `patch` and `input` contain distinct patch bodies",
+                ),
+                (false, false) => Ok(p),
+            }
+        }
+    }
 }
 
 /// Extract raw header target paths from a single `apply_patch` envelope (`*** Add File:`,
