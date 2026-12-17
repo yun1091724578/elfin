@@ -51,10 +51,48 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         )?;
 
         let transformed = transform_messages(&context.messages, model);
+        let is_official_openai_endpoint = elfin_ir::catalog::lookup_provider_preset("openai")
+            .is_some_and(|spec| elfin_ir::catalog::matches_official_host(spec, &model.base_url));
+        let last_user_pos = transformed
+            .iter()
+            .rposition(|msg| matches!(msg, Message::User { .. }));
+        let mut seen_encrypted_reasoning_for_model = false;
+        let mut observed_unencrypted_same_model_reasoning = false;
+        for msg in &transformed {
+            if let Message::Assistant(asst) = msg {
+                if asst.api == Api::OpenAiResponses
+                    && asst.provider == model.provider
+                    && asst.model == model.id
+                {
+                    for block in &asst.content {
+                        if let ContentBlock::Thinking { signature, .. } = block {
+                            if signature.as_deref().is_some_and(|enc| !enc.is_empty()) {
+                                seen_encrypted_reasoning_for_model = true;
+                            } else {
+                                observed_unencrypted_same_model_reasoning = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let observed_same_model_reasoning =
+            seen_encrypted_reasoning_for_model || observed_unencrypted_same_model_reasoning;
+        // Plaintext `reasoning_text` replay is enabled for non-encrypted Responses servers
+        // (e.g. DeepSeek, vLLM, SGLang, OpenRouter open-weight models) or explicit
+        // `ThinkingFormat::ReasoningContent`, never on official OpenAI stateless `store: false`
+        // endpoints or conversations where this model already emits `encrypted_content`.
+        let allow_plaintext_reasoning = !seen_encrypted_reasoning_for_model
+            && (!is_official_openai_endpoint
+                || matches!(
+                    compat.thinking_format,
+                    crate::types::ThinkingFormat::ReasoningContent
+                ));
+
         let mut input_items: Vec<Value> = Vec::new();
         let mut last_msg_group: Option<(&str, Option<&str>)> = None;
 
-        for msg in &transformed {
+        for (msg_idx, msg) in transformed.iter().enumerate() {
             match msg {
                 Message::User { content, .. } => {
                     last_msg_group = None;
@@ -90,6 +128,19 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                     }));
                 }
                 Message::Assistant(asst) => {
+                    let in_active_user_turn = last_user_pos.is_none_or(|u| msg_idx > u);
+                    let same_responses_model = asst.api == Api::OpenAiResponses
+                        && asst.provider == model.provider
+                        && asst.model == model.id;
+                    let asst_has_tool_calls = asst.content.iter().any(|b| {
+                        matches!(
+                            b,
+                            ContentBlock::ToolCall {
+                                incomplete: false,
+                                ..
+                            }
+                        )
+                    });
                     for block in &asst.content {
                         match block {
                             ContentBlock::Thinking {
@@ -100,38 +151,67 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 if options.disable_reasoning {
                                     continue;
                                 }
-                                // In stateless mode (`store: false`), OpenAI Responses requires
-                                // non-empty `encrypted_content` to replay a reasoning item; sending
-                                // an item with `id`/summary but no ciphertext triggers `item not found`.
-                                let Some(enc) = signature.as_deref().filter(|s| !s.is_empty())
-                                else {
-                                    continue;
-                                };
-                                let mut r_obj = Map::new();
-                                r_obj.insert(
-                                    "type".to_string(),
-                                    Value::String("reasoning".to_string()),
-                                );
-                                if !omit_server_ids {
-                                    if let Some(id) = item_id.as_deref().filter(|s| !s.is_empty()) {
-                                        r_obj.insert(
-                                            "id".to_string(),
-                                            Value::String(id.to_string()),
-                                        );
+                                if let Some(enc) = signature.as_deref().filter(|s| !s.is_empty()) {
+                                    let mut r_obj = Map::new();
+                                    r_obj.insert(
+                                        "type".to_string(),
+                                        Value::String("reasoning".to_string()),
+                                    );
+                                    if !omit_server_ids {
+                                        if let Some(id) =
+                                            item_id.as_deref().filter(|s| !s.is_empty())
+                                        {
+                                            r_obj.insert(
+                                                "id".to_string(),
+                                                Value::String(id.to_string()),
+                                            );
+                                        }
                                     }
+                                    let summary = if thinking.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        vec![json!({ "type": "summary_text", "text": thinking })]
+                                    };
+                                    r_obj.insert("summary".to_string(), Value::Array(summary));
+                                    r_obj.insert(
+                                        "encrypted_content".to_string(),
+                                        Value::String(enc.to_string()),
+                                    );
+                                    last_msg_group = None;
+                                    input_items.push(Value::Object(r_obj));
+                                } else if allow_plaintext_reasoning
+                                    && in_active_user_turn
+                                    && same_responses_model
+                                    && asst_has_tool_calls
+                                    && !thinking.is_empty()
+                                {
+                                    // Protocol-level self-consistency for plaintext Responses
+                                    // servers (Open Responses / vLLM / SGLang / DeepSeek):
+                                    // preserve raw `reasoning_text` across the active user turn's
+                                    // tool-call chain without hardcoding model names.
+                                    let mut r_obj = Map::new();
+                                    r_obj.insert(
+                                        "type".to_string(),
+                                        Value::String("reasoning".to_string()),
+                                    );
+                                    if !omit_server_ids {
+                                        if let Some(id) =
+                                            item_id.as_deref().filter(|s| !s.is_empty())
+                                        {
+                                            r_obj.insert(
+                                                "id".to_string(),
+                                                Value::String(id.to_string()),
+                                            );
+                                        }
+                                    }
+                                    r_obj.insert(
+                                        "content".to_string(),
+                                        json!([{ "type": "reasoning_text", "text": thinking }]),
+                                    );
+                                    r_obj.insert("summary".to_string(), Value::Array(Vec::new()));
+                                    last_msg_group = None;
+                                    input_items.push(Value::Object(r_obj));
                                 }
-                                let summary = if thinking.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    vec![json!({ "type": "summary_text", "text": thinking })]
-                                };
-                                r_obj.insert("summary".to_string(), Value::Array(summary));
-                                r_obj.insert(
-                                    "encrypted_content".to_string(),
-                                    Value::String(enc.to_string()),
-                                );
-                                last_msg_group = None;
-                                input_items.push(Value::Object(r_obj));
                             }
                             ContentBlock::RedactedThinking { .. } => {}
                             ContentBlock::Text {
@@ -341,8 +421,9 @@ impl ApiAdapter for OpenAiResponsesAdapter {
             !options.disable_reasoning && (model.reasoning || options.reasoning_effort.is_some());
         let emit_minimal_reasoning =
             options.disable_reasoning && model.reasoning && compat.supports_reasoning_effort;
-        let catalog_supports_temperature = elfin_ir::catalog::lookup_known_model(&model.id)
-            .is_none_or(|spec| spec.supports_temperature);
+        let known_model = elfin_ir::catalog::lookup_known_model(&model.id);
+        let catalog_supports_temperature = known_model.is_none_or(|spec| spec.supports_temperature);
+        let catalog_known_non_reasoning = known_model.is_some_and(|spec| !spec.reasoning);
         let effective_supports_temperature =
             compat.supports_temperature && catalog_supports_temperature;
         if let Some(temp) = options.temperature {
@@ -376,6 +457,18 @@ impl ApiAdapter for OpenAiResponsesAdapter {
             // Omitting `"reasoning"` on OpenAI reasoning models (`o3`/`gpt-5`) defaults upstream
             // to `"medium"` effort; emit minimal `"low"` effort without `"summary"` or `"include"`.
             body.insert("reasoning".to_string(), json!({ "effort": "low" }));
+        } else if !options.disable_reasoning
+            && observed_same_model_reasoning
+            && !catalog_known_non_reasoning
+        {
+            // Uncataloged reasoning model called without explicit `--reasoning` already produced a
+            // reasoning item in this session: request ciphertext on subsequent stateless turns
+            // (including after compaction drops earlier unencrypted turns) without sending
+            // unsolicited `reasoning.summary` that non-reasoning models reject.
+            body.insert(
+                "include".to_string(),
+                json!(["reasoning.encrypted_content"]),
+            );
         }
 
         if !context.tools.is_empty() {

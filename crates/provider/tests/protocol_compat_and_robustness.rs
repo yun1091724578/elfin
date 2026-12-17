@@ -1273,3 +1273,402 @@ fn openai_completions_preserves_same_model_interleaved_reasoning_for_uncataloged
         "disable_reasoning=true must suppress reasoning_content"
     );
 }
+
+#[test]
+fn openai_responses_replays_plaintext_reasoning_on_non_encrypted_servers_and_auto_includes_ciphertext(
+) {
+    // 1. Non-OpenAI `/responses` server (DeepSeek / vLLM / SGLang / OpenRouter) serving an
+    //    uncataloged reasoning model (`reasoning=false`, no `--reasoning`) emitting plaintext
+    //    `reasoning_text` (`signature: None`) across an active user turn's tool-call chain.
+    let model = Model::openai_responses("deepseek-v4.1-flash", "https://api.deepseek.com/v1");
+    let make_asst = |api: Api,
+                     provider: &str,
+                     m: &str,
+                     thought: &str,
+                     sig: Option<&str>,
+                     item_id: Option<&str>,
+                     call_id: Option<&str>| {
+        let mut content = vec![ContentBlock::Thinking {
+            thinking: thought.to_string(),
+            signature: sig.map(str::to_string),
+            item_id: item_id.map(str::to_string),
+        }];
+        if let Some(cid) = call_id {
+            content.push(ContentBlock::ToolCall {
+                id: cid.to_string(),
+                name: "read".to_string(),
+                arguments: json!({"path": "a.rs"}),
+                raw_arguments: r#"{"path":"a.rs"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            });
+        }
+        Message::Assistant(AssistantMessage {
+            content,
+            api,
+            provider: provider.to_string(),
+            model: m.to_string(),
+            usage: Usage::default(),
+            stop_reason: if call_id.is_some() {
+                StopReason::ToolUse
+            } else {
+                StopReason::Stop
+            },
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        })
+    };
+
+    let ctx = Context {
+        system_prompt: Some("Be concise".to_string()),
+        messages: vec![
+            Message::user_text("turn 1"),
+            // Prior user turn plaintext reasoning MUST be dropped after turn 2 starts.
+            make_asst(
+                Api::OpenAiResponses,
+                "openai",
+                "deepseek-v4.1-flash",
+                "prior user turn thought",
+                None,
+                Some("rs_old"),
+                Some("c0"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c0",
+                "read",
+                vec![UserContent::text("ok0")],
+                false,
+                2,
+            )),
+            Message::user_text("turn 2"),
+            // Cross-model history must NOT emit a Responses `type: "reasoning"` item.
+            make_asst(
+                Api::AnthropicMessages,
+                "anthropic",
+                "claude-sonnet-4-5",
+                "foreign thought",
+                None,
+                None,
+                Some("c1"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "read",
+                vec![UserContent::text("ok1")],
+                false,
+                3,
+            )),
+            // Active user turn same-model plaintext reasoning MUST be replayed as `reasoning_text`.
+            make_asst(
+                Api::OpenAiResponses,
+                "openai",
+                "deepseek-v4.1-flash",
+                "active deepseek thought",
+                None,
+                Some("rs_active"),
+                Some("c2"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c2",
+                "read",
+                vec![UserContent::text("ok2")],
+                false,
+                4,
+            )),
+        ],
+        tools: vec![elfin_provider::ToolDefinition {
+            name: "read".to_string(),
+            description: "read".to_string(),
+            parameters: json!({"type": "object"}),
+            strict: None,
+        }],
+        tool_choice: None,
+    };
+
+    let built = OpenAiResponsesAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    // Uncataloged reasoning model observed unencrypted reasoning -> auto-requests encrypted_content
+    // without sending unsolicited `reasoning.summary`.
+    assert_eq!(
+        built.payload["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+    assert!(built.payload.get("reasoning").is_none());
+
+    let input = built.payload["input"].as_array().unwrap();
+    let reasoning_items: Vec<&serde_json::Value> = input
+        .iter()
+        .filter(|it| it["type"] == "reasoning")
+        .collect();
+    assert_eq!(
+        reasoning_items.len(),
+        1,
+        "only active user turn same-model plaintext reasoning must replay: {input:?}"
+    );
+    assert!(
+        reasoning_items[0].get("id").is_none(),
+        "stateless store=false must omit server item id"
+    );
+    assert_eq!(
+        reasoning_items[0]["content"],
+        json!([{ "type": "reasoning_text", "text": "active deepseek thought" }])
+    );
+    assert_eq!(reasoning_items[0]["summary"], json!([]));
+    assert!(reasoning_items[0].get("encrypted_content").is_none());
+
+    // Explicit `disable_reasoning: true` must suppress both replay and `include`.
+    let disabled = OpenAiResponsesAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                disable_reasoning: true,
+                ..Default::default()
+            },
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    assert!(disabled.payload.get("include").is_none());
+    assert!(!disabled.payload["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["type"] == "reasoning"));
+
+    // 2. Official OpenAI endpoint (`https://api.openai.com/v1`) with an uncataloged model that
+    //    returned unencrypted `Thinking` on turn 1 MUST still skip the unencrypted item (no 400)
+    //    AND auto-request `include: ["reasoning.encrypted_content"]` for turn 2+.
+    let official_uncataloged =
+        Model::openai_responses("future-reasoning-model", "https://api.openai.com/v1");
+    let official_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("solve"),
+            make_asst(
+                Api::OpenAiResponses,
+                "openai",
+                "future-reasoning-model",
+                "turn 1 summary without ciphertext",
+                None,
+                Some("rs_1"),
+                Some("c1"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "read",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let official_built = OpenAiResponsesAdapter
+        .build_request(
+            &official_uncataloged,
+            &official_ctx,
+            &StreamOptions::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        official_built.payload["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+    assert!(
+        !official_built.payload["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["type"] == "reasoning"),
+        "official OpenAI stateless must never replay unencrypted reasoning items"
+    );
+
+    // 3. Third-party proxy that already returned `encrypted_content` for this model skips any
+    //    orphan `signature: None` item cleanly (never mixes encrypted + plaintext) AND keeps
+    //    requesting `include: ["reasoning.encrypted_content"]` on subsequent turns even after
+    //    compaction drops earlier unencrypted turns.
+    let proxy_model = Model::openai_responses("proxied-model", "https://corp-proxy.example/v1");
+    let proxy_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("solve"),
+            Message::Assistant(AssistantMessage {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "encrypted thought".into(),
+                        signature: Some("enc_blob".into()),
+                        item_id: Some("rs_enc".into()),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "orphan without ciphertext".into(),
+                        signature: None,
+                        item_id: Some("rs_orphan".into()),
+                    },
+                    ContentBlock::ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: json!({}),
+                        raw_arguments: "{}".into(),
+                        parse_error: None,
+                        incomplete: false,
+                    },
+                ],
+                api: Api::OpenAiResponses,
+                provider: "openai".into(),
+                model: "proxied-model".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "read",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let proxy_built = OpenAiResponsesAdapter
+        .build_request(&proxy_model, &proxy_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    assert_eq!(
+        proxy_built.payload["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+    let proxy_reasoning: Vec<&serde_json::Value> = proxy_built.payload["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "reasoning")
+        .collect();
+    assert_eq!(proxy_reasoning.len(), 1);
+    assert_eq!(proxy_reasoning[0]["encrypted_content"], "enc_blob");
+
+    // 4. Post-compaction encrypted-only history for an uncataloged official model keeps
+    //    `include: ["reasoning.encrypted_content"]` alive without needing turn-1 unencrypted state.
+    let post_compact_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("continue"),
+            make_asst(
+                Api::OpenAiResponses,
+                "openai",
+                "future-reasoning-model",
+                "summary",
+                Some("enc_turn2"),
+                Some("rs_2"),
+                Some("c2"),
+            ),
+            Message::ToolResult(ToolResultMessage::new(
+                "c2",
+                "read",
+                vec![UserContent::text("ok")],
+                false,
+                3,
+            )),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let post_compact_built = OpenAiResponsesAdapter
+        .build_request(
+            &official_uncataloged,
+            &post_compact_ctx,
+            &StreamOptions::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        post_compact_built.payload["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+
+    // 5. End-to-end SSE decode -> replay round-trip: a third-party plaintext Responses server
+    //    streaming `reasoning_text` with empty `"encrypted_content": ""` normalizes `signature`
+    //    to `None` and replays `reasoning_text` cleanly (never silently dropped).
+    let mut dec = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = elfin_provider::DecoderSink::with_max_content_blocks(100);
+    for data in [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_empty"}}"#,
+        r#"{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"thought with empty ciphertext string"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_empty","encrypted_content":"","content":[{"type":"reasoning_text","text":"thought with empty ciphertext string"}]}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ] {
+        dec.on_event(
+            &elfin_provider::sse::SseEvent {
+                event: None,
+                data: data.to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    }
+    let (decoded_asst, _) = dec.finish();
+    assert!(matches!(
+        &decoded_asst.content[0],
+        ContentBlock::Thinking {
+            thinking,
+            signature: None,
+            ..
+        } if thinking == "thought with empty ciphertext string"
+    ));
+    let empty_sig_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("solve"),
+            Message::Assistant(decoded_asst),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "read",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let empty_sig_built = OpenAiResponsesAdapter
+        .build_request(&model, &empty_sig_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    let empty_sig_reasoning: Vec<&serde_json::Value> = empty_sig_built.payload["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "reasoning")
+        .collect();
+    assert_eq!(empty_sig_reasoning.len(), 1);
+    assert_eq!(
+        empty_sig_reasoning[0]["content"],
+        json!([{ "type": "reasoning_text", "text": "thought with empty ciphertext string" }])
+    );
+
+    // 6. Recovery classifier recognizes strict upstream rejections of plaintext `reasoning_text`.
+    assert!(elfin_ir::error::is_reasoning_replay_rejected_fields(
+        Some(400),
+        Some("invalid_request_error"),
+        "Unsupported content type `reasoning_text` in reasoning input item"
+    ));
+    assert!(elfin_ir::error::is_reasoning_replay_rejected_fields(
+        Some(400),
+        Some("invalid_request_error"),
+        "reasoning item requires encrypted_content when store is false"
+    ));
+}

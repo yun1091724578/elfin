@@ -351,6 +351,8 @@ pub fn is_reasoning_replay_rejected_fields(
             "mismatch",
             "belong",
             "cannot be modified",
+            "unsupported",
+            "required",
         ]
         .iter()
         .any(|kw| combined.contains(kw))

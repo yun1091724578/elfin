@@ -508,7 +508,11 @@ fn finalize_non_message_output_item_done(
             item_id,
         }) = dec.message.content.get_mut(idx)
         {
-            if let Some(enc) = item.get("encrypted_content").and_then(Value::as_str) {
+            if let Some(enc) = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 *signature = Some(enc.to_string());
             }
             if let Some(id) = item
