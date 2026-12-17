@@ -54,7 +54,7 @@ const MAX_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -> ToolSpec {
     let description = match resolve_shell_program(cfg) {
-        "cmd" => "Run a Windows command in workspace (single-line via cmd.exe, multi-line via PowerShell; use search_files/read_file/edit_file instead of Unix grep/ls/cat/sed/head).",
+        "cmd" => "Run a Windows command in workspace (single-line via cmd.exe, multi-line via PowerShell: use & \"...\" for quoted paths, no bash << heredocs; prefer argv + stdin for multi-line scripts, and search_files/read_file/edit_file over Unix grep/ls/cat/sed/head).",
         "pwsh" | "powershell" => "Run a PowerShell command (single-line or multi-line) in workspace with timeout and cancellation.",
         "bash" => "Run a bash -c command in workspace with timeout and cancellation.",
         _ => "Run a sh -c command in workspace with timeout and cancellation.",
@@ -133,7 +133,7 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -
         "stdin".to_string(),
         json!({
             "type": "string",
-            "description": "UTF-8 stdin payload (e.g. `python -`; max 256 KiB)."
+            "description": "UTF-8 stdin payload (prefer with argv=[\"-\"] to pass multi-line scripts to python/node without shell quoting or heredocs; max 256 KiB)."
         }),
     );
     ToolSpec::serial(ToolDefinition {

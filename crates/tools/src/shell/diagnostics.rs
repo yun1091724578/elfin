@@ -158,6 +158,25 @@ pub(crate) fn sandbox_denial_hint(
     }
 }
 
+/// Emit a targeted hint when PowerShell rejects a command with a native `ParserError`
+/// (e.g. bash heredoc `<<'PY'` or an unprefixed quoted executable path `"C:\...\python.exe"`).
+pub(crate) fn powershell_parser_hint(stderr: &str) -> Option<&'static str> {
+    if stderr.contains("The '<' operator is reserved for future use") {
+        return Some(
+            "\n[hint: PowerShell does not support bash heredocs (<<); pass multi-line scripts via `command` + `argv: [\"-\"]` + `stdin`, or use a PowerShell `@' ... '@` here-string]",
+        );
+    }
+    if stderr.contains("ParserError")
+        && (stderr.contains("Unexpected token")
+            || stderr.contains("You must provide a value expression"))
+    {
+        return Some(
+            "\n[hint: PowerShell parser error — invoke quoted executable paths with `& \"...\"`, avoid bash `<<` heredocs, or pass `argv` + `stdin` directly to avoid shell quoting]",
+        );
+    }
+    None
+}
+
 /// Classify a non-zero command exit under an active OS sandbox into a typed [`SandboxBlockInfo`].
 pub(crate) fn classify_sandbox_denial(
     exit_code: i32,
@@ -516,5 +535,21 @@ mod tests {
             None
         );
         assert_eq!(sandbox_denial_hint(28, "", "", &net_allowed), None);
+    }
+
+    #[test]
+    fn powershell_parser_hint_distinguishes_heredoc_and_quoted_exe_errors() {
+        let heredoc_err = "At line:1 char:91\nThe '<' operator is reserved for future use.\nCategoryInfo : ParserError";
+        let hint1 = powershell_parser_hint(heredoc_err).expect("heredoc hint");
+        assert!(hint1.contains("bash heredocs") && hint1.contains("stdin"));
+
+        let quoted_err = "At line:1 char:89\nUnexpected token '-c' in expression or statement.\nCategoryInfo : ParserError: (:) []";
+        let hint2 = powershell_parser_hint(quoted_err).expect("quoted exe hint");
+        assert!(hint2.contains("& \"...\"") && hint2.contains("argv"));
+
+        assert_eq!(
+            powershell_parser_hint("Traceback (most recent call last):\nValueError: bad"),
+            None
+        );
     }
 }

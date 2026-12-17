@@ -52,6 +52,7 @@ pub(crate) fn apply_patch_spec() -> ToolSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplyPatchArgs {
+    #[serde(alias = "input")]
     patch: String,
 }
 

@@ -520,6 +520,9 @@ pub(crate) fn build_direct_command(
     cmd
 }
 
+const POWERSHELL_EXIT_TRAILER: &str =
+    "\nif (-not $?) { exit $(if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 }) }";
+
 #[cfg(windows)]
 pub(crate) fn build_shell_command(
     command: &str,
@@ -536,7 +539,8 @@ pub(crate) fn build_shell_command(
     let mut cmd = match prog {
         "pwsh" | "powershell" => {
             let mut c = Command::new(prog);
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            let wrapped = format!("{command}{POWERSHELL_EXIT_TRAILER}");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
             c
         }
         "bash" | "sh" => {
@@ -573,7 +577,8 @@ pub(crate) fn build_shell_command(
     let mut cmd = match prog {
         "pwsh" | "powershell" => {
             let mut c = Command::new(prog);
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            let wrapped = format!("{command}{POWERSHELL_EXIT_TRAILER}");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
             c
         }
         "bash" => {
@@ -873,6 +878,9 @@ pub(crate) fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> Str
     if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
         return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; pass the script via stdin to python - or write a temporary `.py` file with `write_file` and run it instead]"
             .to_string();
+    }
+    if let Some(ps_hint) = super::diagnostics::powershell_parser_hint(stderr) {
+        return ps_hint.to_string();
     }
     if combined_lower.contains("the syntax of the command is incorrect")
         || combined_lower.contains("was unexpected at this time")

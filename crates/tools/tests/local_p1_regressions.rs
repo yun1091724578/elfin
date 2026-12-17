@@ -573,3 +573,95 @@ async fn p1_argv_mode_strips_single_outer_quote_pair_and_rejects_embedded_or_bat
         );
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn p1_windows_multiline_powershell_preserves_exit_code_and_hints_parser_errors() {
+    let ws = TempWorkspace::new("win_ps_exit_and_hint");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let fail_code = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ps1".into(),
+                name: "shell".into(),
+                arguments: json!({
+                    "command": "Write-Output \"before-fail\" # trailing comment\ncmd /c \"exit 2\""
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(fail_code.is_error, "{}", text_of(&fail_code));
+    assert_eq!(
+        fail_code.metadata.as_ref().and_then(|m| m.get("exit_code")),
+        Some(&json!(2)),
+        "PowerShell must preserve external non-zero exit code 2 instead of flattening to 1: {}",
+        text_of(&fail_code)
+    );
+
+    let heredoc = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ps2".into(),
+                name: "shell".into(),
+                arguments: json!({
+                    "command": "\"cmd.exe\" - <<'PY'\nprint(1)\nPY"
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(heredoc.is_error);
+    let out = text_of(&heredoc);
+    assert!(
+        out.contains("PowerShell does not support bash heredocs"),
+        "expected targeted heredoc hint: {out}"
+    );
+}
+
+#[tokio::test]
+async fn p1_apply_patch_accepts_input_alias() {
+    let ws = TempWorkspace::new("apply_patch_input_alias");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_write: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let res = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "ap1".into(),
+                name: "apply_patch".into(),
+                arguments: json!({
+                    "input": "*** Begin Patch\n*** Add File: alias_ok.txt\n+hello alias\n*** End Patch\n"
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!res.is_error, "{}", text_of(&res));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("alias_ok.txt")).unwrap(),
+        "hello alias\n"
+    );
+}
