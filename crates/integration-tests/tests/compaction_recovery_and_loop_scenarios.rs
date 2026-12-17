@@ -1374,6 +1374,7 @@ async fn scenario4_recovery_persistence_strip_aware_checkpoint_and_midstream_ste
                         thinking: "T".repeat(4000),
                         signature: Some("S".repeat(4000)),
                         item_id: None,
+                        is_summary: false,
                     },
                     ContentBlock::Text {
                         text: "ok".to_string(),
@@ -1411,6 +1412,7 @@ async fn scenario4_recovery_persistence_strip_aware_checkpoint_and_midstream_ste
                     thinking: "U".repeat(8000),
                     signature: Some("V".repeat(4000)),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "done".to_string(),

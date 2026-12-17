@@ -300,6 +300,7 @@ pub(crate) fn message_content_bytes(message: &AssistantMessage) -> usize {
                 thinking,
                 signature,
                 item_id,
+                ..
             } => thinking
                 .len()
                 .saturating_add(signature.as_ref().map_or(0, String::len))

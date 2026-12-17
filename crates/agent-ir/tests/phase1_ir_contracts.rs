@@ -293,6 +293,7 @@ fn message_content_byte_size_counts_all_carriers_including_tool_context_blocks()
                 thinking: "plan".to_string(),
                 signature: Some("sig".to_string()),
                 item_id: None,
+                is_summary: false,
             },
             ContentBlock::RedactedThinking {
                 data: "opaque".to_string(),

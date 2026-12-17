@@ -1117,6 +1117,7 @@ fn s1_s2_s3_s5_protocol_adapter_fixes() {
                             thinking: "private reasoning".to_string(),
                             signature: None,
                             item_id: None,
+                            is_summary: false,
                         }],
                         api: Api::OpenAiCompletions,
                         provider: "openai".to_string(),

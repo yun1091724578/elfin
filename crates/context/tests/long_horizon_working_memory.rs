@@ -26,6 +26,7 @@ fn make_asst_with_thinking_and_call(
             thinking: text.to_string(),
             signature: sig.map(str::to_string),
             item_id: None,
+            is_summary: false,
         });
     }
     let raw_arguments = serde_json::to_string(&args).unwrap();

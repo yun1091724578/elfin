@@ -293,6 +293,11 @@ pub enum ContentBlock {
         /// Optional provider item id (e.g. OpenAI Responses `rs_...`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
+        /// True when `thinking` originated from a provider-generated reasoning summary
+        /// (e.g. OpenAI Responses `reasoning_summary_text`) rather than raw chain-of-thought
+        /// (`reasoning_text`), preventing summary text from being replayed as raw reasoning.
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_summary: bool,
     },
     /// Opaque redacted thinking block (e.g. Anthropic `redacted_thinking`).
     RedactedThinking { data: String },

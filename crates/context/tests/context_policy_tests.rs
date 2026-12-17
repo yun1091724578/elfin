@@ -841,6 +841,7 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
                         thinking: "reasoning consumed entire output budget".to_string(),
                         signature: None,
                         item_id: None,
+                        is_summary: false,
                     }]
                 } else {
                     vec![ContentBlock::Text {
@@ -1049,9 +1050,10 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             "dedicated non-reasoning summarizer must not inherit main reasoning flag"
         );
         assert_eq!(reqs[2].options.max_tokens, Some(2048));
+        let expected_standalone_key = format!("compact:{expected_live_key}");
         assert_eq!(
             reqs[2].options.cache_key.as_deref(),
-            Some("compact:sess-r1")
+            Some(expected_standalone_key.as_str())
         );
         assert!(reqs[2]
             .context
@@ -1271,6 +1273,7 @@ fn token_estimator_counts_thinking_signatures_framing_context_blocks_and_dense_c
             thinking: "ok".to_string(),
             signature: Some(sig),
             item_id: None,
+            is_summary: false,
         }],
         api: Api::OpenAiResponses,
         provider: "openai".to_string(),
@@ -1286,6 +1289,7 @@ fn token_estimator_counts_thinking_signatures_framing_context_blocks_and_dense_c
             thinking: "ok".to_string(),
             signature: None,
             item_id: None,
+            is_summary: false,
         }],
         api: Api::OpenAiResponses,
         provider: "openai".to_string(),
@@ -1355,6 +1359,7 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
                 thinking: "T".repeat(3000),
                 signature: Some("S".repeat(2000)),
                 item_id: None,
+                is_summary: false,
             },
             ContentBlock::RedactedThinking {
                 data: "R".repeat(2000),
@@ -1506,6 +1511,7 @@ async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_b
                     thinking: "T".repeat(2000),
                     signature: Some("S".repeat(2000)),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::ToolCall {
                     id: "tc1".to_string(),
@@ -1576,6 +1582,7 @@ async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_b
                     thinking: "ok".to_string(),
                     signature: Some("SIG".repeat(1000)),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "done".to_string(),

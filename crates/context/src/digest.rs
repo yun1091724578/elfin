@@ -1,6 +1,7 @@
 //! Deterministic fallback prefix digest and head+tail summary transcript rendering.
 
 use crate::config::{ceil_char_boundary, floor_char_boundary};
+use crate::file_ops::strip_file_tracking_tags;
 use elfin_ir::{ContentBlock, Message, UserContent};
 
 const SUMMARY_TOOL_RESULT_HEAD_BYTES: usize = 300;
@@ -29,14 +30,25 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let trimmed = text.trim();
-                let limit = if *synthetic && trimmed.starts_with("<context_summary") {
-                    4_096
+                let is_prior_cp = *synthetic && trimmed.starts_with("<context_summary");
+                let cleaned_owned;
+                let (body, limit) = if is_prior_cp {
+                    // Strip outer `<context_summary ...>...</context_summary>` and deterministic
+                    // `<read-files>` / `<modified-files>` tags so repeated deterministic fallback
+                    // never re-nests wrappers or duplicates file tracking sections.
+                    let unwrapped = unwrap_context_summary_tag(trimmed);
+                    cleaned_owned = strip_file_tracking_tags(unwrapped);
+                    (cleaned_owned.trim(), 2_048)
                 } else {
-                    160
+                    (trimmed, 160)
                 };
-                let snippet = utf8_prefix(trimmed, limit).replace('\n', " ");
+                let snippet = utf8_prefix(body, limit).replace('\n', " ");
                 if !snippet.is_empty() {
-                    entries.push(format!("- user: {snippet}"));
+                    if is_prior_cp {
+                        entries.push(snippet);
+                    } else {
+                        entries.push(format!("- user: {snippet}"));
+                    }
                 }
             }
             Message::Assistant(asst) => {
@@ -78,6 +90,14 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
     } else {
         lines.join("\n")
     }
+}
+
+fn unwrap_context_summary_tag(s: &str) -> &str {
+    let after_open = s.find('>').map(|idx| &s[idx + 1..]).unwrap_or(s);
+    after_open
+        .strip_suffix("</context_summary>")
+        .unwrap_or(after_open)
+        .trim()
 }
 
 fn utf8_prefix(s: &str, max_bytes: usize) -> &str {

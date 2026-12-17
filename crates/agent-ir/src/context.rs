@@ -453,9 +453,10 @@ pub fn messages_prefix_fingerprint(messages: &[Message]) -> u64 {
                         ContentBlock::Thinking {
                             thinking,
                             signature,
+                            is_summary,
                             ..
                         } => {
-                            h.write_bytes(&[2]);
+                            h.write_bytes(&[2, u8::from(*is_summary)]);
                             h.write_str(thinking);
                             h.write_str(signature.as_deref().unwrap_or(""));
                         }

@@ -402,6 +402,7 @@ fn top06_disable_reasoning_on_openai_responses_and_anthropic() {
                         thinking: "plan".to_string(),
                         signature: Some("enc_blob_1".to_string()),
                         item_id: Some("rs_1".to_string()),
+                        is_summary: false,
                     },
                     ContentBlock::Text {
                         text: "hello".to_string(),
@@ -493,6 +494,7 @@ fn top06_disable_reasoning_on_openai_responses_and_anthropic() {
                         thinking: "secret thought".to_string(),
                         signature: Some("sig_1".to_string()),
                         item_id: None,
+                        is_summary: false,
                     },
                     ContentBlock::RedactedThinking {
                         data: "opaque".to_string(),
@@ -574,6 +576,7 @@ async fn top06_openai_completions_flush_pending_tool_images_boundary_and_thinkin
                     thinking: thought.to_string(),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::ToolCall {
                     id: call_id.to_string(),
@@ -757,11 +760,13 @@ fn top06_transform_messages_wraps_cross_model_thinking_and_drops_whitespace() {
                     thinking: "   \n\t  ".to_string(),
                     signature: Some("sig_empty".to_string()),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Thinking {
                     thinking: "  step 1\nstep 2  ".to_string(),
                     signature: Some("sig_real".to_string()),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "final answer".to_string(),
@@ -839,7 +844,7 @@ fn top22_openai_responses_decodes_reasoning_text_delta_done_and_mixed_parts() {
     assert_eq!(msg.content.len(), 1);
     assert!(matches!(
         &msg.content[0],
-        ContentBlock::Thinking { thinking, signature: Some(sig), item_id: Some(id) }
+        ContentBlock::Thinking { thinking, signature: Some(sig), item_id: Some(id), .. }
             if thinking == "raw chain\n\npart two" && sig == "enc_raw" && id == "rs_raw_1"
     ));
     let deltas: Vec<&str> = sink
@@ -1523,7 +1528,7 @@ fn p1_7_openai_responses_omitted_output_index_tracks_active_reasoning_and_done_p
     assert!(matches!(&msg.content[0], ContentBlock::ToolCall { id, .. } if id == "call_0"));
     assert!(matches!(
         &msg.content[1],
-        ContentBlock::Thinking { thinking, signature: Some(sig), item_id: Some(id) }
+        ContentBlock::Thinking { thinking, signature: Some(sig), item_id: Some(id), .. }
             if thinking == "step 1 step 2" && sig == "enc_after" && id == "rs_after_tool"
     ));
 

@@ -82,6 +82,7 @@ fn openai_responses_stateless_omits_ids_but_groups_parts_and_preserves_store_tru
                         thinking: "step 1".into(),
                         signature: Some("enc_1".into()),
                         item_id: Some("rs_1".into()),
+                        is_summary: false,
                     },
                     ContentBlock::Text {
                         text: "part A".into(),

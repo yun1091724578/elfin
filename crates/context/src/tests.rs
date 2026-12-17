@@ -747,6 +747,7 @@ fn shrink_extreme_messages_strictly_shrinks_medium_text_tool_calls_and_redacted_
                     thinking: "T".repeat(2000),
                     signature: Some("sig_keep_for_tool_use".to_string()),
                     item_id: None,
+                    is_summary: false,
                 },
             ],
             api: Api::AnthropicMessages,
@@ -827,11 +828,13 @@ fn shrink_extreme_messages_drops_signed_thinking_and_shrinks_folded_tool_results
                     thinking: "T".repeat(2000),
                     signature: Some("sig_abc".to_string()),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Thinking {
                     thinking: "U".repeat(2000),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "answer".to_string(),

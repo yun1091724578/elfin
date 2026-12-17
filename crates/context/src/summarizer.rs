@@ -10,7 +10,7 @@ use crate::prune::render_messages_for_summary;
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     messages_prefix_fingerprint, opaque_session_cache_key, sanitize_messages_for_recovery,
-    AssistantMessage, ContentBlock, Context, ContextWireProfile, Message, ModelRef,
+    AssistantMessage, CacheRetention, ContentBlock, Context, ContextWireProfile, Message, ModelRef,
     ProviderCallRequest, StopReason, ToolDefinition, Usage, WireStreamOptions,
 };
 
@@ -104,10 +104,14 @@ fn prefix_has_prior_summary(messages: &[Message]) -> bool {
 }
 
 fn validate_summary_response(msg: &AssistantMessage) -> ContextResult<String> {
-    if msg.stop_reason == StopReason::Length {
-        return Err(ContextError::summarize_failed(
-            "compaction summarizer hit max_tokens (incomplete truncated checkpoint)",
-        ));
+    // Positive allowlist: only a clean `StopReason::Stop` completion is eligible to overwrite
+    // compacted session history. Reject truncation (`Length`), refusals (`Refusal`,
+    // `ContentFilter`), tool-use turns, pauses, aborts, and errors uniformly.
+    if msg.stop_reason != StopReason::Stop {
+        return Err(ContextError::summarize_failed(format!(
+            "compaction summarizer did not finish cleanly (stop_reason: {:?})",
+            msg.stop_reason
+        )));
     }
     if msg
         .content
@@ -116,6 +120,19 @@ fn validate_summary_response(msg: &AssistantMessage) -> ContextResult<String> {
     {
         return Err(ContextError::summarize_failed(
             "compaction summarizer attempted to invoke a tool",
+        ));
+    }
+    if msg.content.iter().any(|b| {
+        matches!(
+            b,
+            ContentBlock::Text {
+                is_refusal: true,
+                ..
+            }
+        )
+    }) {
+        return Err(ContextError::summarize_failed(
+            "compaction summarizer returned a refusal block",
         ));
     }
     let text = msg.text();
@@ -201,16 +218,27 @@ impl ContextSummarizer for ProviderContextSummarizer {
         let req_model_max_output_tokens = req.model_max_output_tokens.filter(|&cap| cap > 0);
         let trimmed_sid = req.session_id.trim();
         let live_wire_profile = req.live_wire_profile.cloned();
-        let live_cache_key = live_wire_profile
+        let effective_cache_retention = live_wire_profile
             .as_ref()
-            .and_then(|p| p.cache_key.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| (!trimmed_sid.is_empty()).then(|| opaque_session_cache_key(trimmed_sid)));
+            .map_or(CacheRetention::Short, |p| p.cache_retention);
+        let opaque_sid_key =
+            (!trimmed_sid.is_empty()).then(|| opaque_session_cache_key(trimmed_sid));
+        let live_cache_key = if effective_cache_retention == CacheRetention::None {
+            None
+        } else {
+            live_wire_profile
+                .as_ref()
+                .and_then(|p| p.cache_key.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| opaque_sid_key.clone())
+        };
         let strip_reasoning = req.strip_reasoning;
-        let standalone_cache_key = if !trimmed_sid.is_empty() {
-            Some(format!("compact:{trimmed_sid}"))
+        let standalone_cache_key = if effective_cache_retention == CacheRetention::None {
+            None
+        } else if let Some(opaque) = opaque_sid_key {
+            Some(format!("compact:{opaque}"))
         } else {
             Some(format!(
                 "compact:{:016x}",
@@ -307,7 +335,7 @@ impl ContextSummarizer for ProviderContextSummarizer {
                         temperature: profile.temperature,
                         reasoning_effort: fork_reasoning_effort,
                         disable_reasoning: fork_disable_reasoning,
-                        cache_retention: profile.cache_retention,
+                        cache_retention: effective_cache_retention,
                         cache_key: live_cache_key.clone(),
                         ..WireStreamOptions::default()
                     },
@@ -327,7 +355,8 @@ impl ContextSummarizer for ProviderContextSummarizer {
                         }
                     }
                     Err(_) if cancel.is_cancelled() => {
-                        return Err(ContextError::cancelled("compaction summarizer cancelled"));
+                        return Err(ContextError::cancelled("compaction summarizer cancelled")
+                            .with_usage(total_usage));
                     }
                     Err(_) => {
                         // Fall through to standalone rendered-text summarization.
@@ -336,11 +365,13 @@ impl ContextSummarizer for ProviderContextSummarizer {
             }
 
             if cancel.is_cancelled() {
-                return Err(ContextError::cancelled("compaction summarizer cancelled"));
+                return Err(ContextError::cancelled("compaction summarizer cancelled")
+                    .with_usage(total_usage));
             }
 
             // Fallback (or dedicated summarizer model / overflow recovery): standalone text digest
-            // with tools omitted and reasoning disabled to minimize cold prefill and latency.
+            // with tools omitted and reasoning disabled to minimize cold prefill and latency, while
+            // strictly preserving the caller's `cache_retention` policy and opaque cache key.
             let standalone_req = ProviderCallRequest {
                 model,
                 context: Context {
@@ -352,21 +383,28 @@ impl ContextSummarizer for ProviderContextSummarizer {
                 options: WireStreamOptions {
                     max_tokens,
                     disable_reasoning: effective_reasoning,
+                    cache_retention: effective_cache_retention,
                     cache_key: standalone_cache_key,
                     ..WireStreamOptions::default()
                 },
             };
             let msg = elfin_contracts::ProviderContractClient::new(&ctx)
-                .with_options(CallOptions::new().with_cancel(cancel))
+                .with_options(CallOptions::new().with_cancel(cancel.clone()))
                 .complete(standalone_req)
                 .await
                 .map_err(|e| {
-                    ContextError::summarize_failed(format!(
-                        "compaction summarizer call failed: {e}"
-                    ))
+                    if cancel.is_cancelled() {
+                        ContextError::cancelled("compaction summarizer cancelled")
+                    } else {
+                        ContextError::summarize_failed(format!(
+                            "compaction summarizer call failed: {e}"
+                        ))
+                    }
+                    .with_usage(total_usage.clone())
                 })?;
             merge_usage(&mut total_usage, &msg.usage);
-            let text = validate_summary_response(&msg)?;
+            let text =
+                validate_summary_response(&msg).map_err(|e| e.with_usage(total_usage.clone()))?;
             Ok(SummaryOutput {
                 text,
                 usage: total_usage,

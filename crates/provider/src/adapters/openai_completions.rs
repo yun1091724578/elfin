@@ -738,6 +738,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                             thinking: String::new(),
                             signature: None,
                             item_id: None,
+                            is_summary: false,
                         });
                         self.active_text = Some(ActiveTextBlock::Thinking(i));
                         sink.push(AssistantMessageEvent::ThinkingStart { content_index: i });

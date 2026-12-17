@@ -385,6 +385,7 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
                     thinking: "deep thoughts ".repeat(300),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "ok".to_string(),

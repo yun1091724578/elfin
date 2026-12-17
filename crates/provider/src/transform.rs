@@ -391,12 +391,14 @@ pub fn transform_messages(messages: &[Message], target_model: &Model) -> Vec<Mes
                             thinking,
                             signature,
                             item_id,
+                            is_summary,
                         } => {
                             if same_model {
                                 transformed_blocks.push(ContentBlock::Thinking {
                                     thinking: thinking.clone(),
                                     signature: signature.clone(),
                                     item_id: item_id.clone(),
+                                    is_summary: *is_summary,
                                 });
                             } else {
                                 let trimmed = thinking.trim();

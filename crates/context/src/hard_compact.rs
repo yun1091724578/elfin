@@ -35,10 +35,13 @@ pub(crate) struct HardCompactPlan {
     pub(crate) live_prefix: Vec<Message>,
     pub(crate) auth_tail: Vec<Message>,
     pub(crate) new_covered_until: usize,
+    pub(crate) existing_pruned_until: usize,
     pub(crate) new_pruned_until: usize,
+    pub(crate) prior_frozen_fold_min_bytes: usize,
     pub(crate) frozen_fold_min_bytes: usize,
     pub(crate) orig_bytes: usize,
     pub(crate) tokens_before: usize,
+    pub(crate) orig_heuristic_tokens: usize,
     pub(crate) overhead_tokens: usize,
     pub(crate) hard_tokens: usize,
     pub(crate) compaction_level: u32,
@@ -78,10 +81,13 @@ pub(crate) async fn finish_hard_compact(
         live_prefix,
         auth_tail,
         new_covered_until,
+        existing_pruned_until,
         new_pruned_until,
+        prior_frozen_fold_min_bytes,
         frozen_fold_min_bytes,
         orig_bytes,
         tokens_before,
+        orig_heuristic_tokens,
         overhead_tokens,
         hard_tokens,
         compaction_level,
@@ -119,8 +125,9 @@ pub(crate) async fn finish_hard_compact(
                 .await
             {
                 Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage, false),
+                Ok(out) => (deterministic_prefix_digest(prefix), out.usage, true),
                 Err(e) if e.kind == crate::error::ContextErrorKind::Cancelled => return Err(e),
-                _ => (deterministic_prefix_digest(prefix), None, true),
+                Err(e) => (deterministic_prefix_digest(prefix), e.usage, true),
             }
         }
         None => (deterministic_prefix_digest(prefix), None, false),
@@ -145,7 +152,8 @@ pub(crate) async fn finish_hard_compact(
     let (mut cp_bytes, mut cp_tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
 
     // Strict shrink guard: on real-sized prefixes, never commit a summary checkpoint that is as
-    // large as (or larger than) the prefix it replaces; fall back to deterministic digest if smaller.
+    // large as (or larger than) the prefix it replaces; first try deterministic digest fallback,
+    // then re-check strict shrinkage so repeated compactions can never grow prompt tokens.
     if prefix_tokens >= STRICT_SHRINK_MIN_PREFIX_TOKENS && cp_tokens >= prefix_tokens {
         let fallback_with_files =
             append_file_tracking_sections(&deterministic_prefix_digest(prefix), &file_ops);
@@ -163,6 +171,44 @@ pub(crate) async fn finish_hard_compact(
             cp_tokens = cand_tokens;
             summarizer_degraded = true;
         }
+    }
+    let failed_strict_shrink =
+        prefix_tokens >= STRICT_SHRINK_MIN_PREFIX_TOKENS && cp_tokens >= prefix_tokens;
+    if failed_strict_shrink && (compaction_level == 0 || env.preserve_checkpoint) {
+        // Reconstruct the exact untouched Stage-0 projection so neither tokens nor KV cache
+        // regress, while still returning `summarizer_usage` so all billed spend is accounted for.
+        let untouched_fold_count = existing_pruned_until
+            .saturating_sub(new_covered_until)
+            .min(auth_tail.len());
+        let untouched_preview = effective_prune_preview_bytes(prior_frozen_fold_min_bytes, 0);
+        let mut untouched = live_prefix;
+        untouched.reserve(auth_tail.len());
+        for (idx, msg) in auth_tail.into_iter().enumerate() {
+            if idx < untouched_fold_count {
+                untouched.push(clone_with_fold(
+                    &msg,
+                    prior_frozen_fold_min_bytes,
+                    untouched_preview,
+                    env.emit_artifact_pointers,
+                ));
+            } else {
+                untouched.push(msg);
+            }
+        }
+        return Ok((
+            untouched,
+            None,
+            CompactionDecision {
+                stage: CompactionStage::None,
+                cut_at: None,
+                tokens_before,
+                tokens_after: tokens_before,
+                heuristic_tokens_after: orig_heuristic_tokens,
+                compaction_level,
+                summarizer_degraded: true,
+            },
+            summarizer_usage,
+        ));
     }
 
     let fold_count = effective_pruned_until
@@ -230,7 +276,10 @@ pub(crate) async fn finish_hard_compact(
     }
     let mut stage = CompactionStage::HardCompact;
     let mut cut_at = Some(new_covered_until);
-    if compaction_level >= 1 && !env.preserve_checkpoint && compacted_bytes >= orig_bytes {
+    if compaction_level >= 1
+        && !env.preserve_checkpoint
+        && (compacted_bytes >= orig_bytes || failed_strict_shrink)
+    {
         persist_cp = None;
         let mut step_budget = initial_overflow_step_budget(compaction_level);
         loop {

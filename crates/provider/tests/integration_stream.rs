@@ -236,7 +236,7 @@ async fn openai_responses_stream_captures_encrypted_content_and_tools() {
     assert_eq!(msg.usage.cache_read, 20);
     assert!(matches!(
         &msg.content[0],
-        ContentBlock::Thinking { thinking, signature: Some(s), item_id: Some(id) }
+        ContentBlock::Thinking { thinking, signature: Some(s), item_id: Some(id), .. }
             if thinking == "plan" && s == "ENC_BLOB" && id == "rs_99"
     ));
     assert!(matches!(

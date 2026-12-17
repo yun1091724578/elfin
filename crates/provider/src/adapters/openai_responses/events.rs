@@ -506,6 +506,7 @@ fn finalize_non_message_output_item_done(
             thinking,
             signature,
             item_id,
+            is_summary,
         }) = dec.message.content.get_mut(idx)
         {
             if let Some(enc) = item
@@ -524,7 +525,8 @@ fn finalize_non_message_output_item_done(
             }
             if thinking.is_empty() {
                 let mut fallback_text = String::new();
-                for field in ["content", "summary"] {
+                let mut fallback_is_summary = false;
+                for (field, field_is_summary) in [("content", false), ("summary", true)] {
                     if let Some(parts) = item.get(field).and_then(Value::as_array) {
                         for part in parts {
                             if let Some(t) = part
@@ -539,11 +541,13 @@ fn finalize_non_message_output_item_done(
                             }
                         }
                         if !fallback_text.is_empty() {
+                            fallback_is_summary = field_is_summary;
                             break;
                         }
                     }
                 }
                 if !fallback_text.is_empty() {
+                    *is_summary = fallback_is_summary;
                     thinking.push_str(&fallback_text);
                     if !dec.started_slots.get(&idx).copied().unwrap_or(false) {
                         dec.started_slots.insert(idx, true);

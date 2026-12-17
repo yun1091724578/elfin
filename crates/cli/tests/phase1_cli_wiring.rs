@@ -1031,6 +1031,7 @@ async fn third_party_openai_relay_preserves_model_compat_and_cli_aligns_tool_tim
                         thinking: "designing fix".to_string(),
                         signature: None,
                         item_id: None,
+                        is_summary: false,
                     },
                     elfin_ir::ContentBlock::ToolCall {
                         id: "c1".to_string(),

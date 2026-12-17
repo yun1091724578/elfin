@@ -237,6 +237,7 @@ mod tests {
                     thinking: "secret".into(),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 }],
                 api: Api::OpenAiResponses,
                 provider: "p".into(),

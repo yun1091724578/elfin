@@ -9,7 +9,7 @@ use elfin_ir::{
     context_request_fingerprint, messages_prefix_fingerprint, opaque_session_cache_key, Api,
     AssistantMessage, CacheRetention, CompactionCheckpoint, CompactionStage, ContentBlock,
     ContextWireProfile, ImageContent, Message, ProviderCallRequest, ReasoningEffort, StopReason,
-    ToolDefinition, ToolResultMessage, Usage, UsageCheckpoint, UserContent,
+    ToolDefinition, ToolResultMessage, Usage, UsageCheckpoint, UsageCost, UserContent,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -996,6 +996,7 @@ async fn cache_safe_fork_preserves_unpruned_live_prefix_wire_profile_and_recover
                     thinking: "secret reasoning".to_string(),
                     signature: Some("sig-1".to_string()),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "checked".to_string(),
@@ -1274,5 +1275,521 @@ async fn hard_compact_overflow_preserves_128b_tail_fold_threshold() {
         t1_text.starts_with("[pruned old tool_result for `read_file`"),
         "overflow tail prune must use 128B threshold instead of 8 KiB, got: {}",
         &t1_text[..t1_text.len().min(120)]
+    );
+}
+
+#[tokio::test]
+async fn summarizer_double_failure_refusal_and_cache_retention_none_regressions() {
+    struct SeqProvider {
+        captured: Arc<Mutex<Vec<ProviderCallRequest>>>,
+        replies: Arc<Mutex<VecDeque<AssistantMessage>>>,
+    }
+    impl ExternService for SeqProvider {
+        fn service(&self) -> &str {
+            "provider"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["complete".to_string()]
+        }
+        fn call(
+            &self,
+            _call_ctx: CallContext,
+            _method: String,
+            args: Config,
+        ) -> BoxFuture<corin::core::Result<Config>> {
+            let req: ProviderCallRequest = serde_json::from_value(args).expect("decode");
+            self.captured.lock().expect("lock").push(req);
+            let reply = self
+                .replies
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("reply");
+            Box::pin(async move { Ok(serde_json::to_value(reply).expect("encode")) })
+        }
+    }
+    struct SeqPlugin(Arc<SeqProvider>);
+    impl Plugin for SeqPlugin {
+        fn name(&self) -> &str {
+            "seq-provider"
+        }
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+            let svc = Arc::clone(&self.0);
+            Box::pin(async move {
+                ctx.provide(
+                    "provider@1",
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let billed_reply =
+        |content: Vec<ContentBlock>, stop_reason: StopReason, input: u64, output: u64, usd: f64| {
+            AssistantMessage {
+                content,
+                api: Api::OpenAiCompletions,
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                usage: Usage {
+                    input,
+                    output,
+                    total_tokens: input + output,
+                    cost: Some(UsageCost {
+                        input: usd * 0.5,
+                        output: usd * 0.5,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                        total: usd,
+                    }),
+                    ..Usage::default()
+                },
+                stop_reason,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            }
+        };
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        // Case 1 (P1-1 + P1-3): Cache-Safe Length ($0.25, 1200 tok) + Standalone Length ($0.25, 1200 tok)
+        billed_reply(
+            vec![ContentBlock::Text {
+                text: "cut off 1".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            StopReason::Length,
+            1_000,
+            200,
+            0.25,
+        ),
+        billed_reply(
+            vec![ContentBlock::Text {
+                text: "cut off 2".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            StopReason::Length,
+            1_000,
+            200,
+            0.25,
+        ),
+        // Case 2 (P1-2 + P1-3): Cache-Safe Refusal + Standalone ContentFilter -> both rejected!
+        billed_reply(
+            vec![ContentBlock::Text {
+                text: "I cannot help with this.".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            StopReason::Refusal,
+            600,
+            50,
+            0.10,
+        ),
+        billed_reply(
+            vec![ContentBlock::Text {
+                text: "Filtered refusal.".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            StopReason::ContentFilter,
+            400,
+            40,
+            0.05,
+        ),
+        // Case 3 (P1-2): StopReason::Stop with `is_refusal: true` block -> rejected!
+        billed_reply(
+            vec![ContentBlock::Text {
+                text: "Sorry, policy refusal.".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: true,
+            }],
+            StopReason::Stop,
+            300,
+            30,
+            0.03,
+        ),
+        billed_reply(
+            vec![ContentBlock::Text {
+                text: "Valid fallback summary".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            StopReason::Stop,
+            200,
+            20,
+            0.02,
+        ),
+    ])));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(SeqPlugin(Arc::new(SeqProvider {
+            captured: Arc::clone(&captured),
+            replies,
+        }))),
+        Config::Null,
+    )
+    .await
+    .expect("mount");
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 200,
+        hard_compact_tokens: 400,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 8_192,
+        max_overflow_retries: 2,
+    })
+    .with_summarizer(Arc::new(ProviderContextSummarizer::new(None)));
+    let cancel = CancelToken::new();
+    let msgs = vec![
+        Message::user_text("goal ".repeat(250)),
+        Message::user_text("step ".repeat(250)),
+        Message::user_text("tail 1"),
+        Message::user_text("tail 2"),
+    ];
+
+    // Case 1: Both Cache-Safe and Standalone truncated with CacheRetention::None.
+    // Must degrade cleanly, preserve FULL cumulative usage (2400 tokens, $0.50), and keep
+    // CacheRetention::None + cache_key == None on BOTH requests!
+    let no_cache_profile = ContextWireProfile {
+        cache_retention: CacheRetention::None,
+        ..ContextWireProfile::default()
+    };
+    let res1 = policy
+        .prepare_context(ContextView {
+            session_id: "raw-secret-sid-1",
+            run_id: "r1",
+            turn: 3,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("SYS"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: Some(&no_cache_profile),
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("case 1 degraded cleanly");
+    assert!(res1.decision.summarizer_degraded);
+    let usage1 = res1
+        .summarizer_usage
+        .expect("double-failure cumulative usage MUST NOT be lost");
+    assert_eq!(usage1.total_tokens, 2_400);
+    assert!((usage1.cost.expect("cost").total - 0.50).abs() < 1e-9);
+
+    // Case 2: Refusal + ContentFilter with CacheRetention::Long.
+    // Refusal text must NEVER be saved as a checkpoint, usage must be billed, and standalone
+    // fallback must preserve CacheRetention::Long with an opaque cache key (never raw session_id).
+    let long_cache_profile = ContextWireProfile {
+        cache_retention: CacheRetention::Long,
+        ..ContextWireProfile::default()
+    };
+    let res2 = policy
+        .prepare_context(ContextView {
+            session_id: "raw-secret-sid-2",
+            run_id: "r2",
+            turn: 3,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("SYS"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: Some(&long_cache_profile),
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("case 2 degraded cleanly");
+    assert!(res2.decision.summarizer_degraded);
+    let cp2 = res2
+        .new_checkpoint
+        .expect("deterministic fallback checkpoint");
+    assert!(!cp2.summary.contains("I cannot help with this."));
+    assert!(!cp2.summary.contains("Filtered refusal."));
+    let usage2 = res2.summarizer_usage.expect("refusal usage preserved");
+    assert_eq!(usage2.total_tokens, 1_090);
+
+    // Case 3: `StopReason::Stop` carrying `is_refusal: true` block is rejected -> falls back cleanly.
+    let res3 = policy
+        .prepare_context(ContextView {
+            session_id: "raw-secret-sid-3",
+            run_id: "r3",
+            turn: 3,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("SYS"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("case 3 fallback");
+    assert!(!res3.decision.summarizer_degraded);
+    let cp3 = res3.new_checkpoint.expect("cp3");
+    assert_eq!(cp3.summary, "Valid fallback summary");
+    assert_eq!(res3.summarizer_usage.expect("u3").total_tokens, 550);
+
+    {
+        let reqs = captured.lock().expect("lock");
+        assert_eq!(reqs.len(), 6);
+        // Case 1 (reqs 0 & 1): CacheRetention::None -> BOTH omit cache_key and keep None.
+        for r in &reqs[0..2] {
+            assert_eq!(r.options.cache_retention, CacheRetention::None);
+            assert_eq!(r.options.cache_key, None);
+        }
+        // Case 2 (reqs 2 & 3): CacheRetention::Long preserved on BOTH; standalone uses opaque key.
+        assert_eq!(reqs[2].options.cache_retention, CacheRetention::Long);
+        assert_eq!(reqs[3].options.cache_retention, CacheRetention::Long);
+        let opaque2 = opaque_session_cache_key("raw-secret-sid-2");
+        assert_eq!(reqs[2].options.cache_key.as_deref(), Some(opaque2.as_str()));
+        let expected_standalone2 = format!("compact:{opaque2}");
+        assert_eq!(
+            reqs[3].options.cache_key.as_deref(),
+            Some(expected_standalone2.as_str())
+        );
+        assert!(
+            !reqs[3]
+                .options
+                .cache_key
+                .as_deref()
+                .unwrap_or("")
+                .contains("raw-secret-sid-2"),
+            "standalone cache_key must never leak raw session_id"
+        );
+    }
+
+    app.close().await;
+}
+
+#[tokio::test]
+async fn custom_hard_compact_tokens_alone_honored_below_large_window_auto_trigger() {
+    // Regression for P2-1: setting ONLY `hard_compact_tokens = 180_000` on a 400K/64K window
+    // (auto_trigger = 316_000) MUST trigger compaction at 210_000 tokens instead of silently
+    // clamping `hard_tokens` back up to 316_000.
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        hard_compact_tokens: 180_000,
+        ..ContextPolicyConfig::default()
+    });
+    let app = App::new();
+    let cancel = CancelToken::new();
+
+    let mut msgs = vec![Message::user_text("solve issue")];
+    for idx in 0..8 {
+        let id = format!("c{idx}");
+        msgs.push(make_tool_asst_with_args(
+            &id,
+            "read_file",
+            json!({ "path": format!("src/f_{idx}.rs") }),
+        ));
+        msgs.push(make_tr(
+            &id,
+            "read_file",
+            format!("payload_{idx} ").repeat(6_000),
+        ));
+    }
+    let uc = UsageCheckpoint {
+        measured_prompt_tokens: 210_057,
+        heuristic_prompt_tokens: 0,
+        authoritative_len: msgs.len(),
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: context_request_fingerprint(Some("m"), Some("sys"), &[], false, false),
+        prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+    };
+    let res = policy
+        .prepare_context(ContextView {
+            session_id: "s-hard-only",
+            run_id: "r-hard-only",
+            turn: 10,
+            model_alias: Some("m"),
+            model_context_window: Some(400_000),
+            model_max_output_tokens: Some(64_000),
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: Some(&uc),
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("prepare");
+    assert_ne!(
+        res.decision.stage,
+        CompactionStage::None,
+        "explicit hard_compact_tokens=180k on 400k window must trigger compaction at 210k"
+    );
+    assert!(res.new_checkpoint.is_some());
+}
+
+#[tokio::test]
+async fn repeated_compaction_refuses_anti_shrinking_checkpoint_after_deterministic_fallback() {
+    // Regression for P2-2: if BOTH the LLM summary AND its deterministic fallback fail to shrink
+    // a >= 1024-token prefix (e.g. repeated compaction where prior summary + cumulative file list
+    // is already as compact as the digest), level-0 HardCompact MUST NOT commit a larger checkpoint
+    // and MUST still return billed summarizer_usage.
+    struct BloatedBilledSummarizer;
+    impl ContextSummarizer for BloatedBilledSummarizer {
+        fn summarize(&self, _req: SummarizeRequest<'_>) -> BoxFuture<ContextResult<String>> {
+            Box::pin(async { Ok("verbose ".repeat(2_000)) })
+        }
+        fn summarize_with_usage(
+            &self,
+            _req: SummarizeRequest<'_>,
+        ) -> BoxFuture<ContextResult<elfin_context::SummaryOutput>> {
+            Box::pin(async {
+                Ok(elfin_context::SummaryOutput {
+                    text: "verbose ".repeat(2_000),
+                    usage: Some(Usage {
+                        input: 1_500,
+                        output: 500,
+                        total_tokens: 2_000,
+                        ..Usage::default()
+                    }),
+                })
+            })
+        }
+    }
+
+    // Build an authoritative history where messages 0..64 are already covered by a compact prior
+    // checkpoint (~4.2 KiB, ~1_050 tokens) plus 64 read files, followed by 1 tiny turn (messages
+    // 64..65) and a large tail. Re-compacting prefix `[<context_summary>, tiny_turn]` cannot shrink
+    // below `prefix_tokens` because deterministic digest preserves the prior summary + 64 files.
+    let mut msgs = Vec::new();
+    for i in 0..48 {
+        let id = format!("f{i}");
+        msgs.push(make_tool_asst_with_args(
+            &id,
+            "read_file",
+            json!({ "path": format!("crates/very_long_module_name_segment_{i}/src/file_{i}.rs") }),
+        ));
+        msgs.push(make_tr(&id, "read_file", "ok".to_string()));
+    }
+    let covered_until = msgs.len(); // 96
+    msgs.push(Message::user_text("tiny step"));
+    msgs.push(Message::user_text("big tail ".repeat(600)));
+    msgs.push(Message::user_text("keep recent"));
+
+    // Prior summary body is 680 CJK chars (2,040 bytes <= 2,048B digest cap, 1,020 tokens),
+    // plus `"tiny step"` -> `prefix_tokens >= 1,024`. Re-compacting attaches all 48 deterministic
+    // `<read-files>` paths (~700 tokens) on top of the preserved 1,020-token body, so BOTH the
+    // bloated LLM summary AND the deterministic fallback exceed `prefix_tokens` and MUST be
+    // rejected by the post-fallback strict-shrink gate.
+    let prior_cp = CompactionCheckpoint {
+        covered_until,
+        pruned_until: covered_until,
+        summary: "摘".repeat(680),
+        created_at_ms: 100,
+        folded_min_bytes: None,
+    };
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 500,
+        hard_compact_tokens: 1_000,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 8_192,
+        max_overflow_retries: 2,
+    })
+    .with_summarizer(Arc::new(BloatedBilledSummarizer));
+    let app = App::new();
+    let cancel = CancelToken::new();
+
+    let res = policy
+        .prepare_context(ContextView {
+            session_id: "s-no-grow",
+            run_id: "r-no-grow",
+            turn: 20,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: Some(&prior_cp),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("prepare");
+
+    assert_eq!(
+        res.decision.stage,
+        CompactionStage::None,
+        "anti-shrinking checkpoint must be rejected after deterministic fallback"
+    );
+    assert!(res.new_checkpoint.is_none());
+    assert!(res.decision.summarizer_degraded);
+    assert!(
+        res.decision.tokens_after <= res.decision.tokens_before,
+        "tokens must never grow: before={} after={}",
+        res.decision.tokens_before,
+        res.decision.tokens_after
+    );
+    assert_eq!(
+        res.summarizer_usage
+            .expect("billed usage preserved")
+            .total_tokens,
+        2_000
     );
 }

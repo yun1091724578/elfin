@@ -238,17 +238,17 @@ pub(crate) fn effective_budgets(
         };
     }
 
-    let trigger_tokens = if cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS {
+    // Resolve explicit `hard_compact_tokens` first so setting ONLY a custom hard cap never gets
+    // overridden upward by an uncustomized `auto_trigger` (maintaining `1 <= trigger <= hard <= auto_trigger`).
+    let hard_tokens = if cfg.hard_compact_tokens == DEFAULT_HARD_COMPACT_TOKENS {
         auto_trigger
     } else {
-        cfg.soft_prune_tokens.min(auto_trigger).max(1)
+        cfg.hard_compact_tokens.min(auto_trigger).max(1)
     };
-    let hard_tokens = if cfg.hard_compact_tokens == DEFAULT_HARD_COMPACT_TOKENS {
-        auto_trigger.max(trigger_tokens)
+    let trigger_tokens = if cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS {
+        hard_tokens
     } else {
-        cfg.hard_compact_tokens
-            .min(auto_trigger)
-            .max(trigger_tokens)
+        cfg.soft_prune_tokens.min(hard_tokens).max(1)
     };
     let satisfied_tokens = if hard_tokens > trigger_tokens {
         hard_tokens

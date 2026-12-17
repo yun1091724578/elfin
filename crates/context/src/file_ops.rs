@@ -99,14 +99,19 @@ pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
     }
 }
 
-/// Strip any previously appended `<read-files>` / `<modified-files>` tags and attach the fresh
-/// deterministic file lists so post-compaction turns never lose exact workspace file paths.
-pub(crate) fn append_file_tracking_sections(summary: &str, ops: &TrackedFileOps) -> String {
-    let stripped = strip_tag_block(
+/// Strip any previously appended `<read-files>` / `<modified-files>` XML blocks.
+pub(crate) fn strip_file_tracking_tags(summary: &str) -> String {
+    strip_tag_block(
         &strip_tag_block(summary, "<read-files>", "</read-files>"),
         "<modified-files>",
         "</modified-files>",
-    );
+    )
+}
+
+/// Strip any previously appended `<read-files>` / `<modified-files>` tags and attach the fresh
+/// deterministic file lists so post-compaction turns never lose exact workspace file paths.
+pub(crate) fn append_file_tracking_sections(summary: &str, ops: &TrackedFileOps) -> String {
+    let stripped = strip_file_tracking_tags(summary);
     let base = stripped.trim_end();
     if ops.is_empty() {
         return base.to_string();

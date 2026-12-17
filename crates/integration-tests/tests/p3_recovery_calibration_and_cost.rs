@@ -274,6 +274,7 @@ async fn engine_recovers_from_cross_model_reasoning_signature_rejection() {
                 thinking: "secret".into(),
                 signature: Some("stale_enc_blob".into()),
                 item_id: None,
+                is_summary: false,
             },
             ContentBlock::Text {
                 text: "prior reply".into(),

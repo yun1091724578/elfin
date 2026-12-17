@@ -1,14 +1,15 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use corin::core::App;
+use elfin_provider::sse::SseEvent;
 use elfin_provider::{
     parse_retry_after, transform_messages, AnthropicAdapter, Api, ApiAdapter, AssistantMessage,
-    AssistantMessageEvent, CacheRetention, ContentBlock, Context, HttpRequest, HttpResponse,
-    HttpTransport, ImageContent, Message, Model, OpenAiCompletionsAdapter, OpenAiResponsesAdapter,
-    ProviderError, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig, ProviderService,
-    ReasoningEffort, ReqwestTransport, RetryConfig, SecretString, StopReason, StreamOptions,
-    TapeEntry, TapeRecorder, TapeReplayTransport, TimeoutConfig, ToolResultMessage, Usage,
-    UserContent, PROVIDER_SERVICE_KEY,
+    AssistantMessageEvent, CacheRetention, ContentBlock, Context, DecoderSink, HttpRequest,
+    HttpResponse, HttpTransport, ImageContent, Message, Model, OpenAiCompletionsAdapter,
+    OpenAiResponsesAdapter, ProviderError, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig,
+    ProviderService, ReasoningEffort, ReqwestTransport, RetryConfig, SecretString, StopReason,
+    StreamOptions, TapeEntry, TapeRecorder, TapeReplayTransport, TimeoutConfig, ToolResultMessage,
+    Usage, UserContent, PROVIDER_SERVICE_KEY,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -32,18 +33,21 @@ fn batch2_responses_stateless_reasoning_skips_missing_or_empty_ciphertext() {
                         thinking: "valid summary".into(),
                         signature: Some("enc_valid_blob".into()),
                         item_id: Some("rs_valid".into()),
+                        is_summary: false,
                     },
                     // Missing ciphertext -> MUST be skipped
                     ContentBlock::Thinking {
                         thinking: "orphan summary without ciphertext".into(),
                         signature: None,
                         item_id: Some("rs_no_enc".into()),
+                        is_summary: false,
                     },
                     // Empty ciphertext -> MUST be skipped
                     ContentBlock::Thinking {
                         thinking: "empty ciphertext summary".into(),
                         signature: Some(String::new()),
                         item_id: Some("rs_empty_enc".into()),
+                        is_summary: false,
                     },
                     ContentBlock::Text {
                         text: "calling tool".into(),
@@ -564,6 +568,7 @@ fn responses_order_phase_tool_images_and_non_reasoning_default() {
                         thinking: "plan".to_string(),
                         signature: Some("enc_1".to_string()),
                         item_id: Some("rs_1".to_string()),
+                        is_summary: false,
                     },
                     ContentBlock::ToolCall {
                         id: "fc_1".to_string(),
@@ -1145,6 +1150,7 @@ fn openai_completions_preserves_same_model_interleaved_reasoning_for_uncataloged
             thinking: thought.to_string(),
             signature: None,
             item_id: None,
+            is_summary: false,
         }];
         if let Some(cid) = call_id {
             content.push(ContentBlock::ToolCall {
@@ -1292,6 +1298,7 @@ fn openai_responses_replays_plaintext_reasoning_on_non_encrypted_servers_and_aut
             thinking: thought.to_string(),
             signature: sig.map(str::to_string),
             item_id: item_id.map(str::to_string),
+            is_summary: false,
         }];
         if let Some(cid) = call_id {
             content.push(ContentBlock::ToolCall {
@@ -1507,11 +1514,13 @@ fn openai_responses_replays_plaintext_reasoning_on_non_encrypted_servers_and_aut
                         thinking: "encrypted thought".into(),
                         signature: Some("enc_blob".into()),
                         item_id: Some("rs_enc".into()),
+                        is_summary: false,
                     },
                     ContentBlock::Thinking {
                         thinking: "orphan without ciphertext".into(),
                         signature: None,
                         item_id: Some("rs_orphan".into()),
+                        is_summary: false,
                     },
                     ContentBlock::ToolCall {
                         id: "c1".into(),
@@ -1671,4 +1680,199 @@ fn openai_responses_replays_plaintext_reasoning_on_non_encrypted_servers_and_aut
         Some("invalid_request_error"),
         "reasoning item requires encrypted_content when store is false"
     ));
+}
+
+#[test]
+fn responses_api_distinguishes_reasoning_summary_from_raw_reasoning_text_on_replay() {
+    let model = Model {
+        id: "open-reasoner".into(),
+        name: "open-reasoner".into(),
+        api: Api::OpenAiResponses,
+        provider: "open-gateway".into(),
+        base_url: "https://gateway.example.com/v1".into(),
+        reasoning: true,
+        context_window: 128_000,
+        max_tokens: 16_384,
+        cost: Default::default(),
+        headers: Default::default(),
+        compat: None,
+    };
+
+    // 1. Summary-only reasoning SSE (`reasoning_summary_text` with NO `encrypted_content`)
+    //    must decode with `is_summary: true` and MUST NOT be fabricated into `reasoning_text`
+    //    on the next request.
+    let mut dec_sum = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::with_max_content_blocks(64);
+    for (ev, data) in [
+        (
+            "response.output_item.added",
+            json!({ "output_index": 0, "item": { "type": "reasoning", "id": "rs_sum_1" } }),
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            json!({ "output_index": 0, "summary_index": 0, "delta": "high-level summary only" }),
+        ),
+        (
+            "response.output_item.done",
+            json!({ "output_index": 0, "item": { "type": "reasoning", "id": "rs_sum_1", "summary": [{ "type": "summary_text", "text": "high-level summary only" }] } }),
+        ),
+        (
+            "response.output_item.added",
+            json!({ "output_index": 1, "item": { "type": "function_call", "call_id": "c_sum", "name": "read_file", "arguments": "" } }),
+        ),
+        (
+            "response.function_call_arguments.done",
+            json!({ "output_index": 1, "arguments": "{\"path\":\"a.rs\"}" }),
+        ),
+        (
+            "response.output_item.done",
+            json!({ "output_index": 1, "item": { "type": "function_call", "call_id": "c_sum", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" } }),
+        ),
+        (
+            "response.completed",
+            json!({ "response": { "id": "resp_sum", "status": "completed", "usage": { "input_tokens": 10, "output_tokens": 5 } } }),
+        ),
+    ] {
+        dec_sum
+            .on_event(
+                &SseEvent {
+                    event: Some(ev.to_string()),
+                    data: data.to_string(),
+                    id: None,
+                },
+                &mut sink,
+            )
+            .unwrap();
+    }
+    let (asst_sum, _) = dec_sum.finish();
+    assert!(
+        matches!(
+            &asst_sum.content[0],
+            ContentBlock::Thinking {
+                thinking,
+                signature: None,
+                is_summary: true,
+                ..
+            } if thinking == "high-level summary only"
+        ),
+        "reasoning_summary_text must decode with is_summary=true: {:?}",
+        asst_sum.content
+    );
+    let sum_next_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("inspect"),
+            Message::Assistant(asst_sum),
+            Message::ToolResult(ToolResultMessage::new(
+                "c_sum",
+                "read_file",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let sum_built = OpenAiResponsesAdapter
+        .build_request(&model, &sum_next_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    assert!(
+        !sum_built.payload["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["type"] == "reasoning"),
+        "summary-only unsigned Thinking must NEVER be replayed as raw reasoning_text: {}",
+        sum_built.payload["input"]
+    );
+
+    // 2. Raw `reasoning_text` SSE decodes with `is_summary: false` and replays as `reasoning_text`.
+    let mut dec_raw = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink2 = DecoderSink::with_max_content_blocks(64);
+    for (ev, data) in [
+        (
+            "response.output_item.added",
+            json!({ "output_index": 0, "item": { "type": "reasoning", "id": "rs_raw_1" } }),
+        ),
+        (
+            "response.reasoning_text.delta",
+            json!({ "output_index": 0, "content_index": 0, "delta": "raw step-by-step cot" }),
+        ),
+        (
+            "response.output_item.done",
+            json!({ "output_index": 0, "item": { "type": "reasoning", "id": "rs_raw_1", "content": [{ "type": "reasoning_text", "text": "raw step-by-step cot" }] } }),
+        ),
+        (
+            "response.output_item.added",
+            json!({ "output_index": 1, "item": { "type": "function_call", "call_id": "c_raw", "name": "read_file", "arguments": "" } }),
+        ),
+        (
+            "response.function_call_arguments.done",
+            json!({ "output_index": 1, "arguments": "{\"path\":\"a.rs\"}" }),
+        ),
+        (
+            "response.output_item.done",
+            json!({ "output_index": 1, "item": { "type": "function_call", "call_id": "c_raw", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" } }),
+        ),
+        (
+            "response.completed",
+            json!({ "response": { "id": "resp_raw", "status": "completed", "usage": { "input_tokens": 10, "output_tokens": 5 } } }),
+        ),
+    ] {
+        dec_raw
+            .on_event(
+                &SseEvent {
+                    event: Some(ev.to_string()),
+                    data: data.to_string(),
+                    id: None,
+                },
+                &mut sink2,
+            )
+            .unwrap();
+    }
+    let (asst_raw, _) = dec_raw.finish();
+    assert!(
+        matches!(
+            &asst_raw.content[0],
+            ContentBlock::Thinking {
+                thinking,
+                signature: None,
+                is_summary: false,
+                ..
+            } if thinking == "raw step-by-step cot"
+        ),
+        "reasoning_text must decode with is_summary=false: {:?}",
+        asst_raw.content
+    );
+    let raw_next_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("inspect"),
+            Message::Assistant(asst_raw),
+            Message::ToolResult(ToolResultMessage::new(
+                "c_raw",
+                "read_file",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let raw_built = OpenAiResponsesAdapter
+        .build_request(&model, &raw_next_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    let raw_items: Vec<&serde_json::Value> = raw_built.payload["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "reasoning")
+        .collect();
+    assert_eq!(raw_items.len(), 1);
+    assert_eq!(
+        raw_items[0]["content"],
+        json!([{ "type": "reasoning_text", "text": "raw step-by-step cot" }])
+    );
 }

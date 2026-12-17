@@ -1,6 +1,7 @@
 //! Typed error taxonomy and Corin ABI error mapping for `elfin-context` (`context@1`).
 
 use corin::core::ErrorPayload;
+use elfin_ir::Usage;
 use thiserror::Error;
 
 pub const ERROR_CODE_CONFIG: &str = "context.config";
@@ -18,11 +19,15 @@ pub enum ContextErrorKind {
     Protocol,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Error)]
 #[error("{message}")]
 pub struct ContextError {
     pub kind: ContextErrorKind,
     pub message: String,
+    /// Optional cumulative upstream provider [`Usage`] already billed before this error occurred
+    /// (e.g. when Cache-Safe Fork and standalone summarization both failed validation), allowing
+    /// `hard_compact` and `engine@1` to account for all spent tokens/USD even on degradation.
+    pub usage: Option<Usage>,
 }
 
 impl ContextError {
@@ -30,6 +35,7 @@ impl ContextError {
         Self {
             kind: ContextErrorKind::Config,
             message: msg.into(),
+            usage: None,
         }
     }
 
@@ -37,6 +43,7 @@ impl ContextError {
         Self {
             kind: ContextErrorKind::Cancelled,
             message: msg.into(),
+            usage: None,
         }
     }
 
@@ -44,6 +51,7 @@ impl ContextError {
         Self {
             kind: ContextErrorKind::SummarizeFailed,
             message: msg.into(),
+            usage: None,
         }
     }
 
@@ -51,6 +59,7 @@ impl ContextError {
         Self {
             kind: ContextErrorKind::OverflowUnrecoverable,
             message: msg.into(),
+            usage: None,
         }
     }
 
@@ -58,7 +67,14 @@ impl ContextError {
         Self {
             kind: ContextErrorKind::Protocol,
             message: msg.into(),
+            usage: None,
         }
+    }
+
+    /// Attach cumulative upstream provider usage already billed before this error occurred.
+    pub fn with_usage(mut self, usage: Option<Usage>) -> Self {
+        self.usage = usage;
+        self
     }
 }
 

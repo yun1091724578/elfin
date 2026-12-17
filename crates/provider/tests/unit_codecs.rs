@@ -128,6 +128,7 @@ fn transform_messages_preserves_same_model_and_converts_cross_provider() {
                     thinking: "let me check".to_string(),
                     signature: Some("sig_abc".to_string()),
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::RedactedThinking {
                     data: "opaque_redacted".to_string(),
@@ -275,6 +276,7 @@ fn openai_responses_stateless_and_encrypted_content_encoding() {
                         thinking: "step 1".to_string(),
                         signature: Some("enc_blob_xyz".to_string()),
                         item_id: Some("rs_123".to_string()),
+                        is_summary: false,
                     },
                     ContentBlock::Text {
                         text: "42".to_string(),
@@ -563,6 +565,7 @@ fn r2_p3_anthropic_omits_whitespace_only_unsigned_thinking_fallback() {
                         thinking: "   \n\t  ".to_string(),
                         signature: None,
                         item_id: None,
+                        is_summary: false,
                     },
                     ContentBlock::Text {
                         text: "real answer".to_string(),
@@ -1385,6 +1388,7 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
                     thinking: "old tool thought".to_string(),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::ToolCall {
                     id: "c0".to_string(),
@@ -1407,6 +1411,7 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
                     thinking: "old final thought".to_string(),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::Text {
                     text: "turn 1 answer".to_string(),
@@ -1420,6 +1425,7 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
                 thinking: "orphan old thought".to_string(),
                 signature: None,
                 item_id: None,
+                is_summary: false,
             }]),
             // Current user turn with in-flight tool chain: reasoning_content MUST be preserved!
             Message::user_text("turn 2 question"),
@@ -1428,6 +1434,7 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
                     thinking: "active turn thought".to_string(),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::ToolCall {
                     id: "c1".to_string(),
@@ -1508,6 +1515,7 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
                     thinking: thought.to_string(),
                     signature: None,
                     item_id: None,
+                    is_summary: false,
                 },
                 ContentBlock::ToolCall {
                     id: call_id.to_string(),

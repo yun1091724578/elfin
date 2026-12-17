@@ -347,6 +347,7 @@ impl OpenAiResponsesDecoder {
                 thinking: String::new(),
                 signature: None,
                 item_id,
+                is_summary: false,
             });
             self.output_slots.insert(output_index, idx);
             idx
@@ -391,7 +392,13 @@ impl OpenAiResponsesDecoder {
             .get(&output_index)
             .copied()
             .is_some_and(|prev| prev != part_index);
-        if let Some(ContentBlock::Thinking { thinking, .. }) = self.message.content.get_mut(idx) {
+        if let Some(ContentBlock::Thinking {
+            thinking,
+            is_summary,
+            ..
+        }) = self.message.content.get_mut(idx)
+        {
+            *is_summary = !is_raw;
             let emit_delta = if switched_part && !thinking.is_empty() {
                 thinking.push_str("\n\n");
                 thinking.push_str(delta);
@@ -442,8 +449,13 @@ impl OpenAiResponsesDecoder {
                 Some(ContentBlock::Thinking { thinking, .. }) if thinking.is_empty()
             );
         if should_apply {
-            if let Some(ContentBlock::Thinking { thinking, .. }) = self.message.content.get_mut(idx)
+            if let Some(ContentBlock::Thinking {
+                thinking,
+                is_summary,
+                ..
+            }) = self.message.content.get_mut(idx)
             {
+                *is_summary = !is_raw;
                 let emit_delta = if !thinking.is_empty() {
                     thinking.push_str("\n\n");
                     thinking.push_str(full_text);

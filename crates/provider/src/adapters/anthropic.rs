@@ -658,6 +658,7 @@ impl SseDecoder for AnthropicDecoder {
                             thinking: initial.clone(),
                             signature: sig,
                             item_id: None,
+                            is_summary: false,
                         });
                         self.block_slots.insert(wire_index, idx);
                         sink.push(AssistantMessageEvent::ThinkingStart { content_index: idx });

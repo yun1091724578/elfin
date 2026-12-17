@@ -145,6 +145,7 @@ impl PartialAccumulator {
                 thinking: String::new(),
                 signature: None,
                 item_id: None,
+                is_summary: false,
             });
     }
 
@@ -159,6 +160,7 @@ impl PartialAccumulator {
                         thinking: delta.to_string(),
                         signature: None,
                         item_id: None,
+                        is_summary: false,
                     },
                 );
             }
@@ -173,6 +175,7 @@ impl PartialAccumulator {
                 thinking: content.to_string(),
                 signature: signature.cloned(),
                 item_id: None,
+                is_summary: false,
             },
         );
     }

@@ -134,6 +134,7 @@ async fn test_provider(label: &str, model: Model, api_key: String, with_tool: bo
                         thinking,
                         signature,
                         item_id,
+                        ..
                     } => {
                         let preview: String = thinking.chars().take(80).collect();
                         println!(

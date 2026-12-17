@@ -147,6 +147,7 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 thinking,
                                 signature,
                                 item_id,
+                                is_summary,
                             } => {
                                 if options.disable_reasoning {
                                     continue;
@@ -179,7 +180,8 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                     );
                                     last_msg_group = None;
                                     input_items.push(Value::Object(r_obj));
-                                } else if allow_plaintext_reasoning
+                                } else if !*is_summary
+                                    && allow_plaintext_reasoning
                                     && in_active_user_turn
                                     && same_responses_model
                                     && asst_has_tool_calls
