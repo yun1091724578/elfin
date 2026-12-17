@@ -1464,6 +1464,7 @@ async fn scenario4_recovery_persistence_strip_aware_checkpoint_and_midstream_ste
                 usage_checkpoint: Some(uc),
                 strip_images: true,
                 strip_reasoning: true,
+                live_wire_profile: None,
             })
             .await
             .expect("strip-aware prepare");

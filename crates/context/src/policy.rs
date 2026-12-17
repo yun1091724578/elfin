@@ -30,7 +30,7 @@ pub use crate::summarizer::{
 use corin::core::{BoxFuture, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
-    Message, ToolChoice, ToolDefinition, UsageCheckpoint, SESSION_SERVICE_KEY,
+    ContextWireProfile, Message, ToolChoice, ToolDefinition, UsageCheckpoint, SESSION_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -168,6 +168,7 @@ impl DefaultContextPolicy {
                                 summarizer_model: envelope.summarizer_model.as_deref(),
                                 live_system_prompt: envelope.system_prompt.as_deref(),
                                 live_tools: &envelope.tools,
+                                live_wire_profile: envelope.live_wire_profile.as_ref(),
                                 ctx: &ctx,
                                 cancel: &cancel,
                                 emit_artifact_pointers,
@@ -239,6 +240,7 @@ impl DefaultContextPolicy {
                 system_prompt: view.system_prompt.map(str::to_string),
                 tools: view.tools.to_vec(),
                 tool_choice: view.tool_choice.cloned(),
+                live_wire_profile: view.live_wire_profile.cloned(),
                 verbatim_messages,
                 preserve_checkpoint,
             },
@@ -302,6 +304,7 @@ impl DefaultContextPolicy {
                 system_prompt: req.system_prompt,
                 tools: req.tools,
                 tool_choice: req.tool_choice,
+                live_wire_profile: req.live_wire_profile,
                 verbatim_messages: req.messages,
                 preserve_checkpoint,
             },
@@ -391,6 +394,7 @@ struct ProjectionEnvelope {
     system_prompt: Option<String>,
     tools: Vec<ToolDefinition>,
     tool_choice: Option<ToolChoice>,
+    live_wire_profile: Option<ContextWireProfile>,
     verbatim_messages: Vec<Message>,
     preserve_checkpoint: bool,
 }
@@ -792,12 +796,28 @@ fn sync_project_stage0_and_1(
         } else {
             cut_idx
         };
+        // Reconstruct the exact unmutated Stage-0 prefix when Stage 1 folded `working` in-place
+        // before escalating to Stage 2 so Cache-Safe Fork sends byte-identical prefix messages to
+        // the preceding live turn (maximizing provider KV-cache hit rate and summary fidelity).
+        let live_prefix = if did_prune {
+            build_working_and_scan(
+                &authoritative_messages[..new_covered_until],
+                valid_summary_cp,
+                base_offset,
+                existing_pruned_until.min(new_covered_until),
+                frozen_fold_min_bytes,
+                emit_artifact_pointers,
+                estimate_opts,
+            )
+            .0
+        } else {
+            working[..cut_idx].to_vec()
+        };
         let auth_tail = authoritative_messages[new_covered_until..].to_vec();
         let file_ops = collect_file_ops(&authoritative_messages[..new_covered_until]);
         return SyncProjectionOutcome::NeedsHardCompact(Box::new(HardCompactPlan {
-            working,
+            live_prefix,
             auth_tail,
-            cut_idx,
             new_covered_until,
             new_pruned_until,
             frozen_fold_min_bytes: min_fold_bytes,

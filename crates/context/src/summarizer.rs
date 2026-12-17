@@ -9,7 +9,8 @@ use crate::estimate::SUMMARY_RENDER_MAX_BYTES;
 use crate::prune::render_messages_for_summary;
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
-    messages_prefix_fingerprint, AssistantMessage, ContentBlock, Context, Message, ModelRef,
+    messages_prefix_fingerprint, opaque_session_cache_key, sanitize_messages_for_recovery,
+    AssistantMessage, ContentBlock, Context, ContextWireProfile, Message, ModelRef,
     ProviderCallRequest, StopReason, ToolDefinition, Usage, WireStreamOptions,
 };
 
@@ -27,6 +28,13 @@ pub struct SummarizeRequest<'a> {
     pub live_tools: &'a [ToolDefinition],
     /// Compaction escalation level (`0` = normal pressure or `/compact`; `>= 1` = overflow recovery).
     pub compaction_level: u32,
+    /// Whether the active recovered session strips images on the wire.
+    pub strip_images: bool,
+    /// Whether the active recovered session strips reasoning blocks on the wire.
+    pub strip_reasoning: bool,
+    /// Optional non-secret live wire profile (reasoning effort, temperature, cache retention,
+    /// opaque cache key) so Cache-Safe Fork matches the active conversation's KV-cache envelope.
+    pub live_wire_profile: Option<&'a ContextWireProfile>,
     pub messages: &'a [Message],
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
@@ -192,7 +200,15 @@ impl ContextSummarizer for ProviderContextSummarizer {
         let req_model_reasoning = req.model_reasoning;
         let req_model_max_output_tokens = req.model_max_output_tokens.filter(|&cap| cap > 0);
         let trimmed_sid = req.session_id.trim();
-        let live_cache_key = (!trimmed_sid.is_empty()).then(|| trimmed_sid.to_string());
+        let live_wire_profile = req.live_wire_profile.cloned();
+        let live_cache_key = live_wire_profile
+            .as_ref()
+            .and_then(|p| p.cache_key.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!trimmed_sid.is_empty()).then(|| opaque_session_cache_key(trimmed_sid)));
+        let strip_reasoning = req.strip_reasoning;
         let standalone_cache_key = if !trimmed_sid.is_empty() {
             Some(format!("compact:{trimmed_sid}"))
         } else {
@@ -214,6 +230,7 @@ impl ContextSummarizer for ProviderContextSummarizer {
             && (req.live_system_prompt.is_some() || !req.live_tools.is_empty());
         let cache_safe_ctx = can_try_cache_safe.then(|| {
             let mut fork_msgs = req.messages.to_vec();
+            sanitize_messages_for_recovery(&mut fork_msgs, req.strip_images, req.strip_reasoning);
             fork_msgs.push(Message::user_text(format!(
                 "{summary_instruction}{CACHE_SAFE_NO_TOOL_GUARD}"
             )));
@@ -259,15 +276,38 @@ impl ContextSummarizer for ProviderContextSummarizer {
             let mut total_usage: Option<Usage> = None;
 
             // Primary path: Cache-Safe prefix-reusing fork over the live request's warm KV cache.
-            // Keeps `disable_reasoning: false` and the live `session_id` cache key so wire reasoning
-            // blocks and prompt-cache routing stay byte-aligned with the active conversation.
+            // Mirrors the active run's non-secret wire profile (`reasoning_effort`, `temperature`,
+            // `cache_retention`, opaque `cache_key`, and `strip_reasoning`) so wire reasoning blocks
+            // and prompt-cache routing stay byte-aligned across Anthropic, OpenAI, and DeepSeek.
             if let Some(fork_context) = cache_safe_ctx {
+                let profile = live_wire_profile.unwrap_or_default();
+                let (fork_reasoning_effort, fork_disable_reasoning) = if strip_reasoning {
+                    (None, true)
+                } else {
+                    (profile.reasoning_effort, profile.disable_reasoning)
+                };
+                let fork_max_tokens = if !fork_disable_reasoning
+                    && (effective_reasoning || fork_reasoning_effort.is_some())
+                {
+                    let desired_fork = max_summary_tokens
+                        .unwrap_or(DEFAULT_MAX_SUMMARY_TOKENS)
+                        .max(REASONING_MIN_SUMMARY_TOKENS);
+                    match effective_max_output.filter(|&cap| cap > 0) {
+                        Some(cap) => Some(desired_fork.min(cap)),
+                        None => Some(desired_fork),
+                    }
+                } else {
+                    max_tokens
+                };
                 let fork_req = ProviderCallRequest {
                     model: model.clone(),
                     context: fork_context,
                     options: WireStreamOptions {
-                        max_tokens,
-                        disable_reasoning: false,
+                        max_tokens: fork_max_tokens,
+                        temperature: profile.temperature,
+                        reasoning_effort: fork_reasoning_effort,
+                        disable_reasoning: fork_disable_reasoning,
+                        cache_retention: profile.cache_retention,
                         cache_key: live_cache_key.clone(),
                         ..WireStreamOptions::default()
                     },

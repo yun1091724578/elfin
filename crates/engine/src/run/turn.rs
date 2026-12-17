@@ -718,7 +718,20 @@ pub(crate) async fn run_one_turn(
                                     )
                                     .await;
                                 if prepared.decision.stage != CompactionStage::None {
-                                    let _ = state.cache_telemetry.note_prefix_rewrite(turn);
+                                    if let Some(rewrite_turns) =
+                                        state.cache_telemetry.note_prefix_rewrite(turn)
+                                    {
+                                        state
+                                            .sink
+                                            .emit(
+                                                AgentEvent::CompactionThrash {
+                                                    turn,
+                                                    rewrite_turns,
+                                                },
+                                                &state.budget,
+                                            )
+                                            .await;
+                                    }
                                     state
                                         .sink
                                         .emit(
@@ -761,6 +774,9 @@ pub(crate) async fn run_one_turn(
                     RecoveryDecision::StripImages { notice } => {
                         state.strip_images = true;
                         let _ = state.cache_telemetry.note_prefix_rewrite(turn);
+                        // Invalidate pre-strip heuristic so UsageCheckpoint never pairs a stripped
+                        // prompt measurement with an unstripped heuristic estimate.
+                        sent_heuristic_tokens = 0;
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.cached_request_fingerprint = None;
@@ -785,6 +801,9 @@ pub(crate) async fn run_one_turn(
                     RecoveryDecision::StripReasoning => {
                         state.strip_reasoning = true;
                         let _ = state.cache_telemetry.note_prefix_rewrite(turn);
+                        // Invalidate pre-strip heuristic so UsageCheckpoint never pairs a stripped
+                        // prompt measurement with an unstripped heuristic estimate.
+                        sent_heuristic_tokens = 0;
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.cached_request_fingerprint = None;

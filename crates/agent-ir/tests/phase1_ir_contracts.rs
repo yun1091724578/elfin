@@ -77,6 +77,7 @@ fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
         usage_checkpoint: None,
         strip_images: true,
         strip_reasoning: true,
+        live_wire_profile: None,
     };
     let json = serde_json::to_string(&full).expect("serialize");
     assert!(json.contains("\"strip_images\":true"), "{json}");

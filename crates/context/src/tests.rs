@@ -69,6 +69,7 @@ fn base_view<'a>(
         usage_checkpoint: None,
         strip_images: false,
         strip_reasoning: false,
+        live_wire_profile: None,
         ctx,
         cancel,
     }
@@ -685,6 +686,9 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
             live_system_prompt: None,
             live_tools: &[],
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,

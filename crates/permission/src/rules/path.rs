@@ -6,7 +6,10 @@
 
 pub use elfin_ir::{normalize_lexical_path as normalize_path_for_match, wildcard_match};
 
-pub(crate) use elfin_ir::is_absolute_or_home_like_path as is_absolute_like_path;
+pub(crate) use elfin_ir::{
+    extract_apply_patch_bodies, extract_apply_patch_header_paths,
+    is_absolute_or_home_like_path as is_absolute_like_path,
+};
 use elfin_ir::{SensitivePathMatchKind, SensitivePathPolicy};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -242,19 +245,6 @@ pub fn extract_target_path(args: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Extract all candidate `apply_patch` body strings (`patch` and its serde alias `input`).
-/// Inspecting BOTH keys prevents parser-differential bypasses of Hard Deny and `path_glob` rules
-/// while matching `ApplyPatchArgs` (`#[serde(alias = "input")] patch: String`) in `elfin-tools`.
-pub(crate) fn extract_apply_patch_bodies(args: &Value) -> Vec<&str> {
-    let mut out = Vec::new();
-    for key in ["patch", "input"] {
-        if let Some(body) = args.get(key).and_then(Value::as_str) {
-            out.push(body);
-        }
-    }
-    out
-}
-
 /// Extract raw (pre-normalization) candidate target paths from tool JSON arguments so boundary
 /// checks can reject absolute, home-tilde, drive-relative, and verbatim/UNC paths before lexical
 /// normalization strips prefixes.
@@ -270,20 +260,9 @@ pub(crate) fn extract_raw_target_paths(tool_name: &str, args: &Value) -> Vec<Str
     }
     if tool_name == "apply_patch" {
         for patch in extract_apply_patch_bodies(args) {
-            // Normalize CRLF and bare CR to LF to match `elfin-tools`'s `normalize_lf` parser
-            // so a bare `\r` cannot create a parser-differential bypass of Hard Deny / path_glob.
-            let norm_patch = patch.replace("\r\n", "\n").replace('\r', "\n");
-            for line in norm_patch.split('\n') {
-                let raw = line
-                    .strip_prefix("*** Add File:")
-                    .or_else(|| line.strip_prefix("*** Update File:"))
-                    .or_else(|| line.strip_prefix("*** Delete File:"))
-                    .or_else(|| line.strip_prefix("*** Move to:"));
-                if let Some(p) = raw {
-                    let trimmed = p.trim();
-                    if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
-                        out.push(trimmed.to_string());
-                    }
+            for target in extract_apply_patch_header_paths(patch) {
+                if !out.iter().any(|s| s == &target) {
+                    out.push(target);
                 }
             }
         }

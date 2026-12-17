@@ -155,6 +155,7 @@ fn bench_context_view<'a>(
         usage_checkpoint: None,
         strip_images: false,
         strip_reasoning: false,
+        live_wire_profile: None,
         ctx: runtime.0,
         cancel: runtime.1,
     }

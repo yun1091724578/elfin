@@ -667,6 +667,57 @@ async fn p1_apply_patch_accepts_input_alias() {
 }
 
 #[tokio::test]
+async fn p1_apply_patch_input_alias_triggers_project_instructions_preflight() {
+    let ws = TempWorkspace::new("apply_patch_input_instructions");
+    let sub = ws.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("AGENTS.md"), "RULE: always check invariants\n").unwrap();
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_write: true,
+        project_instructions: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    // Calling `apply_patch` via the serde alias `input` MUST still trigger the project-instructions
+    // preflight gate (`ContextRequired` / `[TOOL_NOT_STARTED]`), never bypassing `AGENTS.md`.
+    let res = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: Some(elfin_ir::ToolExecutionScope::default()),
+                tool_call_id: "ap_instr".into(),
+                name: "apply_patch".into(),
+                arguments: json!({
+                    "input": "*** Begin Patch\n*** Add File: sub/blocked.txt\n+should wait\n*** End Patch\n"
+                }),
+                timeout_ms: None,
+                session_id: Some("s-instr".into()),
+                run_id: Some("r-instr".into()),
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(res.is_error, "expected preflight block: {}", text_of(&res));
+    assert!(
+        text_of(&res).contains("[TOOL_NOT_STARTED]"),
+        "expected [TOOL_NOT_STARTED], got: {}",
+        text_of(&res)
+    );
+    assert!(
+        res.context_blocks
+            .iter()
+            .any(|b| b.contains("always check invariants")),
+        "expected sub/AGENTS.md in context_blocks: {:?}",
+        res.context_blocks
+    );
+    assert!(
+        !sub.join("blocked.txt").exists(),
+        "file must not be written before project instructions are delivered"
+    );
+}
+
+#[tokio::test]
 async fn p1_ambiguous_match_reports_line_numbers_in_both_apply_patch_and_edit_file() {
     let ws = TempWorkspace::new("ambiguous_line_diag");
     let sample = "def first():\n    return None\n\ndef second():\n    return None\n";

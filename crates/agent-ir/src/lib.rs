@@ -38,8 +38,9 @@ pub use catalog::{
 };
 pub use context::{
     compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,
-    CompactionDecision, CompactionStage, ContextEstimateRequest, ContextEstimateResponse,
-    ContextOverflowRequest, ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse,
+    opaque_session_cache_key, sanitize_messages_for_recovery, CompactionDecision, CompactionStage,
+    ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
+    ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse, ContextWireProfile,
     PromptCacheMissCause, UsageCheckpoint, CONTEXT_SERVICE_KEY,
 };
 pub use engine::{
@@ -65,10 +66,11 @@ pub use net::{
     is_valid_hostname_label, normalize_allow_domain,
 };
 pub use path_policy::{
-    has_ntfs_ads_colon, is_absolute_or_home_like_path, is_windows_reserved_device_name,
-    normalize_lexical_path, path_glob_match, wildcard_match, SensitivePathMatch,
-    SensitivePathMatchKind, SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS,
-    HOME_SECRET_FILES, HOME_SECRET_SUBDIRS, SAFE_ENV_TEMPLATE_FILENAMES,
+    extract_apply_patch_bodies, extract_apply_patch_header_paths, has_ntfs_ads_colon,
+    is_absolute_or_home_like_path, is_windows_reserved_device_name, normalize_lexical_path,
+    path_glob_match, wildcard_match, SensitivePathMatch, SensitivePathMatchKind,
+    SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS, HOME_SECRET_FILES, HOME_SECRET_SUBDIRS,
+    SAFE_ENV_TEMPLATE_FILENAMES,
 };
 pub use permission::{
     AccessProfile, ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,

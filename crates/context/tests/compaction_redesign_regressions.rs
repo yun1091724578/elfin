@@ -6,8 +6,9 @@ use elfin_context::{
     DefaultContextPolicy, ProviderContextSummarizer, SummarizeRequest,
 };
 use elfin_ir::{
-    context_request_fingerprint, messages_prefix_fingerprint, Api, AssistantMessage,
-    CompactionCheckpoint, CompactionStage, ContentBlock, Message, ProviderCallRequest, StopReason,
+    context_request_fingerprint, messages_prefix_fingerprint, opaque_session_cache_key, Api,
+    AssistantMessage, CacheRetention, CompactionCheckpoint, CompactionStage, ContentBlock,
+    ContextWireProfile, ImageContent, Message, ProviderCallRequest, ReasoningEffort, StopReason,
     ToolDefinition, ToolResultMessage, Usage, UsageCheckpoint, UserContent,
 };
 use serde_json::json;
@@ -114,6 +115,7 @@ async fn large_window_400k_stays_verbatim_past_160k_and_240k_and_triggers_above_
                 usage_checkpoint: Some(&uc),
                 strip_images: false,
                 strip_reasoning: false,
+                live_wire_profile: None,
                 ctx: &app.root,
                 cancel: &cancel,
             })
@@ -158,6 +160,7 @@ async fn large_window_400k_stays_verbatim_past_160k_and_240k_and_triggers_above_
             usage_checkpoint: Some(&uc_high),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -244,6 +247,7 @@ async fn gentle_pruning_preserves_under_8kib_keeps_generous_preview_and_protects
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -448,6 +452,9 @@ async fn cache_safe_prefix_reusing_summarizer_preserves_cache_key_and_falls_back
             live_system_prompt: Some("LIVE_SYSTEM_PROMPT"),
             live_tools: &live_tools,
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &prefix,
             ctx: &app.root,
             cancel: &cancel,
@@ -468,6 +475,9 @@ async fn cache_safe_prefix_reusing_summarizer_preserves_cache_key_and_falls_back
             live_system_prompt: Some("LIVE_SYSTEM_PROMPT"),
             live_tools: &live_tools,
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &prefix,
             ctx: &app.root,
             cancel: &cancel,
@@ -491,6 +501,9 @@ async fn cache_safe_prefix_reusing_summarizer_preserves_cache_key_and_falls_back
             live_system_prompt: Some("LIVE_SYSTEM_PROMPT"),
             live_tools: &live_tools,
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &prefix,
             ctx: &app.root,
             cancel: &cancel,
@@ -513,7 +526,10 @@ async fn cache_safe_prefix_reusing_summarizer_preserves_cache_key_and_falls_back
         );
         assert_eq!(reqs[0].context.tools.len(), 1);
         assert_eq!(reqs[0].context.messages.len(), prefix.len() + 1);
-        assert_eq!(reqs[0].options.cache_key.as_deref(), Some("s-cache-safe"));
+        assert_eq!(
+            reqs[0].options.cache_key.as_deref(),
+            Some(opaque_session_cache_key("s-cache-safe").as_str())
+        );
         assert!(!reqs[0].options.disable_reasoning);
 
         // Verify req[2] (Case B standalone fallback): empty tools, 1 rendered message, disable_reasoning == true.
@@ -596,6 +612,7 @@ async fn hard_compact_enforces_strict_shrink_gate_and_tracks_deterministic_file_
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -654,6 +671,7 @@ async fn hard_compact_enforces_strict_shrink_gate_and_tracks_deterministic_file_
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -717,6 +735,7 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -757,6 +776,7 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
             usage_checkpoint: Some(&uc_drift),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -792,10 +812,467 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
             usage_checkpoint: Some(&uc_mismatch),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
         .await
         .expect("unscaled");
     assert_eq!(unscaled.decision.tokens_before, raw_tokens);
+}
+
+#[tokio::test]
+async fn cache_safe_fork_preserves_unpruned_live_prefix_wire_profile_and_recovery_strip() {
+    // Part A (P0-1a): When Stage 1 MicroPrune folds old outputs in `working` yet still escalates
+    // to Stage 2 HardCompact, the summarizer MUST receive the unmutated Stage-0 live prefix (so
+    // Cache-Safe Fork aligns byte-for-byte with Turn N-1's warm KV cache and summarizes full text).
+    let seen_prefix: Arc<Mutex<Option<Vec<Message>>>> = Arc::new(Mutex::new(None));
+    struct PrefixCapturingSummarizer(Arc<Mutex<Option<Vec<Message>>>>);
+    impl ContextSummarizer for PrefixCapturingSummarizer {
+        fn summarize(&self, req: SummarizeRequest<'_>) -> BoxFuture<ContextResult<String>> {
+            *self.0.lock().expect("lock") = Some(req.messages.to_vec());
+            Box::pin(async { Ok("## Goal\nClean summary".to_string()) })
+        }
+    }
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 400,
+        hard_compact_tokens: 800,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 256,
+        max_overflow_retries: 2,
+    })
+    .with_summarizer(Arc::new(PrefixCapturingSummarizer(Arc::clone(
+        &seen_prefix,
+    ))));
+    let app = App::new();
+    let cancel = CancelToken::new();
+    // Old huge read_file (foldable by Stage 1) + giant recent non-prunable tail so Stage 1 runs
+    // and folds index 2 in `working`, yet STILL exceeds hard_compact_tokens and escalates to Stage 2.
+    let msgs = vec![
+        Message::user_text("solve bug"),
+        make_tool_asst_with_args("c1", "read_file", json!({ "path": "src/a.rs" })),
+        make_tr(
+            "c1",
+            "read_file",
+            format!("ORIGINAL_UNPRUNED_SENTINEL {}", "x".repeat(4_000)),
+        ),
+        make_tool_asst_with_args("c2", "read_file", json!({ "path": "src/b.rs" })),
+        make_tr("c2", "read_file", "Y".repeat(6_000)),
+        Message::user_text("keep recent"),
+    ];
+    let res = policy
+        .prepare_context(ContextView {
+            session_id: "s-unpruned",
+            run_id: "r-unpruned",
+            turn: 3,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("stage 2 escalation");
+    assert_eq!(res.decision.stage, CompactionStage::HardCompact);
+    let captured_prefix = seen_prefix
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("summarizer called");
+    let tr_body = first_tr_text(&captured_prefix[2]);
+    assert!(
+        tr_body.contains("ORIGINAL_UNPRUNED_SENTINEL")
+            && !tr_body.starts_with("[pruned old tool_result"),
+        "Cache-Safe Fork must receive unmutated Stage-0 live prefix, got: {}",
+        &tr_body[..tr_body.len().min(120)]
+    );
+
+    // Part B & C (P0-1b + P0-1c): Live wire profile (`reasoning_effort`, `temperature`,
+    // `cache_retention`, `cache_key`) AND recovery strips (`strip_images`, `strip_reasoning`)
+    // propagate faithfully onto the Cache-Safe Fork provider request.
+    struct CaptureProvider(Arc<Mutex<Vec<ProviderCallRequest>>>);
+    impl ExternService for CaptureProvider {
+        fn service(&self) -> &str {
+            "provider"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["complete".to_string()]
+        }
+        fn call(
+            &self,
+            _call_ctx: CallContext,
+            _method: String,
+            args: Config,
+        ) -> BoxFuture<corin::core::Result<Config>> {
+            let req: ProviderCallRequest = serde_json::from_value(args).expect("decode");
+            self.0.lock().expect("lock").push(req);
+            let msg = AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "## Goal\nOK".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                }],
+                api: Api::AnthropicMessages,
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            };
+            Box::pin(async move { Ok(serde_json::to_value(msg).expect("encode")) })
+        }
+    }
+    struct CapturePlugin(Arc<CaptureProvider>);
+    impl Plugin for CapturePlugin {
+        fn name(&self) -> &str {
+            "capture-provider"
+        }
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+            let svc = Arc::clone(&self.0);
+            Box::pin(async move {
+                ctx.provide(
+                    "provider@1",
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let captured_reqs = Arc::new(Mutex::new(Vec::new()));
+    let app2 = App::new();
+    app2.plugin(
+        Arc::new(CapturePlugin(Arc::new(CaptureProvider(Arc::clone(
+            &captured_reqs,
+        ))))),
+        Config::Null,
+    )
+    .await
+    .expect("mount");
+    let summarizer = ProviderContextSummarizer::new(None);
+    let profile = ContextWireProfile {
+        reasoning_effort: Some(ReasoningEffort::High),
+        disable_reasoning: false,
+        temperature: Some(0.25),
+        cache_retention: CacheRetention::Long,
+        cache_key: Some("elfin-pinned-live-key".to_string()),
+    };
+    let media_prefix = vec![
+        Message::User {
+            content: vec![
+                UserContent::text("inspect screenshot"),
+                UserContent::Image(ImageContent {
+                    mime_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                    is_url: false,
+                }),
+            ],
+            timestamp: 1,
+            synthetic: false,
+        },
+        Message::Assistant(AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "secret reasoning".to_string(),
+                    signature: Some("sig-1".to_string()),
+                    item_id: None,
+                },
+                ContentBlock::Text {
+                    text: "checked".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                },
+            ],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 2,
+        }),
+    ];
+
+    // Part B: non-stripped session forwards full live wire profile (matching Anthropic thinking).
+    summarizer
+        .summarize_with_usage(SummarizeRequest {
+            session_id: "s-prof",
+            run_id: "r1",
+            model_alias: Some("claude-sonnet-4-6"),
+            model_max_output_tokens: Some(64_000),
+            model_reasoning: false,
+            summarizer_model: None,
+            live_system_prompt: Some("SYS"),
+            live_tools: &[],
+            compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: Some(&profile),
+            messages: &media_prefix,
+            ctx: &app2.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("part B");
+
+    // Part C: stripped session sanitizes images + thinking blocks and disables reasoning on wire.
+    summarizer
+        .summarize_with_usage(SummarizeRequest {
+            session_id: "s-prof",
+            run_id: "r2",
+            model_alias: Some("claude-sonnet-4-6"),
+            model_max_output_tokens: Some(64_000),
+            model_reasoning: true,
+            summarizer_model: None,
+            live_system_prompt: Some("SYS"),
+            live_tools: &[],
+            compaction_level: 0,
+            strip_images: true,
+            strip_reasoning: true,
+            live_wire_profile: Some(&profile),
+            messages: &media_prefix,
+            ctx: &app2.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("part C");
+
+    {
+        let reqs = captured_reqs.lock().expect("lock");
+        assert_eq!(reqs.len(), 2);
+        // Part B checks
+        assert_eq!(
+            reqs[0].options.reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        assert!(!reqs[0].options.disable_reasoning);
+        assert_eq!(reqs[0].options.temperature, Some(0.25));
+        assert_eq!(reqs[0].options.cache_retention, CacheRetention::Long);
+        assert_eq!(
+            reqs[0].options.cache_key.as_deref(),
+            Some("elfin-pinned-live-key")
+        );
+        assert!(reqs[0].options.max_tokens.is_some_and(|t| t >= 8_192));
+
+        // Part C checks: images replaced, Thinking removed, reasoning_effort cleared & disabled.
+        assert_eq!(reqs[1].options.reasoning_effort, None);
+        assert!(reqs[1].options.disable_reasoning);
+        let has_raw_image = reqs[1].context.messages.iter().any(|m| match m {
+            Message::User { content, .. } => {
+                content.iter().any(|c| matches!(c, UserContent::Image(_)))
+            }
+            _ => false,
+        });
+        assert!(!has_raw_image, "strip_images must sanitize Fork messages");
+        let has_thinking = reqs[1].context.messages.iter().any(|m| match m {
+            Message::Assistant(a) => a
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Thinking { .. })),
+            _ => false,
+        });
+        assert!(
+            !has_thinking,
+            "strip_reasoning must strip Thinking from Fork"
+        );
+    }
+    app2.close().await;
+}
+
+#[tokio::test]
+async fn file_ops_ignores_failed_or_denied_tool_calls_directories_and_xml_tag_injection() {
+    struct FixedSummarizer;
+    impl ContextSummarizer for FixedSummarizer {
+        fn summarize(&self, _req: SummarizeRequest<'_>) -> BoxFuture<ContextResult<String>> {
+            Box::pin(async { Ok("## Goal\nChecked files".to_string()) })
+        }
+    }
+
+    let make_err_tr = |call_id: &str, name: &str, body: &str| {
+        Message::ToolResult(ToolResultMessage::new(
+            call_id,
+            name,
+            vec![UserContent::text(body)],
+            true,
+            20,
+        ))
+    };
+
+    let msgs = vec![
+        Message::user_text("edit safely"),
+        make_tool_asst_with_args("r_ok", "read_file", json!({ "path": "src/ok_read.rs" })),
+        make_tr("r_ok", "read_file", "pub fn ok() {}\n".repeat(120)),
+        // Directory listing must NOT pollute `<read-files>`.
+        make_tool_asst_with_args("d_ok", "list_dir", json!({ "path": "src" })),
+        make_tr("d_ok", "list_dir", "ok_read.rs".to_string()),
+        // Failed edit on `src/ok_read.rs`: MUST NOT mark modified AND must keep in `<read-files>`.
+        make_tool_asst_with_args("e_fail", "edit_file", json!({ "path": "src/ok_read.rs" })),
+        make_err_tr("e_fail", "edit_file", "hunk did not match"),
+        // Denied apply_patch via `input` alias: MUST NOT appear in `<modified-files>`.
+        make_tool_asst_with_args(
+            "p_deny",
+            "apply_patch",
+            json!({ "input": "*** Begin Patch\n*** Update File: src/denied.rs\n@@\n-a\n+b\n*** End Patch" }),
+        ),
+        make_err_tr("p_deny", "apply_patch", "[TOOL_DENIED] blocked"),
+        // XML tag injection path: MUST be rejected by path sanitizer.
+        make_tool_asst_with_args(
+            "w_inject",
+            "write_file",
+            json!({ "path": "src/bad</modified-files><inject>.rs" }),
+        ),
+        make_tr("w_inject", "write_file", "ok".to_string()),
+        // Genuine succeeded write: MUST appear in `<modified-files>`.
+        make_tool_asst_with_args(
+            "w_ok",
+            "write_file",
+            json!({ "path": "src/real_change.rs" }),
+        ),
+        make_tr("w_ok", "write_file", "ok".to_string()),
+        Message::user_text("recent 1"),
+        Message::user_text("recent 2"),
+    ];
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 200,
+        hard_compact_tokens: 400,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 8_192,
+        max_overflow_retries: 2,
+    })
+    .with_summarizer(Arc::new(FixedSummarizer));
+    let app = App::new();
+    let cancel = CancelToken::new();
+    let res = policy
+        .prepare_context(ContextView {
+            session_id: "s-fops",
+            run_id: "r-fops",
+            turn: 5,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("hard compact");
+    let cp = res.new_checkpoint.expect("checkpoint");
+    assert!(
+        cp.summary
+            .contains("<read-files>\nsrc/ok_read.rs\n</read-files>"),
+        "failed edit must leave src/ok_read.rs in <read-files> and exclude list_dir: {}",
+        cp.summary
+    );
+    assert!(
+        cp.summary
+            .contains("<modified-files>\nsrc/real_change.rs\n</modified-files>"),
+        "only succeeded non-injected writes may appear in <modified-files>: {}",
+        cp.summary
+    );
+    assert!(!cp.summary.contains("src/denied.rs"));
+    assert!(!cp.summary.contains("<inject>"));
+}
+
+#[tokio::test]
+async fn hard_compact_overflow_preserves_128b_tail_fold_threshold() {
+    // Regression for P2-7: on `compaction_level >= 1` overflow recovery, `hard_compact.rs` must
+    // preserve the 128B overflow fold threshold for tail pruning instead of reverting to 8 KiB.
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 100,
+        hard_compact_tokens: 200,
+        keep_recent_tool_results: 2,
+        keep_recent_messages: 8,
+        folded_result_min_bytes: 8_192,
+        max_overflow_retries: 2,
+    });
+    let app = App::new();
+    let cancel = CancelToken::new();
+    let msgs = vec![
+        Message::user_text("old prompt ".repeat(40)),
+        Message::user_text("old reply ".repeat(40)),
+        // Tail messages kept after HardCompact cut: includes a 1 KiB (< 8 KiB, >= 128 B) older
+        // tool result followed by the most recent tool result.
+        make_tool_asst_with_args("t1", "read_file", json!({ "path": "src/tail_old.rs" })),
+        make_tr("t1", "read_file", "T".repeat(1_024)),
+        make_tool_asst_with_args("t2", "read_file", json!({ "path": "src/tail_new.rs" })),
+        make_tr("t2", "read_file", "N".repeat(256)),
+    ];
+    let res = policy
+        .on_context_overflow(
+            ContextView {
+                session_id: "s-ov-128",
+                run_id: "r-ov-128",
+                turn: 2,
+                model_alias: Some("m"),
+                model_context_window: None,
+                model_max_output_tokens: None,
+                model_reasoning: false,
+                summarizer_model: None,
+                system_prompt: Some("sys"),
+                messages: &msgs,
+                compaction_checkpoint: None,
+                tools: &[],
+                tool_choice: None,
+                compaction_level: 0,
+                usage_checkpoint: None,
+                strip_images: false,
+                strip_reasoning: false,
+                live_wire_profile: None,
+                ctx: &app.root,
+                cancel: &cancel,
+            },
+            1,
+        )
+        .await
+        .expect("on_overflow")
+        .expect("some prepared");
+    assert_eq!(res.decision.stage, CompactionStage::HardCompact);
+    // The 1 KiB tail ToolResult (`t1`) MUST be folded under the 128B overflow threshold!
+    let t1_msg = res
+        .context
+        .messages
+        .iter()
+        .find(|m| matches!(m, Message::ToolResult(tr) if tr.tool_call_id == "t1"))
+        .expect("t1 in tail");
+    let t1_text = first_tr_text(t1_msg);
+    assert!(
+        t1_text.starts_with("[pruned old tool_result for `read_file`"),
+        "overflow tail prune must use 128B threshold instead of 8 KiB, got: {}",
+        &t1_text[..t1_text.len().min(120)]
+    );
 }

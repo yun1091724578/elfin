@@ -147,6 +147,7 @@ async fn micro_prune_preserves_shell_tail_verdict_and_folds_old_unsigned_thinkin
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -289,6 +290,7 @@ async fn micro_prune_preserves_shell_tail_verdict_and_folds_old_unsigned_thinkin
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -380,6 +382,7 @@ async fn stage1_escalates_to_hard_compact_after_many_pruned_results_when_still_a
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })

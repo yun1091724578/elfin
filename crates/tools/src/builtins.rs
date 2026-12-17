@@ -76,7 +76,17 @@ enum FileAccess {
 impl FileAccess {
     fn targets(self, args: &Value) -> Vec<String> {
         match self {
-            Self::Patch => crate::patch::patch_paths(args["patch"].as_str().unwrap_or_default()),
+            Self::Patch => {
+                let mut paths = Vec::new();
+                for body in elfin_ir::extract_apply_patch_bodies(args) {
+                    for path in crate::patch::patch_paths(body) {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    }
+                }
+                paths
+            }
             Self::Read | Self::Write => args["path"]
                 .as_str()
                 .map(str::to_owned)

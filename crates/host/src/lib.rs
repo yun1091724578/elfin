@@ -178,6 +178,7 @@ mod tests {
                 usage_checkpoint: None,
                 strip_images: false,
                 strip_reasoning: false,
+                live_wire_profile: None,
             })
             .await
             .expect("context prepare");

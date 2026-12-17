@@ -132,6 +132,9 @@ async fn dedicated_summarizer_resolves_its_own_reasoning_and_max_tokens() {
             live_system_prompt: None,
             live_tools: &[],
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,
@@ -151,6 +154,9 @@ async fn dedicated_summarizer_resolves_its_own_reasoning_and_max_tokens() {
             live_system_prompt: None,
             live_tools: &[],
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,
@@ -171,6 +177,9 @@ async fn dedicated_summarizer_resolves_its_own_reasoning_and_max_tokens() {
             live_system_prompt: None,
             live_tools: &[],
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,
@@ -191,6 +200,9 @@ async fn dedicated_summarizer_resolves_its_own_reasoning_and_max_tokens() {
             live_system_prompt: None,
             live_tools: &[],
             compaction_level: 0,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,
@@ -314,6 +326,7 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
             usage_checkpoint: None,
             strip_images: true,
             strip_reasoning: true,
+            live_wire_profile: None,
         })
         .await
         .expect("prepare with spy policy");
@@ -412,6 +425,7 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
         usage_checkpoint: None,
         strip_images: true,
         strip_reasoning: true,
+        live_wire_profile: None,
         ctx: &app2.root,
         cancel: &cancel,
     };
@@ -451,6 +465,7 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
         usage_checkpoint: Some(uc),
         strip_images: true,
         strip_reasoning: true,
+        live_wire_profile: None,
     };
     let res_hard = policy
         .prepare_context(ContextView::from_request(&req_compact, &app2.root, &cancel))
@@ -511,6 +526,7 @@ async fn finish_hard_compact_extreme_overflow_uses_progressive_halving_and_repor
                     usage_checkpoint: None,
                     strip_images: false,
                     strip_reasoning: false,
+                    live_wire_profile: None,
                 },
                 attempt: 1,
             },

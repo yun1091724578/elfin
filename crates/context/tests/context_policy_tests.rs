@@ -95,6 +95,7 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -137,6 +138,7 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -168,6 +170,7 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -224,6 +227,7 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -258,6 +262,7 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -327,6 +332,7 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
             usage_checkpoint: Some(&uc_level1),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -355,6 +361,7 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
             usage_checkpoint: Some(&uc_level1),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -469,6 +476,7 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                 usage_checkpoint: None,
                 strip_images: false,
                 strip_reasoning: false,
+                live_wire_profile: None,
             })
             .expect("prep req"),
         )
@@ -506,6 +514,7 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                     usage_checkpoint: None,
                     strip_images: false,
                     strip_reasoning: false,
+                    live_wire_profile: None,
                 },
                 attempt: 1,
             })
@@ -571,6 +580,7 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
         })
         .await
         .expect("prepare 1");
@@ -609,6 +619,7 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
         })
         .await
         .expect("prepare 2");
@@ -670,6 +681,7 @@ async fn hard_compact_marks_summarizer_degraded_when_summarizer_fails() {
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -728,6 +740,7 @@ async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thras
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -768,6 +781,7 @@ async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thras
                 usage_checkpoint: None,
                 strip_images: false,
                 strip_reasoning: false,
+                live_wire_profile: None,
                 ctx: &app.root,
                 cancel: &cancel,
             })
@@ -929,6 +943,7 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
         })
         .await
         .unwrap();
@@ -955,6 +970,7 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
         })
         .await
         .unwrap();
@@ -979,6 +995,7 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
         })
         .await
         .unwrap();
@@ -995,7 +1012,11 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             reqs[0].options.max_tokens,
             Some(REASONING_MIN_SUMMARY_TOKENS)
         );
-        assert_eq!(reqs[0].options.cache_key.as_deref(), Some("sess-r1"));
+        let expected_live_key = elfin_ir::opaque_session_cache_key("sess-r1");
+        assert_eq!(
+            reqs[0].options.cache_key.as_deref(),
+            Some(expected_live_key.as_str())
+        );
         assert_eq!(reqs[0].context.system_prompt.as_deref(), Some("sys"));
         let directive_text = match reqs[0].context.messages.last() {
             Some(Message::User { content, .. }) => content
@@ -1014,7 +1035,10 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
         );
         assert_eq!(reqs[1].options.max_tokens, Some(4_096));
         assert!(!reqs[1].options.disable_reasoning);
-        assert_eq!(reqs[1].options.cache_key.as_deref(), Some("sess-r1"));
+        assert_eq!(
+            reqs[1].options.cache_key.as_deref(),
+            Some(expected_live_key.as_str())
+        );
         // Dedicated summarizer_model uses standalone summarization with `compact:<session_id>`.
         assert!(matches!(
             reqs[2].model.as_ref(),
@@ -1084,6 +1108,7 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
         })
         .await
         .unwrap();
@@ -1156,6 +1181,7 @@ async fn typed_context_blocks_survive_micro_compact_and_hard_compaction_untouche
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1211,6 +1237,7 @@ async fn typed_context_blocks_survive_micro_compact_and_hard_compaction_untouche
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1403,6 +1430,7 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
                 usage_checkpoint: Some(uc_stripped.clone()),
                 strip_images: true,
                 strip_reasoning: true,
+                live_wire_profile: None,
             },
             &cancel,
         )
@@ -1441,6 +1469,7 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
                 usage_checkpoint: Some(uc_stripped),
                 strip_images: false,
                 strip_reasoning: false,
+                live_wire_profile: None,
             },
             &cancel,
         )
@@ -1525,6 +1554,7 @@ async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_b
                     usage_checkpoint: None,
                     strip_images: false,
                     strip_reasoning: false,
+                    live_wire_profile: None,
                 },
                 attempt: 1,
             },
@@ -1589,6 +1619,7 @@ async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_b
                     usage_checkpoint: None,
                     strip_images: false,
                     strip_reasoning: false,
+                    live_wire_profile: None,
                 },
                 attempt: 1,
             },

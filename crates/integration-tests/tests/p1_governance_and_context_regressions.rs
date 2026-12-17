@@ -524,6 +524,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
             summarizer_model: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &CancelToken::new(),
         })

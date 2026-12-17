@@ -4,9 +4,11 @@
 //! `authoritative_messages[..covered_until]` directly so `<read-files>` and `<modified-files>`
 //! stay 100% authoritative across repeated compactions with zero LLM token overhead.
 
-use elfin_ir::{ContentBlock, Message};
+use elfin_ir::{
+    extract_apply_patch_bodies, extract_apply_patch_header_paths, ContentBlock, Message,
+};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 const MAX_TRACKED_FILES_PER_SECTION: usize = 64;
 
@@ -22,9 +24,19 @@ impl TrackedFileOps {
     }
 }
 
-/// Collect cumulative read-only and modified file paths from tool calls in `prefix`.
-/// Any path that was modified is omitted from `read_files` to avoid redundant entries.
+/// Collect cumulative read-only and modified file paths from **succeeded** (`!is_error`) tool calls
+/// in `prefix`. Failed, denied, or uncompleted tool calls are ignored so post-compaction turns are
+/// never misled into believing a rejected edit took effect. Any path that was modified is omitted
+/// from `read_files` to avoid redundant entries.
 pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
+    let succeeded_ids: HashSet<&str> = prefix
+        .iter()
+        .filter_map(|msg| match msg {
+            Message::ToolResult(tr) if !tr.is_error => Some(tr.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
     let mut read_set: BTreeSet<String> = BTreeSet::new();
     let mut modified_set: BTreeSet<String> = BTreeSet::new();
 
@@ -34,6 +46,7 @@ pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
         };
         for block in &asst.content {
             let ContentBlock::ToolCall {
+                id,
                 name,
                 arguments,
                 incomplete: false,
@@ -42,8 +55,11 @@ pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
             else {
                 continue;
             };
+            if !succeeded_ids.contains(id.as_str()) {
+                continue;
+            }
             match name.as_str() {
-                "read_file" | "read" | "view_file" | "list_dir" | "search_files" => {
+                "read_file" | "read" | "view_file" => {
                     if let Some(p) = extract_path_field(arguments) {
                         read_set.insert(p);
                     }
@@ -54,8 +70,12 @@ pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
                     }
                 }
                 "apply_patch" => {
-                    for p in extract_apply_patch_paths(arguments) {
-                        modified_set.insert(p);
+                    for body in extract_apply_patch_bodies(arguments) {
+                        for raw in extract_apply_patch_header_paths(body) {
+                            if let Some(p) = clean_tracked_path(&raw) {
+                                modified_set.insert(p);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -126,33 +146,15 @@ fn extract_path_field(args: &Value) -> Option<String> {
     clean_tracked_path(raw)
 }
 
-fn extract_apply_patch_paths(args: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in ["patch", "input"] {
-        let Some(body) = args.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        let norm = body.replace("\r\n", "\n").replace('\r', "\n");
-        for line in norm.split('\n') {
-            let raw = line
-                .strip_prefix("*** Add File:")
-                .or_else(|| line.strip_prefix("*** Update File:"))
-                .or_else(|| line.strip_prefix("*** Delete File:"))
-                .or_else(|| line.strip_prefix("*** Move to:"));
-            if let Some(p) = raw.and_then(clean_tracked_path) {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    out
-}
-
 fn clean_tracked_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().replace('\\', "/");
     let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
-    if stripped.is_empty() || stripped == "." {
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>'))
+    {
         None
     } else {
         Some(stripped.to_string())

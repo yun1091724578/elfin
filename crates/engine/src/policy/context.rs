@@ -4,7 +4,9 @@
 use crate::config::{ContextBackendMode, EnginePluginConfig};
 use crate::error::{preserve_remote_error, EngineError, EngineResult};
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
-use elfin_ir::{ContentBlock, Context, ContextOverflowRequest, Message, UserContent};
+use elfin_ir::{Context, ContextOverflowRequest};
+#[cfg(test)]
+use elfin_ir::{Message, UserContent};
 use std::sync::Arc;
 
 pub use elfin_ir::{CompactionDecision, CompactionStage, UsageCheckpoint, CONTEXT_SERVICE_KEY};
@@ -198,61 +200,14 @@ impl ContextPolicy for CorinContextPolicy {
     }
 }
 
-/// Sanitize a projected [`Context`] in-place for bounded session-poisoning recovery:
-/// - `strip_images`: replaces every `UserContent::Image` with a text placeholder;
-/// - `strip_reasoning`: removes `Thinking` / `RedactedThinking` blocks from assistant messages,
-///   preserving message alternation with a placeholder if a message becomes empty.
+/// Sanitize a projected [`Context`] in-place for bounded session-poisoning recovery, delegating
+/// directly to Tier-0 [`elfin_ir::sanitize_messages_for_recovery`] (SSOT shared with `context@1`).
 pub(crate) fn sanitize_context_for_recovery(
     context: &mut Context,
     strip_images: bool,
     strip_reasoning: bool,
 ) -> bool {
-    if !strip_images && !strip_reasoning {
-        return false;
-    }
-    let mut changed = false;
-    for msg in &mut context.messages {
-        match msg {
-            Message::User { content, .. } if strip_images => {
-                for item in content.iter_mut() {
-                    if matches!(item, UserContent::Image(_)) {
-                        *item = UserContent::text("[image removed: rejected by provider API]");
-                        changed = true;
-                    }
-                }
-            }
-            Message::ToolResult(tr) if strip_images => {
-                for item in tr.content.iter_mut() {
-                    if matches!(item, UserContent::Image(_)) {
-                        *item = UserContent::text("[image removed: rejected by provider API]");
-                        changed = true;
-                    }
-                }
-            }
-            Message::Assistant(asst) if strip_reasoning => {
-                let before = asst.content.len();
-                asst.content.retain(|b| {
-                    !matches!(
-                        b,
-                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
-                    )
-                });
-                if asst.content.len() != before {
-                    changed = true;
-                    if asst.content.is_empty() {
-                        asst.content.push(ContentBlock::Text {
-                            text: "[reasoning omitted]".to_string(),
-                            phase: None,
-                            item_id: None,
-                            is_refusal: false,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    changed
+    elfin_ir::sanitize_messages_for_recovery(&mut context.messages, strip_images, strip_reasoning)
 }
 
 struct CountingWriter(usize);

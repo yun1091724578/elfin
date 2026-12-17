@@ -19,7 +19,8 @@ use crate::prune::{
 use crate::summarizer::{ContextSummarizer, SummarizeRequest};
 use corin::core::{CancelToken, Ctx};
 use elfin_ir::{
-    CompactionCheckpoint, CompactionDecision, CompactionStage, Message, ToolDefinition, Usage,
+    CompactionCheckpoint, CompactionDecision, CompactionStage, ContextWireProfile, Message,
+    ToolDefinition, Usage,
 };
 
 /// Minimum replaced-prefix size before enforcing the strict-shrink gate (`cp_tokens < prefix_tokens`).
@@ -28,9 +29,11 @@ use elfin_ir::{
 const STRICT_SHRINK_MIN_PREFIX_TOKENS: usize = 1_024;
 
 pub(crate) struct HardCompactPlan {
-    pub(crate) working: Vec<Message>,
+    /// Exact pre-Stage-1 live prefix (`[optional <context_summary>, ..cut_idx]`) matching what the
+    /// preceding turn sent on the wire so Cache-Safe Fork preserves provider KV-cache alignment and
+    /// summarizes unpruned tool outputs.
+    pub(crate) live_prefix: Vec<Message>,
     pub(crate) auth_tail: Vec<Message>,
-    pub(crate) cut_idx: usize,
     pub(crate) new_covered_until: usize,
     pub(crate) new_pruned_until: usize,
     pub(crate) frozen_fold_min_bytes: usize,
@@ -53,6 +56,7 @@ pub(crate) struct HardCompactEnv<'a> {
     pub(crate) summarizer_model: Option<&'a str>,
     pub(crate) live_system_prompt: Option<&'a str>,
     pub(crate) live_tools: &'a [ToolDefinition],
+    pub(crate) live_wire_profile: Option<&'a ContextWireProfile>,
     pub(crate) ctx: &'a Ctx,
     pub(crate) cancel: &'a CancelToken,
     pub(crate) emit_artifact_pointers: bool,
@@ -60,7 +64,7 @@ pub(crate) struct HardCompactEnv<'a> {
 }
 
 pub(crate) async fn finish_hard_compact(
-    cfg: &ContextPolicyConfig,
+    _cfg: &ContextPolicyConfig,
     summarizer: Option<&dyn ContextSummarizer>,
     plan: HardCompactPlan,
     env: HardCompactEnv<'_>,
@@ -71,9 +75,8 @@ pub(crate) async fn finish_hard_compact(
     Option<Usage>,
 )> {
     let HardCompactPlan {
-        working,
+        live_prefix,
         auth_tail,
-        cut_idx,
         new_covered_until,
         new_pruned_until,
         frozen_fold_min_bytes,
@@ -86,7 +89,7 @@ pub(crate) async fn finish_hard_compact(
         estimate_opts,
         file_ops,
     } = plan;
-    let prefix = &working[..cut_idx];
+    let prefix = live_prefix.as_slice();
     let prefix_tokens = measure_messages_with_options(prefix, estimate_opts).tokens;
     let (raw_summary, summarizer_usage, mut summarizer_degraded) = match summarizer {
         Some(_) if env.cancel.is_cancelled() => {
@@ -106,6 +109,9 @@ pub(crate) async fn finish_hard_compact(
                     live_system_prompt: env.live_system_prompt,
                     live_tools: env.live_tools,
                     compaction_level,
+                    strip_images: estimate_opts.strip_images,
+                    strip_reasoning: estimate_opts.strip_reasoning,
+                    live_wire_profile: env.live_wire_profile,
                     messages: prefix,
                     ctx: env.ctx,
                     cancel: env.cancel,
@@ -120,15 +126,12 @@ pub(crate) async fn finish_hard_compact(
         None => (deterministic_prefix_digest(prefix), None, false),
     };
     let summary_text = append_file_tracking_sections(&raw_summary, &file_ops);
-    let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
-    // Preserve Stage 1's folding watermark across both normal compaction and overflow recovery so
-    // oversized tail tool results never rebound to raw text on `compaction_level >= 1`.
+    let summary_ts = auth_tail.first().map(message_timestamp).unwrap_or(0);
+    // Preserve Stage 1's folding watermark AND effective min_fold_bytes (128B on overflow,
+    // window-scaled on tiny <8K windows, pinned threshold when already pruned) so overflow tail
+    // pruning never silently reverts to 8 KiB.
     let mut effective_pruned_until = new_pruned_until.max(new_covered_until);
-    let tail_fold_min_bytes = if effective_pruned_until > new_covered_until {
-        frozen_fold_min_bytes
-    } else {
-        cfg.folded_result_min_bytes
-    };
+    let tail_fold_min_bytes = frozen_fold_min_bytes;
     let tail_preview_bytes = effective_prune_preview_bytes(tail_fold_min_bytes, 0);
     let mut new_cp = CompactionCheckpoint {
         covered_until: new_covered_until,

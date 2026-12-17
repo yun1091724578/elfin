@@ -701,6 +701,43 @@ impl SensitivePathPolicy {
     }
 }
 
+/// Extract all candidate `apply_patch` body strings (`patch` and its serde alias `input`).
+///
+/// Tier-0 SSOT shared across `elfin-permission`, `elfin-tools`, and `elfin-context` so every
+/// security guard, preflight gate, and file-tracking scanner observes the exact same key aliases
+/// without parser differentials.
+pub fn extract_apply_patch_bodies(args: &serde_json::Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["patch", "input"] {
+        if let Some(body) = args.get(key).and_then(serde_json::Value::as_str) {
+            out.push(body);
+        }
+    }
+    out
+}
+
+/// Extract raw header target paths from a single `apply_patch` envelope (`*** Add File:`,
+/// `*** Update File:`, `*** Delete File:`, `*** Move to:`), normalizing CRLF and bare CR to LF
+/// so bare `\r` cannot create a parser differential between permission checks and patch execution.
+pub fn extract_apply_patch_header_paths(patch_body: &str) -> Vec<String> {
+    let norm = patch_body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    for line in norm.split('\n') {
+        let raw = line
+            .strip_prefix("*** Add File:")
+            .or_else(|| line.strip_prefix("*** Update File:"))
+            .or_else(|| line.strip_prefix("*** Delete File:"))
+            .or_else(|| line.strip_prefix("*** Move to:"));
+        if let Some(p) = raw {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

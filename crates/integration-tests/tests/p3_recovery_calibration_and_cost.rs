@@ -379,6 +379,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
             usage_checkpoint: Some(&mismatched_uc),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -413,6 +414,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
             usage_checkpoint: Some(&matched_uc),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -460,6 +462,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
             usage_checkpoint: Some(&dummy_uc),
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -679,6 +682,7 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -732,6 +736,7 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
             usage_checkpoint: None,
             strip_images: false,
             strip_reasoning: false,
+            live_wire_profile: None,
             ctx: &app.root,
             cancel: &cancel,
         })

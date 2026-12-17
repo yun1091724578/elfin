@@ -302,6 +302,7 @@ async fn project_context_step(
 ) -> ContextStep<Option<PreparedContext>> {
     let tool_choice = effective_tool_choice(plan, state.budget.turns());
     let sys = state.journal.effective_system_prompt();
+    let live_wire_profile = elfin_ir::ContextWireProfile::from_wire_options(&plan.provider_options);
     let cancel = state.budget.child_cancel();
     let view = ContextView {
         session_id: &plan.session_id,
@@ -321,6 +322,7 @@ async fn project_context_step(
         usage_checkpoint: state.usage_checkpoint.as_ref(),
         strip_images: state.strip_images,
         strip_reasoning: state.strip_reasoning,
+        live_wire_profile: Some(&live_wire_profile),
         ctx: env.ctx,
         cancel: &cancel,
     };

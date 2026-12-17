@@ -1,7 +1,8 @@
 //! Tier-0 pure contract types and deterministic FNV-1a fingerprints for `"context@1"`.
 
 use crate::types::{
-    ContentBlock, Context, Message, ToolChoice, ToolDefinition, Usage, UserContent,
+    CacheRetention, ContentBlock, Context, Message, ReasoningEffort, ToolChoice, ToolDefinition,
+    Usage, UserContent, WireStreamOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +97,118 @@ pub struct CompactionDecision {
     pub summarizer_degraded: bool,
 }
 
+/// Non-secret, cache-affecting subset of [`WireStreamOptions`] forwarded from `engine@1` to
+/// `context@1` so Cache-Safe prefix-reusing summarization aligns byte-for-byte with the live
+/// conversation's provider KV-cache envelope (never carries `api_key`, raw HTTP `headers`, or
+/// opaque `extra_body`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextWireProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+}
+
+impl ContextWireProfile {
+    /// Project only the non-secret cache-affecting options from a live [`WireStreamOptions`].
+    pub fn from_wire_options(opts: &WireStreamOptions) -> Self {
+        Self {
+            reasoning_effort: opts.reasoning_effort,
+            disable_reasoning: opts.disable_reasoning,
+            temperature: opts.temperature,
+            cache_retention: opts.cache_retention,
+            cache_key: opts.cache_key.clone(),
+        }
+    }
+}
+
+/// Derive a deterministic, opaque 128-bit FNV-1a prefix-cache routing key (`elfin-<32hex>`) from
+/// a session ID so neither `engine@1` nor `context@1` leaks raw session identifiers upstream and
+/// both route Cache-Safe Fork requests into the exact same provider KV-cache bucket.
+pub fn opaque_session_cache_key(session_id: &str) -> String {
+    fn fnv1a_64_seeded(bytes: &[u8], seed: u64) -> u64 {
+        let mut h = seed;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+    let lo = fnv1a_64_seeded(session_id.as_bytes(), 0xcbf2_9ce4_8422_2325);
+    let hi = fnv1a_64_seeded(
+        session_id.as_bytes(),
+        0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
+    );
+    format!("elfin-{hi:016x}{lo:016x}")
+}
+
+/// Sanitize a message slice in-place for bounded session-poisoning recovery:
+/// - `strip_images`: replaces every `UserContent::Image` with a text placeholder;
+/// - `strip_reasoning`: removes `Thinking` / `RedactedThinking` blocks from assistant messages,
+///   preserving message alternation with a placeholder if a message becomes empty.
+///
+/// Tier-0 SSOT shared by both `engine@1` live turns and `context@1` Cache-Safe Fork requests so
+/// recovered non-vision / non-reasoning sessions produce byte-identical sanitized wire messages.
+pub fn sanitize_messages_for_recovery(
+    messages: &mut [Message],
+    strip_images: bool,
+    strip_reasoning: bool,
+) -> bool {
+    if !strip_images && !strip_reasoning {
+        return false;
+    }
+    let mut changed = false;
+    for msg in messages {
+        match msg {
+            Message::User { content, .. } if strip_images => {
+                for item in content.iter_mut() {
+                    if matches!(item, UserContent::Image(_)) {
+                        *item = UserContent::text("[image removed: rejected by provider API]");
+                        changed = true;
+                    }
+                }
+            }
+            Message::ToolResult(tr) if strip_images => {
+                for item in tr.content.iter_mut() {
+                    if matches!(item, UserContent::Image(_)) {
+                        *item = UserContent::text("[image removed: rejected by provider API]");
+                        changed = true;
+                    }
+                }
+            }
+            Message::Assistant(asst) if strip_reasoning => {
+                let before = asst.content.len();
+                asst.content.retain(|b| {
+                    !matches!(
+                        b,
+                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                    )
+                });
+                if asst.content.len() != before {
+                    changed = true;
+                    if asst.content.is_empty() {
+                        asst.content.push(ContentBlock::Text {
+                            text: "[reasoning omitted]".to_string(),
+                            phase: None,
+                            item_id: None,
+                            is_refusal: false,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 /// Wire request for `"context@1::prepare"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +246,10 @@ pub struct ContextPrepareRequest {
     pub strip_images: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strip_reasoning: bool,
+    /// Optional non-secret wire profile mirroring the live run's KV-cache envelope (reasoning
+    /// effort, temperature, cache retention, and opaque cache key) for Cache-Safe summarization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_wire_profile: Option<ContextWireProfile>,
 }
 
 /// Wire response for `"context@1::prepare"`.
