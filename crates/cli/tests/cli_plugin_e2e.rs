@@ -310,9 +310,12 @@ async fn silent_background_poll_repaints_before_exit_and_preserves_the_final_ans
     let out = io.out.lock().unwrap().clone();
     assert_eq!(summary.assistant_text, "poll completed", "{out:?}");
     let (live, after) = out
-        .split_once("proc_1 exited(0)")
+        .split_once(") exited(0)")
         .unwrap_or_else(|| panic!("{out:?}"));
-    assert!(live.contains("proc_1 running"), "{live:?}");
+    assert!(
+        live.contains("proc_start proc_1 (`ping -n 5 127.0.0.1 >nul`) running"),
+        "{live:?}"
+    );
     assert!(live.matches("… proc_poll proc_1").count() >= 3, "{live:?}");
     assert!(
         live.contains("running 2s ago") || live.contains("running 3s ago"),

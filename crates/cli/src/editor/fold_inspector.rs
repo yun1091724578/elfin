@@ -5,7 +5,7 @@
 //! main terminal (leaving native scrollback and drag-to-copy intact) via an RAII guard on exit.
 
 use super::guard::{InspectorScreenGuard, SyncOutputGuard};
-use super::state::sanitize_terminal_text;
+use super::text_util::{char_display_width, sanitize_terminal_text};
 use corin::core::CancelToken;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -58,7 +58,7 @@ fn truncate_to_cols(s: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut cols = 0usize;
     for ch in s.chars() {
-        let w = super::state::char_display_width(ch);
+        let w = char_display_width(ch);
         if cols + w > max_cols {
             if max_cols >= 1 && cols < max_cols {
                 out.push('…');

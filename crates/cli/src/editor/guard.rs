@@ -28,6 +28,25 @@ static ALT_SCREEN_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static MOUSE_CAPTURE_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static CURSOR_HIDDEN_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static SYNC_OUTPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_REGION_CURSOR_ROW: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static LIVE_REGION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_REGION_CLEARED_EXTERNALLY: AtomicBool = AtomicBool::new(false);
+static SYNC_OUTPUT_SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+/// DEC Mode 2026 synchronized output is disabled under `tmux` where proxy fragmentation can
+/// break frame atomicity (matching official terminal-compatibility best practice).
+pub(crate) fn sync_output_supported() -> bool {
+    *SYNC_OUTPUT_SUPPORTED.get_or_init(|| std::env::var_os("TMUX").is_none_or(|v| v.is_empty()))
+}
+
+pub(crate) fn note_live_region_state(active: bool, cursor_row_from_top: u16) {
+    LIVE_REGION_ACTIVE.store(active, Ordering::Release);
+    LIVE_REGION_CURSOR_ROW.store(cursor_row_from_top, Ordering::Release);
+}
+
+pub(crate) fn take_live_region_cleared_externally() -> bool {
+    LIVE_REGION_CLEARED_EXTERNALLY.swap(false, Ordering::AcqRel)
+}
 
 const MAX_DEFERRED_STEER_BYTES: usize = 256 * 1024;
 
@@ -143,15 +162,20 @@ impl Drop for InspectorScreenGuard {
 }
 
 /// RAII guard for DEC Mode 2026 synchronized output (`\x1b[?2026h` .. `\x1b[?2026l`).
+/// Automatically becomes a plain flush guard inside `tmux`.
 pub(crate) struct SyncOutputGuard<'a, W: Write> {
     out: &'a mut W,
+    enabled: bool,
 }
 
 impl<'a, W: Write> SyncOutputGuard<'a, W> {
     pub(crate) fn begin(out: &'a mut W) -> Self {
-        SYNC_OUTPUT_ACTIVE.store(true, Ordering::Release);
-        let _ = write!(out, "\x1b[?2026h");
-        Self { out }
+        let enabled = sync_output_supported();
+        if enabled {
+            SYNC_OUTPUT_ACTIVE.store(true, Ordering::Release);
+            let _ = write!(out, "\x1b[?2026h");
+        }
+        Self { out, enabled }
     }
 
     pub(crate) fn writer(&mut self) -> &mut W {
@@ -161,9 +185,11 @@ impl<'a, W: Write> SyncOutputGuard<'a, W> {
 
 impl<W: Write> Drop for SyncOutputGuard<'_, W> {
     fn drop(&mut self) {
-        let _ = write!(self.out, "\x1b[?2026l");
+        if self.enabled {
+            let _ = write!(self.out, "\x1b[?2026l");
+            SYNC_OUTPUT_ACTIVE.store(false, Ordering::Release);
+        }
         let _ = self.out.flush();
-        SYNC_OUTPUT_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -387,11 +413,20 @@ pub(crate) struct SteerPromptGuard {
 
 impl SteerPromptGuard {
     pub(crate) fn enter(initial_draft: &str) -> Self {
+        let was_active = LIVE_REGION_ACTIVE.swap(false, Ordering::AcqRel);
+        let up_rows = LIVE_REGION_CURSOR_ROW.swap(0, Ordering::AcqRel);
         {
             let mut state = steer_output_gate().lock();
             state.steer_active = true;
         }
         let mut out = io::stdout();
+        if was_active {
+            LIVE_REGION_CLEARED_EXTERNALLY.store(true, Ordering::Release);
+            if up_rows > 0 {
+                let _ = write!(out, "\x1b[{up_rows}A");
+            }
+            let _ = write!(out, "\r\x1b[J");
+        }
         let _ = write!(out, "\r\n[steer]> {initial_draft}");
         let _ = out.flush();
         Self { active: true }

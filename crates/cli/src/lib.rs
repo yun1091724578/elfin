@@ -23,6 +23,7 @@ pub mod sandbox_command;
 pub mod service;
 pub mod session_ux;
 pub mod settings;
+mod status_line;
 pub mod tool_display;
 pub mod trust;
 pub mod web;

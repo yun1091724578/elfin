@@ -418,6 +418,9 @@ impl CliService {
                 .map(str::to_string)
                 .or_else(|| self.config.model.clone());
         }
+        if let Some(m) = req.model.as_deref() {
+            renderer.ensure_model_label(m);
+        }
 
         let effective_cancel = match cancel {
             Some(ext) => CancelToken::link_all([&self.lifecycle_cancel, &ext]),

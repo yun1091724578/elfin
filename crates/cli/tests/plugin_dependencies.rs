@@ -13,6 +13,7 @@ fn verify_order(tools: &dyn Plugin, approval: &dyn Plugin) {
         tools,
         approval,
         &elfin_permission::PermissionPlugin::new(),
+        &elfin_hooks::HooksPlugin::default(),
         &elfin_context::ContextPlugin::new(),
         &elfin_engine::EnginePlugin::new(),
         &elfin_cli::CliPlugin::new(),

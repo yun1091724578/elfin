@@ -5,13 +5,14 @@ use crate::fold::{
 };
 use crate::io::TerminalIo;
 use crate::markdown::{sanitize_terminal_text, MarkdownStreamRenderer};
-use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, CompactionStage};
+use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent};
 use std::sync::Arc;
 use std::time::Instant;
 
 mod banner;
 mod format;
 mod progress;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 
@@ -19,7 +20,9 @@ pub use crate::help::render_logo;
 pub use banner::HeaderState;
 pub(crate) use format::incomplete_reason;
 use format::{
-    cache_hit_display, format_budget_reason, format_engine_error_kind, format_tool_arg_preview,
+    format_budget_reason, format_compacted_line, format_engine_error_kind,
+    format_hook_executed_line, format_run_completed_metrics, format_tool_arg_preview,
+    serialize_json_envelope,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -44,6 +47,7 @@ pub struct Renderer {
     sandbox_proxy_summary: Option<String>,
     folds: FoldStore,
     access_gate: Option<Arc<crate::access::AccessGate>>,
+    telemetry: corin::core::sync::Mutex<telemetry::SessionTelemetry>,
 }
 
 impl Renderer {
@@ -64,7 +68,42 @@ impl Renderer {
             sandbox_proxy_summary: None,
             folds: FoldStore::new(),
             access_gate: None,
+            telemetry: Default::default(),
         }
+    }
+
+    pub(crate) fn update_status_posture(
+        &self,
+        model: &str,
+        reasoning: Option<elfin_ir::ReasoningSetting>,
+        access_label: &str,
+        perm_label: &str,
+    ) {
+        let mut tel = self.telemetry.lock();
+        if tel.model != model {
+            tel.model = model.to_string();
+            tel.context_window = elfin_ir::lookup_known_model(model).map(|m| m.context_window);
+        }
+        tel.reasoning_label = reasoning.map_or("default", |r| r.as_str()).to_string();
+        tel.access_label = access_label.to_string();
+        tel.perm_label = perm_label.to_string();
+    }
+
+    pub(crate) fn ensure_model_label(&self, model: &str) {
+        let mut tel = self.telemetry.lock();
+        if tel.model.is_empty() && !model.trim().is_empty() {
+            tel.model = model.to_string();
+            tel.context_window = elfin_ir::lookup_known_model(model).map(|m| m.context_window);
+        }
+    }
+
+    pub(crate) fn reset_session_telemetry(&self) {
+        self.telemetry.lock().reset_session();
+    }
+
+    pub(crate) fn format_status_line(&self, max_cols: usize) -> String {
+        let snap = self.telemetry.lock().snapshot(None);
+        crate::status_line::format_status_line(&snap, max_cols)
     }
 
     pub(crate) fn with_access_gate(mut self, gate: Option<Arc<crate::access::AccessGate>>) -> Self {
@@ -246,17 +285,21 @@ impl Renderer {
     pub fn start_turn(&self) -> TurnRenderer<'_> {
         let md = (self.mode == ResolvedUiMode::Tui)
             .then(|| MarkdownStreamRenderer::new(self.color_enabled));
+        let now = Instant::now();
         TurnRenderer {
             renderer: self,
-            started: Instant::now(),
+            started: now,
+            response_started_at: now,
+            first_token_at: None,
             ttft: None,
+            streamed_output_bytes: 0,
+            active_response_streaming: false,
             stats: TurnStats::default(),
             evidence: Default::default(),
             current_thinking: String::new(),
             current_thinking_chars: 0,
-            last_thinking_status_at: None,
             in_thinking_inline: false,
-            live_status_active: false,
+            live_region: crate::editor::LiveRegion::new(),
             progress: Default::default(),
             printed_text: false,
             turn_saw_text_delta: false,
@@ -264,8 +307,10 @@ impl Renderer {
             assistant_text: String::new(),
             last_error: None,
             md,
+            last_term_w: 0,
             pending_tool_args: std::collections::HashMap::new(),
             last_proc_poll: None,
+            read_only_burst: None,
         }
     }
 }
@@ -273,14 +318,17 @@ impl Renderer {
 pub struct TurnRenderer<'a> {
     renderer: &'a Renderer,
     started: Instant,
+    response_started_at: Instant,
+    first_token_at: Option<Instant>,
     ttft: Option<std::time::Duration>,
+    streamed_output_bytes: usize,
+    active_response_streaming: bool,
     stats: TurnStats,
     pub(crate) evidence: crate::evidence::RunEvidence,
     current_thinking: String,
     current_thinking_chars: usize,
-    last_thinking_status_at: Option<Instant>,
     in_thinking_inline: bool,
-    live_status_active: bool,
+    live_region: crate::editor::LiveRegion,
     progress: progress::Progress,
     printed_text: bool,
     turn_saw_text_delta: bool,
@@ -288,8 +336,10 @@ pub struct TurnRenderer<'a> {
     assistant_text: String,
     last_error: Option<String>,
     md: Option<MarkdownStreamRenderer>,
+    last_term_w: usize,
     pending_tool_args: std::collections::HashMap<String, (String, String)>,
     last_proc_poll: Option<(String, u32, bool)>,
+    read_only_burst: Option<telemetry::ReadOnlyBurst>,
 }
 
 impl<'a> TurnRenderer<'a> {
@@ -301,39 +351,134 @@ impl<'a> TurnRenderer<'a> {
         self.paint_progress(Instant::now());
     }
 
+    fn reset_collapse_state(&mut self) {
+        self.last_proc_poll = None;
+        self.read_only_burst = None;
+    }
+
+    fn current_speed(&self, now: Instant) -> crate::status_line::SpeedSnapshot {
+        if let Some(wait_start) = self.progress.waiting_for_model() {
+            if !self.active_response_streaming {
+                let tel = self.renderer.telemetry.lock();
+                return crate::status_line::SpeedSnapshot {
+                    waiting_ms: Some(now.saturating_duration_since(wait_start).as_millis() as u64),
+                    ttft_ms: tel.last_ttft_ms,
+                    tps: tel.last_tps,
+                    estimated: false,
+                };
+            }
+        }
+        if self.active_response_streaming {
+            let ttft_ms = self.ttft.map(|d| d.as_millis() as u64);
+            let tps = self.first_token_at.and_then(|start| {
+                let secs = now.saturating_duration_since(start).as_secs_f64();
+                (secs >= 0.2 && self.streamed_output_bytes > 0)
+                    .then(|| (self.streamed_output_bytes as f64 / 4.0) / secs)
+            });
+            return crate::status_line::SpeedSnapshot {
+                waiting_ms: None,
+                ttft_ms,
+                tps,
+                estimated: true,
+            };
+        }
+        let tel = self.renderer.telemetry.lock();
+        crate::status_line::SpeedSnapshot {
+            waiting_ms: None,
+            ttft_ms: self.ttft.map(|d| d.as_millis() as u64).or(tel.last_ttft_ms),
+            tps: tel.last_tps,
+            estimated: false,
+        }
+    }
+
+    fn note_delta_received(&mut self, delta: &str) {
+        let now = Instant::now();
+        if self.ttft.is_none() {
+            self.ttft = Some(self.started.elapsed());
+        }
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(now);
+        }
+        self.active_response_streaming = true;
+        self.streamed_output_bytes = self.streamed_output_bytes.saturating_add(delta.len());
+    }
+
     fn paint_progress(&mut self, now: Instant) {
+        self.paint_live_region(now, false);
+    }
+
+    fn paint_live_region(&mut self, now: Instant, immediate: bool) {
         let io = &self.renderer.io;
-        if !self.progress_enabled()
-            || self.printed_text
-            || self.in_thinking_inline
-            || io.prompt_active()
-        {
+        if !self.progress_enabled() || self.in_thinking_inline || io.prompt_active() {
             return;
         }
         let plain = self.renderer.mode != ResolvedUiMode::Tui;
-        let Some(line) = self.progress.line(now, plain) else {
-            return;
-        };
         if plain {
+            if self.printed_text {
+                return;
+            }
+            let Some(line) = self.progress.line(now, true) else {
+                return;
+            };
             io.write_err(&format!("[progress] {line}\n"));
             self.progress.last_print = Some(now);
-        } else {
-            let cols = crossterm::terminal::size().map_or(100, |(cols, _)| usize::from(cols));
-            let line = crate::tool_display::clamp_banner_line(
-                &format!("  … {line}"),
-                cols.saturating_sub(1),
-            );
-            let styled = self.renderer.style("2;33", &line);
-            io.write_out(&format!("\r\x1b[2K{styled}"));
-            self.live_status_active = true;
+            io.flush();
+            return;
         }
-        io.flush();
+
+        let (term_w_u16, _) = crossterm::terminal::size().unwrap_or((100, 30));
+        let term_w = usize::from(term_w_u16).max(20);
+        if self.last_term_w != term_w {
+            self.last_term_w = term_w;
+            if let Some(md) = self.md.as_mut() {
+                md.set_max_width(term_w.clamp(40, 160));
+            }
+        }
+        let max_cols = term_w.saturating_sub(1).max(16);
+
+        let pending_line = self
+            .md
+            .as_ref()
+            .map(MarkdownStreamRenderer::pending_line)
+            .unwrap_or("");
+        let progress_line = (pending_line.is_empty() && !self.printed_text)
+            .then(|| self.progress.line(now, false))
+            .flatten();
+        let tail_lines = progress_line
+            .as_ref()
+            .and_then(|_| {
+                self.progress
+                    .primary_tail_lines(5, max_cols.saturating_sub(6))
+            })
+            .map(|(_, rows)| rows);
+        let speed = self.current_speed(now);
+        let status_snap = self.renderer.telemetry.lock().snapshot(Some(speed));
+        let status_text = crate::status_line::format_status_line(&status_snap, max_cols);
+        let Some(frame) = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
+            term_w_u16,
+            max_cols,
+            pending_line,
+            printed_text: self.printed_text,
+            current_thinking_chars: self.current_thinking_chars,
+            show_thinking: self.renderer.show_thinking,
+            progress_line,
+            tail_lines,
+            status_text,
+            color_enabled: self.renderer.color_enabled,
+        }) else {
+            return;
+        };
+        if let Some(diff) = self.live_region.render_diff_str(&frame, now, immediate) {
+            let wrapped = crate::editor::LiveRegion::wrap_sync_if_supported(diff);
+            io.write_out(&wrapped);
+            io.flush();
+        }
     }
 
     fn clear_live_status(&mut self) {
-        if self.live_status_active {
-            self.renderer.io.write_out("\r\x1b[2K");
-            self.live_status_active = false;
+        let clear = self.live_region.clear_and_forget();
+        if !clear.is_empty() {
+            self.renderer.io.write_out(&clear);
         }
     }
 
@@ -344,9 +489,8 @@ impl<'a> TurnRenderer<'a> {
         self.clear_live_status();
         let text = std::mem::take(&mut self.current_thinking);
         self.current_thinking_chars = 0;
-        self.last_thinking_status_at = None;
         if self.in_thinking_inline {
-            self.last_proc_poll = None;
+            self.reset_collapse_state();
             self.renderer.io.write_out("\n");
             self.renderer.io.flush();
             self.in_thinking_inline = false;
@@ -358,7 +502,7 @@ impl<'a> TurnRenderer<'a> {
         if !text.is_empty() {
             let item = self.renderer.folds.push_thinking(text);
             if self.renderer.mode != ResolvedUiMode::Json {
-                self.last_proc_poll = None;
+                self.reset_collapse_state();
                 let line = format_collapsed_line(&item, self.renderer.mode, |code, s| {
                     self.renderer.style(code, s)
                 });
@@ -372,7 +516,7 @@ impl<'a> TurnRenderer<'a> {
         if chunk.is_empty() {
             return;
         }
-        self.last_proc_poll = None;
+        self.reset_collapse_state();
         if !self.printed_text {
             let prefix = match self.renderer.mode {
                 ResolvedUiMode::Tui => self.renderer.style("1;32", "assistant › "),
@@ -424,32 +568,12 @@ impl<'a> TurnRenderer<'a> {
     }
 
     fn format_json_envelope(&self, envelope: &AgentEventEnvelope) -> Option<String> {
-        if !matches!(envelope.event, AgentEvent::RunStarted { .. }) {
-            return serde_json::to_string(envelope).ok();
-        }
-        let mut val = serde_json::to_value(envelope).ok()?;
-        if let Some(ev) = val
-            .get_mut("event")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            let report = self.renderer.sandbox_status.lock().clone();
-            if let Some(status) = report.as_ref() {
-                if let Ok(status_val) = serde_json::to_value(status) {
-                    ev.insert("sandbox_status".to_string(), status_val);
-                }
-            }
-            if let Some(summary) = self.renderer.sandbox_proxy_summary.as_deref().filter(|_| {
-                report
-                    .as_ref()
-                    .is_some_and(|s| s.mode != elfin_ir::SandboxModeKind::Off)
-            }) {
-                ev.insert(
-                    "sandbox_proxy_summary".to_string(),
-                    serde_json::Value::String(summary.to_string()),
-                );
-            }
-        }
-        serde_json::to_string(&val).ok()
+        let report = self.renderer.sandbox_status.lock().clone();
+        serialize_json_envelope(
+            envelope,
+            report.as_ref(),
+            self.renderer.sandbox_proxy_summary.as_deref(),
+        )
     }
 
     pub fn on_event(&mut self, envelope: &AgentEventEnvelope) {
@@ -470,6 +594,13 @@ impl<'a> TurnRenderer<'a> {
             self.stats.input_tokens = result.usage.input;
             self.stats.output_tokens = result.usage.output;
             self.stats.cache_read_tokens = result.usage.cache_read;
+            self.renderer
+                .telemetry
+                .lock()
+                .apply_run_usage(&result.usage);
+            if let Some(ttft_ms) = self.ttft.map(|d| d.as_millis() as u64) {
+                self.renderer.telemetry.lock().last_ttft_ms = Some(ttft_ms);
+            }
 
             if !result.unconsumed_steers.is_empty() && self.renderer.mode != ResolvedUiMode::Json {
                 self.renderer.render_error(&format!(
@@ -482,7 +613,7 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::SteerApplied { messages, .. }
                 if self.renderer.mode != ResolvedUiMode::Json =>
             {
-                self.last_proc_poll = None;
+                self.reset_collapse_state();
                 self.flush_output_before_block();
                 self.renderer
                     .render_info(&format!("{} steer(s) applied", messages.len()));
@@ -494,20 +625,22 @@ impl<'a> TurnRenderer<'a> {
             } => {
                 self.turn_saw_text_delta = false;
                 self.turn_text_start = self.assistant_text.len();
+                self.response_started_at = Instant::now();
+                self.first_token_at = None;
+                self.streamed_output_bytes = 0;
+                self.active_response_streaming = false;
             }
             AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::ThinkingDelta { delta, .. },
                 ..
             } => {
-                if self.ttft.is_none() {
-                    self.ttft = Some(self.started.elapsed());
-                }
+                self.note_delta_received(delta);
                 self.stats.thinking_deltas += 1;
                 self.current_thinking.push_str(delta);
                 self.current_thinking_chars += delta.chars().count();
                 if self.renderer.mode != ResolvedUiMode::Json {
                     if self.renderer.show_thinking {
-                        self.last_proc_poll = None;
+                        self.reset_collapse_state();
                         self.clear_live_status();
                         if !self.in_thinking_inline {
                             self.renderer
@@ -521,19 +654,7 @@ impl<'a> TurnRenderer<'a> {
                             .write_out(&self.renderer.style_tui("2;3", &clean_delta));
                         self.renderer.io.flush();
                     } else if self.renderer.mode == ResolvedUiMode::Tui {
-                        let now = Instant::now();
-                        if self.last_thinking_status_at.is_none_or(|t| {
-                            now.duration_since(t) >= std::time::Duration::from_millis(60)
-                        }) {
-                            let chars = self.current_thinking_chars;
-                            let status = self
-                                .renderer
-                                .style("2;3", &format!("  ▸ thinking... ({chars} chars)"));
-                            self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
-                            self.renderer.io.flush();
-                            self.live_status_active = true;
-                            self.last_thinking_status_at = Some(now);
-                        }
+                        self.paint_live_region(Instant::now(), false);
                     }
                 }
             }
@@ -541,18 +662,43 @@ impl<'a> TurnRenderer<'a> {
                 event: AssistantMessageEvent::TextDelta { delta, .. },
                 ..
             } => {
-                if self.ttft.is_none() {
-                    self.ttft = Some(self.started.elapsed());
-                }
+                self.note_delta_received(delta);
                 self.stats.text_deltas += 1;
                 self.turn_saw_text_delta = true;
                 self.assistant_text.push_str(delta);
                 self.emit_text_chunk(delta);
+                if self.renderer.mode == ResolvedUiMode::Tui
+                    && self
+                        .md
+                        .as_ref()
+                        .is_some_and(|md| !md.pending_line().is_empty())
+                {
+                    self.paint_live_region(Instant::now(), false);
+                }
             }
             AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::Done { message, .. },
                 ..
             } => {
+                let prompt_tokens = message.usage.input.saturating_add(message.usage.cache_read);
+                let elapsed_secs = self
+                    .first_token_at
+                    .unwrap_or(self.response_started_at)
+                    .elapsed()
+                    .as_secs_f64();
+                {
+                    let mut tel = self.renderer.telemetry.lock();
+                    if prompt_tokens > 0 {
+                        tel.last_prompt_tokens = prompt_tokens;
+                    }
+                    if let Some(ttft_ms) = self.ttft.map(|d| d.as_millis() as u64) {
+                        tel.last_ttft_ms = Some(ttft_ms);
+                    }
+                    if message.usage.output > 0 && elapsed_secs > 0.05 {
+                        tel.last_tps = Some(message.usage.output as f64 / elapsed_secs);
+                    }
+                }
+                self.active_response_streaming = false;
                 if !self.turn_saw_text_delta {
                     let fallback = message.text();
                     if !fallback.is_empty() {
@@ -577,59 +723,35 @@ impl<'a> TurnRenderer<'a> {
                 if self.progress_enabled() {
                     self.flush_output_before_block();
                     if self.renderer.mode == ResolvedUiMode::Tui {
-                        self.tick_progress();
+                        self.paint_live_region(Instant::now(), true);
                     }
                 }
             }
-            // Only counts and arrival times are used by the progress indicator.
-            AgentEvent::ToolCallOutputDelta { .. } => {}
+            AgentEvent::ToolCallOutputDelta { .. } => {
+                if self.renderer.mode == ResolvedUiMode::Tui {
+                    self.paint_live_region(Instant::now(), false);
+                }
+            }
             AgentEvent::ToolCallFinished {
                 result, metadata, ..
             } => {
                 self.evidence.observe(result, metadata.as_ref());
+                self.renderer
+                    .telemetry
+                    .lock()
+                    .apply_bg_metadata(metadata.as_ref());
                 self.finish_thinking_block();
                 self.clear_live_status();
-                let (args_preview, args_pretty) = self
+                let (raw_args_preview, args_pretty) = self
                     .pending_tool_args
                     .remove(&result.tool_call_id)
                     .unwrap_or_default();
-                let outcome_summary =
-                    crate::tool_display::summarize_tool_metadata(metadata.as_ref());
-                let is_failed = result.is_error
-                    || crate::tool_display::is_nonzero_bg_outcome(metadata.as_ref());
-                // Keep command context on start, then show process state instead of raw poll options.
-                let mut args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref())
-                {
-                    ("proc_start", Some(state))
-                        if !args_preview.is_empty() && !state.contains("(`") =>
-                    {
-                        format!("{state} · {args_preview}")
-                    }
-                    ("proc_start" | "proc_poll" | "proc_kill", Some(state)) => state.to_owned(),
-                    (_, Some(state)) if !state.is_empty() => {
-                        if args_preview.is_empty() {
-                            state.to_owned()
-                        } else if matches!(result.tool_name.as_str(), "shell") {
-                            format!("{args_preview} · {state}")
-                        } else {
-                            args_preview
-                        }
-                    }
-                    _ => args_preview,
-                };
-                if result.is_error {
-                    let err_preview = crate::tool_display::format_error_preview_line(result);
-                    if !err_preview.is_empty() {
-                        if args_preview.is_empty() {
-                            args_preview = err_preview;
-                        } else {
-                            args_preview = format!("{args_preview}: {err_preview}");
-                        }
-                    }
-                }
+                let (mut args_preview, outcome_summary, is_failed) =
+                    telemetry::compose_tool_preview(result, metadata.as_ref(), raw_args_preview);
                 let mut replace_prev_poll = false;
                 let mut next_poll_state: Option<(String, u32)> = None;
                 if result.tool_name == "proc_poll" {
+                    self.read_only_burst = None;
                     if let Some((pid, running)) =
                         crate::tool_display::background_proc_id(metadata.as_ref())
                     {
@@ -665,33 +787,79 @@ impl<'a> TurnRenderer<'a> {
                     },
                 );
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    if let Some((pid, count)) = next_poll_state {
-                        let term_w =
-                            crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(20));
-                        let plain_row = format!("  ▸ {}", item.header_summary());
-                        if display_width(&plain_row) < term_w {
-                            self.last_proc_poll = Some((pid, count, true));
+                    let term_w =
+                        crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(20));
+                    let collapsible_ro = self.renderer.mode == ResolvedUiMode::Tui
+                        && !is_failed
+                        && diff_lines.is_empty()
+                        && telemetry::ReadOnlyBurst::is_collapsible_tool(&result.tool_name);
+                    if collapsible_ro {
+                        let latest = telemetry::burst_target_label(&args_preview);
+                        let (replace_burst, line) = match self.read_only_burst.as_mut() {
+                            Some(burst) if burst.prev_single_row => {
+                                burst.record(item.id, &result.tool_name, Some(latest));
+                                (true, burst.format_summary())
+                            }
+                            _ => {
+                                let burst = telemetry::ReadOnlyBurst::new(
+                                    item.id,
+                                    &result.tool_name,
+                                    latest,
+                                );
+                                self.read_only_burst = Some(burst);
+                                let single = format_collapsed_line(
+                                    &item,
+                                    self.renderer.mode,
+                                    |code, text| self.renderer.style(code, text),
+                                );
+                                (false, single)
+                            }
+                        };
+                        if replace_burst {
+                            self.renderer.io.write_out("\x1b[1A\r\x1b[2K");
+                            let styled = self.renderer.style("2;33", &line);
+                            self.renderer.io.write_out(&styled);
+                        } else {
+                            self.renderer.io.write_out(&line);
                         }
+                        if let Some(burst) = self.read_only_burst.as_mut() {
+                            let plain_row = if burst.count() >= 2 {
+                                burst.format_summary()
+                            } else {
+                                format!("  ▸ {}", item.header_summary())
+                            };
+                            burst.prev_single_row =
+                                display_width(plain_row.trim_end_matches('\n')) < term_w;
+                        }
+                        self.renderer.io.flush();
+                    } else {
+                        self.read_only_burst = None;
+                        if let Some((pid, count)) = next_poll_state {
+                            let plain_row = format!("  ▸ {}", item.header_summary());
+                            if display_width(&plain_row) < term_w {
+                                self.last_proc_poll = Some((pid, count, true));
+                            }
+                        }
+                        if replace_prev_poll {
+                            self.renderer.io.write_out("\x1b[1A\r\x1b[2K");
+                        }
+                        let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
+                            self.renderer.style(code, text)
+                        });
+                        self.renderer.io.write_out(&msg);
+                        if self.renderer.mode == ResolvedUiMode::Tui
+                            && !result.is_error
+                            && !diff_lines.is_empty()
+                        {
+                            let preview = crate::tool_display::format_diff_preview(
+                                self.renderer.mode,
+                                &diff_lines,
+                                |code, text| self.renderer.style(code, text),
+                            );
+                            self.renderer.io.write_out(&preview);
+                        }
+                        self.renderer.io.flush();
                     }
-                    if replace_prev_poll {
-                        self.renderer.io.write_out("\x1b[1A\r\x1b[2K");
-                    }
-                    let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
-                        self.renderer.style(code, text)
-                    });
-                    self.renderer.io.write_out(&msg);
-                    if self.renderer.mode == ResolvedUiMode::Tui
-                        && !result.is_error
-                        && !diff_lines.is_empty()
-                    {
-                        let preview = crate::tool_display::format_diff_preview(
-                            self.renderer.mode,
-                            &diff_lines,
-                            |code, text| self.renderer.style(code, text),
-                        );
-                        self.renderer.io.write_out(&preview);
-                    }
-                    self.renderer.io.flush();
                 }
             }
             AgentEvent::ContextCompacted {
@@ -701,22 +869,15 @@ impl<'a> TurnRenderer<'a> {
                 summarizer_degraded,
                 ..
             } => {
+                self.renderer.telemetry.lock().last_prompt_tokens = *tokens_after as u64;
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.flush_output_before_block();
-                    let stage_label = match stage {
-                        CompactionStage::MicroPrune => "micro_prune",
-                        CompactionStage::HardCompact => "hard_compact",
-                        CompactionStage::OverflowShrink => "overflow_shrink",
-                        CompactionStage::None => "none",
-                    };
-                    let degraded_tag = if *summarizer_degraded {
-                        " (degraded digest fallback)"
-                    } else {
-                        ""
-                    };
-                    let line = format!(
-                        "  [context compacted: {stage_label}, {tokens_before} -> {tokens_after} tok{degraded_tag}]\n"
+                    let line = format_compacted_line(
+                        *stage,
+                        *tokens_before,
+                        *tokens_after,
+                        *summarizer_degraded,
                     );
                     let code = if *summarizer_degraded { "33" } else { "2" };
                     self.renderer
@@ -734,23 +895,15 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json && status != "allow" {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.clear_live_status();
-                    let detail = summary
-                        .as_deref()
-                        .map(|s| format!(": {}", sanitize_terminal_text(s)))
-                        .unwrap_or_default();
-                    let line = format!(
-                        "  [hook {} `{}` {} ({elapsed_ms}ms)]{detail}\n",
-                        event.display_name(),
-                        sanitize_terminal_text(id),
-                        sanitize_terminal_text(status)
+                    let (code, line) = format_hook_executed_line(
+                        *event,
+                        id,
+                        status,
+                        *elapsed_ms,
+                        summary.as_deref(),
                     );
-                    let code = if status == "blocked" || status == "denied" {
-                        "33"
-                    } else {
-                        "31"
-                    };
                     self.renderer
                         .io
                         .write_out(&self.renderer.style_tui(code, &line));
@@ -769,7 +922,7 @@ impl<'a> TurnRenderer<'a> {
                 self.md = (self.renderer.mode == ResolvedUiMode::Tui)
                     .then(|| MarkdownStreamRenderer::new(self.renderer.color_enabled));
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.clear_live_status();
                     if self.in_thinking_inline {
                         self.renderer.io.write_out("\n");
@@ -801,7 +954,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line = format!(
                         "  [context overflow: retry #{attempt} (level {compaction_level})]\n"
@@ -819,34 +972,16 @@ impl<'a> TurnRenderer<'a> {
                     self.last_error = Some(reason.clone());
                 }
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     if let Some(reason) = incomplete {
                         self.renderer.render_error(&reason);
                     } else if self.renderer.show_metrics {
-                        let tps = if total.as_secs_f64() > 0.0 {
-                            result.usage.output as f64 / total.as_secs_f64()
-                        } else {
-                            0.0
-                        };
-                        let cache_hit =
-                            cache_hit_display(result.usage.input, result.usage.cache_read);
-                        let cost_part = result
-                            .usage
-                            .cost
-                            .filter(|c| c.total.is_finite() && c.total > 0.0)
-                            .map(|c| format!(" cost=${:.4}", c.total))
-                            .unwrap_or_default();
-                        let summary = format!(
-                            "  [ok | ttft={}ms total={}ms tps={:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={}{cost_part}]\n",
+                        let summary = format_run_completed_metrics(
                             self.stats.ttft_ms,
                             self.stats.total_ms,
-                            tps,
-                            result.turns,
-                            result.usage.input,
-                            result.usage.output,
-                            result.usage.cache_read,
-                            cache_hit
+                            total.as_secs_f64(),
+                            result,
                         );
                         self.renderer
                             .io
@@ -862,7 +997,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line = format!(
                         "  [cache miss: {cause:?} · {missed_tokens}/{prompt_tokens} tokens]\n"
@@ -875,7 +1010,7 @@ impl<'a> TurnRenderer<'a> {
             }
             AgentEvent::CompactionThrash { rewrite_turns, .. } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line =
                         format!("  [warning: compaction thrash across turns {rewrite_turns:?}]\n");
@@ -886,7 +1021,7 @@ impl<'a> TurnRenderer<'a> {
                 }
             }
             AgentEvent::RunFailed { error, .. } => {
-                self.last_proc_poll = None;
+                self.reset_collapse_state();
                 let err_msg = sanitize_terminal_text(&format!(
                     "{}: {}",
                     format_engine_error_kind(error.kind),
@@ -905,7 +1040,7 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::RunCancelled { .. } => {
                 self.last_error = Some("run cancelled".to_string());
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.last_proc_poll = None;
+                    self.reset_collapse_state();
                     self.finish_thinking_block();
                     self.clear_live_status();
                     self.flush_markdown();
@@ -914,7 +1049,7 @@ impl<'a> TurnRenderer<'a> {
                 }
             }
             AgentEvent::RunBudgetExceeded { reason, .. } => {
-                self.last_proc_poll = None;
+                self.reset_collapse_state();
                 let msg = sanitize_terminal_text(&format!(
                     "budget exceeded: {}",
                     format_budget_reason(*reason)

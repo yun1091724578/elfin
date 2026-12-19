@@ -159,8 +159,8 @@ fn turn_renderer_folds_thinking_and_tools_hides_results_and_shows_conclusions() 
         "tool output deltas must not be displayed: {out}"
     );
     assert!(
-        !out.contains("not found inside workspace"),
-        "tool execution results must not be displayed: {out}"
+        out.contains("read_file path=src/main.rs: not found inside workspace"),
+        "tool error calls must surface a concise single-line failure preview: {out}"
     );
     assert!(
         out.contains("Final conclusion: file is missing."),

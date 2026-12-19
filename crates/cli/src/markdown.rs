@@ -27,6 +27,14 @@ impl MarkdownStreamRenderer {
         }
     }
 
+    pub fn pending_line(&self) -> &str {
+        &self.pending_line
+    }
+
+    pub fn set_max_width(&mut self, max_width: usize) {
+        self.max_width = max_width.max(30);
+    }
+
     pub fn push(&mut self, delta: &str) -> String {
         if delta.is_empty() {
             return String::new();

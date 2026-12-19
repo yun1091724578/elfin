@@ -354,14 +354,25 @@ impl CliService {
             state.header.permission_mode.unwrap_or_default(),
         )
         .label();
-        let prefix = state.renderer.prompt_prefix(&state.session_id);
-        let mode_hint = format!(
-            "access: {access_label}  |  perm: {}  |  Shift+Tab: perm  |  Ctrl+O: expand  |  Ctrl+S: steer (running)  |  Shift+Enter: newline",
-            state
-                .header
-                .permission_mode
-                .map_or("unknown", |mode| mode.label())
+        let perm_label = state
+            .header
+            .permission_mode
+            .map_or("unknown", |mode| mode.label());
+        state.renderer.update_status_posture(
+            &state.current_model,
+            state.active_settings.reasoning,
+            access_label,
+            perm_label,
         );
+        let prefix = state.renderer.prompt_prefix(&state.session_id);
+        let term_cols = crossterm::terminal::size()
+            .map(|(w, _)| usize::from(w).saturating_sub(3).max(20))
+            .unwrap_or(96);
+        let status_line = state.renderer.format_status_line(term_cols);
+        let mode_hint = match crate::status_line::format_idle_shortcut_hint(term_cols) {
+            Some(hints) => format!("{status_line}\n{hints}"),
+            None => status_line,
+        };
         let (prompt_res, prompt_interrupted) = run_cancellable_by_sigint(
             &state.interactive_cancel,
             &mut state.sigint_rx,
@@ -452,6 +463,22 @@ impl CliService {
         };
         let mut req = RunRequest::user_text(&state.session_id, user_prompt);
         req.read_only_mode = state.header.read_only;
+        let access_label = elfin_ir::AccessProfile::from_posture(
+            state.header.read_only,
+            state.header.sandbox_status.mode,
+            state.header.permission_mode.unwrap_or_default(),
+        )
+        .label();
+        let perm_label = state
+            .header
+            .permission_mode
+            .map_or("unknown", |mode| mode.label());
+        state.renderer.update_status_posture(
+            &state.current_model,
+            state.active_settings.reasoning,
+            access_label,
+            perm_label,
+        );
         elfin_ir::ReasoningSetting::apply_to(
             state.active_settings.reasoning,
             &mut req.provider_options,

@@ -1,25 +1,31 @@
 mod fold_inspector;
 mod guard;
+mod history_edit;
+mod live_region;
 mod state;
 mod terminal;
+mod text_util;
 
 pub use fold_inspector::{inspect_folds_crossterm, FoldInspectEntry};
 pub(crate) use guard::{
     flush_coordinated, steer_prompt_active, write_stderr_coordinated, write_stdout_coordinated,
 };
 pub use guard::{is_raw_mode_active, restore_terminal_state};
+pub(crate) use live_region::{FrameLine, LiveFrame, LiveRegion};
 pub(crate) use state::MAX_HISTORY_ENTRIES;
 pub use state::{
-    append_history_sync, char_display_width, default_history_path, display_width,
-    load_history_sync, mask_sensitive_input, sanitize_terminal_text,
-    scan_workspace_files_cancellable, scan_workspace_files_sync, should_record_history,
-    CompletionItem, EditorState, PromptOutcome,
+    default_history_path, load_history_sync, CompletionItem, EditorState, PromptOutcome,
 };
 pub(crate) use terminal::read_prompt_crossterm_preserving_draft;
 pub use terminal::{
     read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_secret_line_crossterm,
     read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
     watch_interrupt_or_steer_crossterm, LiveControlSync, PromptReadParams, SteerInputOutcome,
+};
+pub use text_util::{
+    append_history_sync, char_display_width, display_width, mask_sensitive_input,
+    sanitize_terminal_text, scan_workspace_files_cancellable, scan_workspace_files_sync,
+    should_record_history,
 };
 
 #[cfg(test)]
@@ -285,5 +291,65 @@ mod tests {
         vert.move_line_up();
         vert.move_line_down();
         assert_eq!(vert.cursor_byte(), "0123456789\n".len());
+    }
+
+    #[test]
+    fn undo_redo_kill_ring_and_reverse_search_preserve_drafts_and_pastes() {
+        let mut st = EditorState::new(vec![
+            "fix typo in README".to_string(),
+            "run cargo test --all".to_string(),
+            "check fmt and clippy".to_string(),
+        ]);
+        st.insert_char('a');
+        st.insert_char('b');
+        st.insert_char('c');
+        st.insert_pasted("p1\np2\np3\np4");
+        assert_eq!(st.text(), "abc[paste #1 +4 lines]");
+
+        // Layered Esc clear is undoable including paste payload.
+        st.clear_with_undo();
+        assert_eq!(st.text(), "");
+        assert!(st.undo());
+        assert_eq!(st.expand_pastes(), "abcp1\np2\np3\np4");
+        assert!(st.redo());
+        assert_eq!(st.text(), "");
+        assert!(st.undo());
+
+        // KillRing coalesces consecutive kills and expands pastes losslessly.
+        st.clear_to_line_start();
+        assert_eq!(st.text(), "");
+        assert!(st.yank());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
+
+        // Second kill entry enables Alt+Y yank-pop rotation.
+        st.clear_with_undo();
+        st.insert_str("second kill");
+        st.clear_to_line_start();
+        assert!(st.yank());
+        assert_eq!(st.text(), "second kill");
+        assert!(st.yank_pop());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
+
+        // Ctrl+R inline reverse search prioritizes literal substring over fuzzy and restores draft on Esc.
+        st.start_or_next_reverse_search();
+        assert!(st.in_reverse_search());
+        for ch in "cargo".chars() {
+            st.reverse_search_push_char(ch);
+        }
+        assert_eq!(st.text(), "run cargo test --all");
+        assert!(st.reverse_search_line().unwrap().contains("cargo"));
+        assert!(st.cancel_reverse_search());
+        assert!(!st.in_reverse_search());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
+
+        // Accepting a reverse-search hit leaves it editable and undoable.
+        st.start_or_next_reverse_search();
+        for ch in "fmt".chars() {
+            st.reverse_search_push_char(ch);
+        }
+        st.accept_reverse_search();
+        assert_eq!(st.text(), "check fmt and clippy");
+        assert!(st.undo());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
     }
 }

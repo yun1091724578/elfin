@@ -91,6 +91,7 @@ impl ConversationView {
         header.total_in = 0;
         header.total_out = 0;
         header.total_cache_read = 0;
+        renderer.reset_session_telemetry();
         renderer.folds().clear();
     }
 }

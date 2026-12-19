@@ -73,3 +73,102 @@ pub(super) fn format_budget_reason(reason: elfin_ir::BudgetExceededReason) -> &'
         R::MaxCostUsd => "cost budget reached",
     }
 }
+
+pub(super) fn format_compacted_line(
+    stage: elfin_engine::CompactionStage,
+    tokens_before: usize,
+    tokens_after: usize,
+    summarizer_degraded: bool,
+) -> String {
+    use elfin_engine::CompactionStage;
+    let stage_label = match stage {
+        CompactionStage::MicroPrune => "micro_prune",
+        CompactionStage::HardCompact => "hard_compact",
+        CompactionStage::OverflowShrink => "overflow_shrink",
+        CompactionStage::None => "none",
+    };
+    let degraded_tag = if summarizer_degraded {
+        " (degraded digest fallback)"
+    } else {
+        ""
+    };
+    format!("  [context compacted: {stage_label}, {tokens_before} -> {tokens_after} tok{degraded_tag}]\n")
+}
+
+pub(super) fn format_run_completed_metrics(
+    ttft_ms: u64,
+    total_ms: u64,
+    total_secs: f64,
+    result: &elfin_ir::RunResult,
+) -> String {
+    let tps = if total_secs > 0.0 {
+        result.usage.output as f64 / total_secs
+    } else {
+        0.0
+    };
+    let cache_hit = cache_hit_display(result.usage.input, result.usage.cache_read);
+    let cost_part = result
+        .usage
+        .cost
+        .filter(|c| c.total.is_finite() && c.total > 0.0)
+        .map(|c| format!(" cost=${:.4}", c.total))
+        .unwrap_or_default();
+    format!(
+        "  [ok | ttft={ttft_ms}ms total={total_ms}ms tps={tps:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={cache_hit}{cost_part}]\n",
+        result.turns, result.usage.input, result.usage.output, result.usage.cache_read
+    )
+}
+
+pub(super) fn format_hook_executed_line(
+    event: elfin_ir::HookEvent,
+    id: &str,
+    status: &str,
+    elapsed_ms: u64,
+    summary: Option<&str>,
+) -> (&'static str, String) {
+    let detail = summary
+        .map(|s| format!(": {}", sanitize_terminal_text(s)))
+        .unwrap_or_default();
+    let line = format!(
+        "  [hook {} `{}` {} ({elapsed_ms}ms)]{detail}\n",
+        event.display_name(),
+        sanitize_terminal_text(id),
+        sanitize_terminal_text(status)
+    );
+    let code = if status == "blocked" || status == "denied" {
+        "33"
+    } else {
+        "31"
+    };
+    (code, line)
+}
+
+pub(super) fn serialize_json_envelope(
+    envelope: &elfin_engine::AgentEventEnvelope,
+    sandbox_status: Option<&elfin_ir::SandboxStatusReport>,
+    sandbox_proxy_summary: Option<&str>,
+) -> Option<String> {
+    if !matches!(envelope.event, elfin_engine::AgentEvent::RunStarted { .. }) {
+        return serde_json::to_string(envelope).ok();
+    }
+    let mut val = serde_json::to_value(envelope).ok()?;
+    if let Some(ev) = val
+        .get_mut("event")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(status) = sandbox_status {
+            if let Ok(status_val) = serde_json::to_value(status) {
+                ev.insert("sandbox_status".to_string(), status_val);
+            }
+        }
+        if let Some(summary) = sandbox_proxy_summary
+            .filter(|_| sandbox_status.is_some_and(|s| s.mode != elfin_ir::SandboxModeKind::Off))
+        {
+            ev.insert(
+                "sandbox_proxy_summary".to_string(),
+                serde_json::Value::String(summary.to_string()),
+            );
+        }
+    }
+    serde_json::to_string(&val).ok()
+}

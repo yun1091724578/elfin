@@ -1,7 +1,7 @@
-use super::guard::{RawModeGuard, SteerPromptGuard, SyncOutputGuard};
-use super::state::{
-    char_display_width, mask_sensitive_input, sanitize_terminal_text, EditorState, PromptOutcome,
-};
+use super::guard::{RawModeGuard, SteerPromptGuard};
+use super::live_region::{FrameLine, LiveFrame, LiveRegion};
+use super::state::{EditorState, PromptOutcome};
+use super::text_util::{char_display_width, mask_sensitive_input, sanitize_terminal_text};
 use corin::core::sync::{Condvar, Mutex};
 use corin::core::CancelToken;
 use crossterm::cursor::{MoveToColumn, MoveUp};
@@ -30,19 +30,12 @@ pub struct LiveControlSync<'a> {
     pub pending_draft: Option<&'a Mutex<Option<String>>>,
 }
 
-struct RenderedBlock {
-    total_rows: u16,
-    cursor_row_from_top: u16,
-}
-
-fn clear_rendered_block(out: &mut impl Write, prev: &RenderedBlock) {
-    if prev.total_rows == 0 {
-        return;
+fn clear_rendered_block(out: &mut impl Write, region: &mut LiveRegion) {
+    let seq = region.take_clear_sequence();
+    if !seq.is_empty() {
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
     }
-    if prev.cursor_row_from_top > 0 {
-        let _ = execute!(out, MoveUp(prev.cursor_row_from_top));
-    }
-    let _ = execute!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown));
 }
 
 /// Compute exact terminal visual rows and ending column for a single logical line with
@@ -86,16 +79,12 @@ pub(crate) fn should_treat_enter_as_paste_newline(
 
 fn redraw_editor(
     out: &mut impl Write,
-    prev: &RenderedBlock,
+    region: &mut LiveRegion,
     prompt_prefix: &str,
     prompt_cols: u16,
     mode_hint: &str,
     state: &EditorState,
-) -> RenderedBlock {
-    let mut sync = SyncOutputGuard::begin(out);
-    let out = sync.writer();
-    clear_rendered_block(out, prev);
-
+) {
     let (masked_text, masked_cursor) = mask_sensitive_input(state.text(), state.cursor_byte());
     let text = masked_text.as_str();
     let lines: Vec<&str> = text.split('\n').collect();
@@ -104,10 +93,11 @@ fn redraw_editor(
     let cursor_line_idx = before_cursor.bytes().filter(|&b| b == b'\n').count();
     let line_start_byte = before_cursor.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let clean_before_cursor = sanitize_terminal_text(&before_cursor[line_start_byte..]);
-    let term_w = size().map(|(w, _)| usize::from(w).max(20)).unwrap_or(80);
+    let term_w_u16 = size().map(|(w, _)| w.max(20)).unwrap_or(80);
+    let term_w = usize::from(term_w_u16);
+    let mut frame_lines = Vec::new();
     let mut visual_rows_before_cursor = 0u16;
     let mut cursor_col = 0u16;
-    let mut total_text_rows = 0u16;
     for (idx, line) in lines.iter().enumerate() {
         let prefix_w = if idx == 0 {
             usize::from(prompt_cols)
@@ -124,15 +114,23 @@ fn redraw_editor(
                 visual_rows_before_cursor.saturating_add(cur_rows.saturating_sub(1));
             cursor_col = cur_c;
         }
-        total_text_rows = total_text_rows.saturating_add(wrapped);
-        if idx == 0 {
-            let _ = write!(out, "{prompt_prefix}{clean_line}\r\n");
+        let rendered = if idx == 0 {
+            format!("{prompt_prefix}{clean_line}")
         } else {
-            let _ = write!(out, "  · {clean_line}\r\n");
-        }
+            format!("  · {clean_line}")
+        };
+        frame_lines.push(FrameLine::new(rendered, wrapped));
     }
 
-    let mut comp_rows = 0u16;
+    if let Some(search_line) = state.reverse_search_line() {
+        let clean_search = sanitize_terminal_text(&search_line);
+        let (wrapped, _) = measure_wrapped_line(2, &clean_search, term_w);
+        frame_lines.push(FrameLine::new(
+            format!("  \x1b[33m{clean_search}\x1b[0m"),
+            wrapped,
+        ));
+    }
+
     for (idx, item) in state.completions().iter().enumerate() {
         let marker = if idx == state.completion_idx() {
             "▸"
@@ -141,27 +139,32 @@ fn redraw_editor(
         };
         let clean_label = sanitize_terminal_text(&item.label);
         let (wrapped, _) = measure_wrapped_line(4, &clean_label, term_w);
-        comp_rows = comp_rows.saturating_add(wrapped);
-        let _ = write!(out, "  \x1b[36m{marker} {clean_label}\x1b[0m\r\n");
+        frame_lines.push(FrameLine::new(
+            format!("  \x1b[36m{marker} {clean_label}\x1b[0m"),
+            wrapped,
+        ));
     }
 
-    let clean_hint = sanitize_terminal_text(mode_hint);
-    let (hint_rows, _) = measure_wrapped_line(2, &clean_hint, term_w);
-    let _ = write!(out, "  \x1b[2m{clean_hint}\x1b[0m");
-    let total_rows = total_text_rows
-        .saturating_add(comp_rows)
-        .saturating_add(hint_rows);
-    let rows_up = total_rows.saturating_sub(1 + visual_rows_before_cursor);
-    if rows_up > 0 {
-        let _ = execute!(out, MoveUp(rows_up));
+    for (hint_idx, hint_line) in mode_hint.split('\n').enumerate() {
+        let clean_hint = sanitize_terminal_text(hint_line);
+        let (hint_rows, _) = measure_wrapped_line(2, &clean_hint, term_w);
+        let code = if hint_idx == 0 { "2;36" } else { "2" };
+        frame_lines.push(FrameLine::new(
+            format!("  \x1b[{code}m{clean_hint}\x1b[0m"),
+            hint_rows,
+        ));
     }
-    let _ = execute!(out, MoveToColumn(cursor_col));
-    drop(sync);
 
-    RenderedBlock {
-        total_rows,
-        cursor_row_from_top: visual_rows_before_cursor,
-    }
+    region.render_immediate_to(
+        out,
+        &LiveFrame {
+            lines: frame_lines,
+            cursor_row_from_top: visual_rows_before_cursor,
+            cursor_col,
+            hide_cursor: false,
+            term_w: term_w_u16,
+        },
+    );
 }
 
 pub struct PromptReadParams<'a> {
@@ -219,13 +222,10 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
         state.insert_str(&sanitize_terminal_text(draft));
     }
     let mut out = io::stdout();
-    let mut rendered = RenderedBlock {
-        total_rows: 0,
-        cursor_row_from_top: 0,
-    };
-    rendered = redraw_editor(
+    let mut region = LiveRegion::new();
+    redraw_editor(
         &mut out,
-        &rendered,
+        &mut region,
         prompt_prefix,
         prompt_cols,
         mode_hint,
@@ -237,7 +237,7 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
 
     loop {
         if cancel.is_cancelled() {
-            clear_rendered_block(&mut out, &rendered);
+            clear_rendered_block(&mut out, &mut region);
             return Err("cancelled".to_string());
         }
         let has_event = poll(Duration::from_millis(40)).map_err(|e| format!("poll event: {e}"))?;
@@ -283,10 +283,47 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                         burst_buf.clear();
                     }
 
+                    if state.in_reverse_search() {
+                        match code {
+                            KeyCode::Char('r') if ctrl => {
+                                state.start_or_next_reverse_search();
+                                dirty = true;
+                            }
+                            KeyCode::Esc => {
+                                state.cancel_reverse_search();
+                                dirty = true;
+                            }
+                            KeyCode::Enter => {
+                                state.accept_reverse_search();
+                                dirty = true;
+                            }
+                            KeyCode::Backspace => {
+                                state.reverse_search_backspace();
+                                dirty = true;
+                            }
+                            KeyCode::Char('c') if ctrl => {
+                                state.cancel_reverse_search();
+                                dirty = true;
+                            }
+                            KeyCode::Char(ch) if !ctrl && !alt => {
+                                state.reverse_search_push_char(ch);
+                                dirty = true;
+                            }
+                            _ => {
+                                state.accept_reverse_search();
+                                dirty = true;
+                            }
+                        }
+                        if !poll(Duration::ZERO).unwrap_or(false) {
+                            break;
+                        }
+                        continue;
+                    }
+
                     match code {
                         KeyCode::BackTab => {
                             let draft = state.expand_pastes();
-                            clear_rendered_block(&mut out, &rendered);
+                            clear_rendered_block(&mut out, &mut region);
                             let _ = out.flush();
                             return Ok((
                                 PromptOutcome::CyclePermissionMode,
@@ -320,15 +357,15 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                                 let display_raw = state.text().to_string();
                                 let submitted = state.expand_pastes();
                                 state.close_completions();
-                                rendered = redraw_editor(
+                                redraw_editor(
                                     &mut out,
-                                    &rendered,
+                                    &mut region,
                                     prompt_prefix,
                                     prompt_cols,
                                     mode_hint,
                                     &state,
                                 );
-                                clear_rendered_block(&mut out, &rendered);
+                                clear_rendered_block(&mut out, &mut region);
                                 let (display_submitted, _) =
                                     mask_sensitive_input(&display_raw, display_raw.len());
                                 for (idx, line) in display_submitted.split('\n').enumerate() {
@@ -423,25 +460,50 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                             state.kill_to_line_end();
                             dirty = true;
                         }
+                        KeyCode::Char('r') if ctrl => {
+                            burst_chars = 0;
+                            state.start_or_next_reverse_search();
+                            dirty = true;
+                        }
+                        KeyCode::Char('z' | '_') if ctrl => {
+                            burst_chars = 0;
+                            let _ = state.undo();
+                            dirty = true;
+                        }
+                        KeyCode::Char('z') if alt => {
+                            burst_chars = 0;
+                            let _ = state.redo();
+                            dirty = true;
+                        }
+                        KeyCode::Char('y') if ctrl => {
+                            burst_chars = 0;
+                            let _ = state.yank();
+                            dirty = true;
+                        }
+                        KeyCode::Char('y') if alt => {
+                            burst_chars = 0;
+                            let _ = state.yank_pop();
+                            dirty = true;
+                        }
                         KeyCode::Char('c') if ctrl => {
                             if state.text().is_empty() {
-                                clear_rendered_block(&mut out, &rendered);
+                                clear_rendered_block(&mut out, &mut region);
                                 let _ = write!(out, "{prompt_prefix}^C\r\n");
                                 let _ = out.flush();
                                 return Ok((PromptOutcome::Interrupt, None));
                             }
                             burst_chars = 0;
-                            state.clear();
+                            state.clear_with_undo();
                             dirty = true;
                         }
                         KeyCode::Char('d') if ctrl && state.text().is_empty() => {
-                            clear_rendered_block(&mut out, &rendered);
+                            clear_rendered_block(&mut out, &mut region);
                             let _ = out.flush();
                             return Ok((PromptOutcome::Eof, None));
                         }
                         KeyCode::Char('o') if ctrl => {
                             let draft = state.expand_pastes();
-                            clear_rendered_block(&mut out, &rendered);
+                            clear_rendered_block(&mut out, &mut region);
                             let _ = out.flush();
                             return Ok((
                                 PromptOutcome::OpenFoldInspector,
@@ -450,10 +512,12 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                         }
                         KeyCode::Esc => {
                             burst_chars = 0;
-                            if !state.completions().is_empty() {
-                                state.close_completions();
-                            } else {
-                                state.clear();
+                            if !state.cancel_reverse_search() {
+                                if !state.completions().is_empty() {
+                                    state.close_completions();
+                                } else {
+                                    state.clear_with_undo();
+                                }
                             }
                             dirty = true;
                         }
@@ -495,10 +559,12 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
             burst_buf.clear();
         }
         if dirty {
-            state.update_completions(slash_cmds, workspace_files);
-            rendered = redraw_editor(
+            if !state.in_reverse_search() {
+                state.update_completions(slash_cmds, workspace_files);
+            }
+            redraw_editor(
                 &mut out,
-                &rendered,
+                &mut region,
                 prompt_prefix,
                 prompt_cols,
                 mode_hint,
@@ -916,7 +982,7 @@ fn read_steer_line_crossterm(
                         }
                         KeyCode::Backspace => {
                             if let Some(ch) = buf.pop() {
-                                let cols = super::state::char_display_width(ch).max(1);
+                                let cols = char_display_width(ch).max(1);
                                 let erase = "\x08 \x08".repeat(cols);
                                 guard.write_live(&erase);
                             }
