@@ -125,8 +125,13 @@ mod tests {
         assert!(list.check(&cli, WEB_SERVICE_KEY, "search").is_err());
         assert!(list.check(&cli, WEB_SERVICE_KEY, "fetch").is_err());
 
-        // Approval, sandbox, and web plugins have zero outbound grants.
-        for leaf in ["elfin-approval", "elfin-sandbox", "elfin-web"] {
+        // Approval, sandbox, web, and hooks plugins have zero outbound grants.
+        for leaf in [
+            "elfin-approval",
+            "elfin-sandbox",
+            "elfin-web",
+            "elfin-hooks",
+        ] {
             let caller = plugin_caller(leaf);
             assert!(list.check(&caller, TOOLS_SERVICE_KEY, "execute").is_err());
             assert!(list.check(&caller, ENGINE_SERVICE_KEY, "run").is_err());
@@ -134,5 +139,20 @@ mod tests {
                 .check(&caller, PERMISSION_SERVICE_KEY, "get_mode")
                 .is_err());
         }
+        assert!(list
+            .check(&engine, elfin_ir::HOOKS_SERVICE_KEY, "run")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::HOOKS_SERVICE_KEY, "status")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::HOOKS_SERVICE_KEY, "trust_project")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::HOOKS_SERVICE_KEY, "revoke_project")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::HOOKS_SERVICE_KEY, "run")
+            .is_err());
     }
 }

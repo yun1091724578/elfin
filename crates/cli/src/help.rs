@@ -36,6 +36,7 @@ pub fn cli_help_text() -> String {
         "                             Worker and MCP process boundaries require a restart to change.\n",
         "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
         "  --no-web                   Disable web_search and web_fetch tools (web@1 plugin)\n",
+        "  --no-hooks                 Disable user and project lifecycle hooks (hooks@1 plugin)\n",
         "  --sandbox-mode <mode>      OS sandbox mode: workspace (default) | off\n",
         "  --no-sandbox               Disable OS sandbox (alias for --sandbox-mode off)\n",
         "  --sandbox-allow-network    Allow host network inside workspace sandbox (reported as partial)\n",

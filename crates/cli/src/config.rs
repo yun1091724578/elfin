@@ -271,6 +271,7 @@ pub struct CliArgs {
     pub trace_jsonl: Option<String>,
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
     pub no_web: bool,
+    pub no_hooks: bool,
     pub web_config: Option<elfin_web::WebPluginConfig>,
     pub prompts: Vec<String>,
 }
@@ -363,6 +364,7 @@ impl Default for CliArgs {
             trace_jsonl: None,
             mcp_servers: Vec::new(),
             no_web: false,
+            no_hooks: false,
             web_config: None,
             prompts: Vec::new(),
         }
@@ -653,6 +655,7 @@ impl CliArgs {
                 }
                 "--no-tools" | "--chat-only" => args.workspace = None,
                 "--no-web" => args.no_web = true,
+                "--no-hooks" => args.no_hooks = true,
                 "--isolate-tools" => args.isolate_tools = true,
                 "--enable-shell" | "--no-shell" => {
                     args.no_shell_explicit = arg == "--no-shell";

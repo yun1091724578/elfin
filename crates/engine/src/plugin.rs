@@ -161,6 +161,7 @@ impl Plugin for EnginePlugin {
             APPROVAL_SERVICE_KEY.to_string(),
             elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             PERMISSION_SERVICE_KEY.to_string(),
+            elfin_ir::HOOKS_SERVICE_KEY.to_string(),
             CONTEXT_SERVICE_KEY.to_string(),
         ]
     }

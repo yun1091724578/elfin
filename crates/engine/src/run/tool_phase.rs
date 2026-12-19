@@ -686,6 +686,10 @@ async fn handle_segment_selection(
             }
             state
                 .sink
+                .emit_hook_records(exec.hook_records, &state.budget)
+                .await;
+            state
+                .sink
                 .emit(
                     AgentEvent::ToolCallFinished {
                         turn,
@@ -871,6 +875,10 @@ async fn drain_in_flight_on_abort(
                 results[idx] = Some(exec.message.clone());
                 state
                     .sink
+                    .emit_hook_records(exec.hook_records, &state.budget)
+                    .await;
+                state
+                    .sink
                     .emit(
                         AgentEvent::ToolCallFinished {
                             turn,
@@ -894,6 +902,10 @@ async fn drain_in_flight_on_abort(
                         state.budget.record_tool_dispatched();
                     }
                     results[idx] = Some(exec.message.clone());
+                    state
+                        .sink
+                        .emit_hook_records(exec.hook_records, &state.budget)
+                        .await;
                     state
                         .sink
                         .emit(

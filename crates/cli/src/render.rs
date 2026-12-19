@@ -822,6 +822,37 @@ impl<'a> TurnRenderer<'a> {
                     self.renderer.io.flush();
                 }
             }
+            AgentEvent::HookExecuted {
+                event,
+                id,
+                status,
+                elapsed_ms,
+                summary,
+                ..
+            } => {
+                if self.renderer.mode != ResolvedUiMode::Json && status != "allow" {
+                    self.clear_live_status();
+                    let detail = summary
+                        .as_deref()
+                        .map(|s| format!(": {}", sanitize_terminal_text(s)))
+                        .unwrap_or_default();
+                    let line = format!(
+                        "  [hook {} `{}` {} ({elapsed_ms}ms)]{detail}\n",
+                        event.display_name(),
+                        sanitize_terminal_text(id),
+                        sanitize_terminal_text(status)
+                    );
+                    let code = if status == "blocked" || status == "denied" {
+                        "33"
+                    } else {
+                        "31"
+                    };
+                    self.renderer
+                        .io
+                        .write_out(&self.renderer.style_tui(code, &line));
+                    self.renderer.io.flush();
+                }
+            }
             AgentEvent::TurnWithdrawn {
                 turn,
                 reason,

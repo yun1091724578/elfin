@@ -147,6 +147,28 @@ impl EventSink {
     /// - Reliable lifecycle events flush any buffered delta first, wait on the bounded channel
     ///   raced against `budget` (cancel + wall deadline), and notify read-only observers within a
     ///   bounded timeout.
+    pub(crate) async fn emit_hook_records(
+        &mut self,
+        records: Vec<elfin_ir::HookExecutionRecord>,
+        budget: &BudgetGuard,
+    ) {
+        for rec in records {
+            self.emit(
+                AgentEvent::HookExecuted {
+                    event: rec.event,
+                    scope: rec.scope,
+                    id: rec.id,
+                    status: rec.status,
+                    elapsed_ms: rec.elapsed_ms,
+                    exit_code: rec.exit_code,
+                    summary: rec.summary,
+                },
+                budget,
+            )
+            .await;
+        }
+    }
+
     pub(crate) async fn emit(&mut self, event: AgentEvent, budget: &BudgetGuard) {
         if let Some((turn, content_index, kind, delta, partial_arguments)) =
             extract_hot_delta(&event)

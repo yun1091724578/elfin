@@ -7,7 +7,8 @@ use corin::core::{
     to_error_payload, AsyncStream, BoxFuture, CallOptions, CancelToken, Ctx, ResolveError,
 };
 use elfin_contracts::{
-    EngineContractClient, PermissionContractClient, ProviderContractClient, WebContractClient,
+    EngineContractClient, HookContractClient, PermissionContractClient, ProviderContractClient,
+    WebContractClient,
 };
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
 use elfin_ir::{
@@ -127,6 +128,7 @@ pub struct CliService {
     pub(crate) provider_client: Option<ProviderContractClient>,
     pub(crate) permission_client: Option<PermissionContractClient>,
     pub(crate) web_client: Option<WebContractClient>,
+    pub(crate) hooks_client: Option<HookContractClient>,
     pub(crate) provider_config_updater: Option<ProviderConfigUpdater>,
     pub(crate) shell_toggle: Option<ShellToggleFn>,
     pub(crate) web_toggle: Option<WebToggleFn>,
@@ -152,6 +154,7 @@ impl CliService {
             provider_client: None,
             permission_client: None,
             web_client: None,
+            hooks_client: None,
             provider_config_updater: None,
             shell_toggle: None,
             web_toggle: None,
@@ -191,6 +194,11 @@ impl CliService {
 
     pub fn with_web_client(mut self, client: Option<WebContractClient>) -> Self {
         self.web_client = client;
+        self
+    }
+
+    pub fn with_hooks_client(mut self, client: Option<HookContractClient>) -> Self {
+        self.hooks_client = client;
         self
     }
 

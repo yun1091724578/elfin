@@ -528,6 +528,7 @@ async fn bootstrap_app_inner(
             web_config,
             mount_context: true,
             context_config: json!({}),
+            hooks_config: (!args.no_hooks).then(elfin_hooks::HooksPluginConfig::default),
             session_dir: resolved_session_dir,
             ephemeral_session_dir: false,
         },

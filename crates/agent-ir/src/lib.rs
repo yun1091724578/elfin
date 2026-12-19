@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod context;
 pub mod engine;
 pub mod error;
+pub mod hooks;
 pub mod net;
 pub mod path_policy;
 pub mod permission;
@@ -60,6 +61,10 @@ pub use engine::{
     SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
+pub use hooks::{
+    HookDecision, HookEvent, HookExecutionRecord, HookFailurePolicy, HookRuleSummary,
+    HookRunOutcome, HookRunRequest, HookScope, HookStatus, HookTrustResult, HOOKS_SERVICE_KEY,
+};
 pub use net::{
     extract_safe_https_host, host_matches, is_loopback_host, is_loopback_url, is_public_ip,
     is_public_ipv4, is_public_ipv6, is_safe_https_default_origin, is_valid_hostname,
