@@ -217,12 +217,14 @@ pub(crate) async fn exec_proc_start(
         }
     };
 
+    let cmd_preview = state::format_command_preview(&raw_command);
     let seq = registry.next_seq();
     let entry = BgProcessEntry {
         seq,
         session_key: sess,
         cwd_display: cwd_rel.clone(),
         shell_program: shell_prog,
+        command_preview: cmd_preview.clone(),
         started_at: Instant::now(),
         exited_at: None,
         exit_code: None,
@@ -247,6 +249,7 @@ pub(crate) async fn exec_proc_start(
             duration_ms: None,
             cwd: Some(cwd_rel),
             shell_program: Some(shell_prog.to_string()),
+            command_preview: (!cmd_preview.is_empty()).then_some(cmd_preview),
             stdout_bytes: None,
             stderr_bytes: None,
             has_more_output: false,
@@ -372,6 +375,7 @@ pub(crate) async fn exec_proc_kill(
         )
     };
 
+    let cmd_preview = (!entry.command_preview.is_empty()).then(|| entry.command_preview.clone());
     ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
         &ToolResultDetails::BackgroundProcess {
             proc_id: parsed.proc_id,
@@ -382,6 +386,7 @@ pub(crate) async fn exec_proc_kill(
             duration_ms: Some(duration_ms),
             cwd: None,
             shell_program: None,
+            command_preview: cmd_preview,
             stdout_bytes: None,
             stderr_bytes: None,
             has_more_output: truncated,

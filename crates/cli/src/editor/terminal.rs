@@ -1,7 +1,6 @@
 use super::guard::{RawModeGuard, SteerPromptGuard, SyncOutputGuard};
 use super::state::{
-    char_display_width, display_width, mask_sensitive_input, sanitize_terminal_text, EditorState,
-    PromptOutcome,
+    char_display_width, mask_sensitive_input, sanitize_terminal_text, EditorState, PromptOutcome,
 };
 use corin::core::sync::{Condvar, Mutex};
 use corin::core::CancelToken;
@@ -202,6 +201,13 @@ pub fn read_prompt_crossterm_with_prefill(
     params: &PromptReadParams<'_>,
     cancel: &CancelToken,
 ) -> Result<PromptOutcome, String> {
+    read_prompt_crossterm_preserving_draft(params, cancel).map(|(outcome, _)| outcome)
+}
+
+pub(crate) fn read_prompt_crossterm_preserving_draft(
+    params: &PromptReadParams<'_>,
+    cancel: &CancelToken,
+) -> Result<(PromptOutcome, Option<String>), String> {
     let prompt_prefix = params.prompt_prefix;
     let prompt_cols = params.prompt_cols;
     let mode_hint = params.mode_hint;
@@ -279,9 +285,13 @@ pub fn read_prompt_crossterm_with_prefill(
 
                     match code {
                         KeyCode::BackTab => {
+                            let draft = state.expand_pastes();
                             clear_rendered_block(&mut out, &rendered);
                             let _ = out.flush();
-                            return Ok(PromptOutcome::CyclePermissionMode);
+                            return Ok((
+                                PromptOutcome::CyclePermissionMode,
+                                (!draft.is_empty()).then_some(draft),
+                            ));
                         }
                         KeyCode::Enter if shift || alt => {
                             state.insert_newline();
@@ -330,7 +340,7 @@ pub fn read_prompt_crossterm_with_prefill(
                                     }
                                 }
                                 let _ = out.flush();
-                                return Ok(PromptOutcome::Submit(submitted));
+                                return Ok((PromptOutcome::Submit(submitted), None));
                             }
                         }
                         KeyCode::Tab => {
@@ -418,7 +428,7 @@ pub fn read_prompt_crossterm_with_prefill(
                                 clear_rendered_block(&mut out, &rendered);
                                 let _ = write!(out, "{prompt_prefix}^C\r\n");
                                 let _ = out.flush();
-                                return Ok(PromptOutcome::Interrupt);
+                                return Ok((PromptOutcome::Interrupt, None));
                             }
                             burst_chars = 0;
                             state.clear();
@@ -427,12 +437,16 @@ pub fn read_prompt_crossterm_with_prefill(
                         KeyCode::Char('d') if ctrl && state.text().is_empty() => {
                             clear_rendered_block(&mut out, &rendered);
                             let _ = out.flush();
-                            return Ok(PromptOutcome::Eof);
+                            return Ok((PromptOutcome::Eof, None));
                         }
                         KeyCode::Char('o') if ctrl => {
+                            let draft = state.expand_pastes();
                             clear_rendered_block(&mut out, &rendered);
                             let _ = out.flush();
-                            return Ok(PromptOutcome::OpenFoldInspector);
+                            return Ok((
+                                PromptOutcome::OpenFoldInspector,
+                                (!draft.is_empty()).then_some(draft),
+                            ));
                         }
                         KeyCode::Esc => {
                             burst_chars = 0;
@@ -539,45 +553,69 @@ pub fn select_menu_crossterm(
     let _guard = RawModeGuard::enter(false)?;
     let mut out = io::stdout();
     let mut selected = 0usize;
+    let mut scroll_top = 0usize;
     let clean_title = sanitize_terminal_text(title);
     let clean_items: Vec<String> = items.iter().map(|s| sanitize_terminal_text(s)).collect();
-    let compute_rows = || -> u16 {
+    let window_cap = || -> usize {
+        size()
+            .map(|(_, h)| usize::from(h).saturating_sub(4).max(3))
+            .unwrap_or(15)
+    };
+    let compute_rows = |start: usize, count: usize| -> u16 {
         let term_w = size().map(|(w, _)| usize::from(w).max(20)).unwrap_or(80);
-        let mut rows = display_width(&clean_title).max(1).div_ceil(term_w) as u16;
-        for item in &clean_items {
-            rows = rows.saturating_add(
-                4usize
-                    .saturating_add(display_width(item))
-                    .max(1)
-                    .div_ceil(term_w) as u16,
-            );
+        let mut rows = measure_wrapped_line(0, &clean_title, term_w).0.max(1);
+        for item in clean_items.iter().skip(start).take(count) {
+            rows = rows.saturating_add(measure_wrapped_line(4, item, term_w).0.max(1));
+        }
+        if clean_items.len() > count {
+            rows = rows.saturating_add(1);
         }
         rows.saturating_add(1)
     };
-    let mut total_rows = compute_rows();
 
-    let draw = |out: &mut io::Stdout, sel: usize, first: bool, rows: u16| {
+    let draw = |out: &mut io::Stdout,
+                sel: usize,
+                start: usize,
+                count: usize,
+                first: bool,
+                prev_rows: u16|
+     -> u16 {
         if !first {
             let _ = execute!(
                 out,
-                MoveUp(rows.saturating_sub(1)),
+                MoveUp(prev_rows.saturating_sub(1)),
                 MoveToColumn(0),
                 Clear(ClearType::FromCursorDown)
             );
         }
         let _ = write!(out, "\x1b[1;36m{clean_title}\x1b[0m\r\n");
-        for (idx, item) in clean_items.iter().enumerate() {
+        let end = (start + count).min(clean_items.len());
+        for (idx, item) in clean_items.iter().enumerate().take(end).skip(start) {
             if idx == sel {
                 let _ = write!(out, "  \x1b[1;36m▸ {item}\x1b[0m\r\n");
             } else {
                 let _ = write!(out, "    {item}\r\n");
             }
         }
-        let _ = write!(out, "  \x1b[2m↑/↓: move | Enter: select | Esc: back\x1b[0m");
+        if clean_items.len() > count {
+            let _ = write!(
+                out,
+                "  \x1b[2m({}-{}/{})\x1b[0m\r\n",
+                start + 1,
+                end,
+                clean_items.len()
+            );
+        }
+        let _ = write!(
+            out,
+            "  \x1b[2m↑/↓: move | PgUp/PgDn: page | Enter: select | Esc: back\x1b[0m"
+        );
         let _ = out.flush();
+        compute_rows(start, count)
     };
 
-    draw(&mut out, selected, true, total_rows);
+    let mut vis = window_cap();
+    let mut total_rows = draw(&mut out, selected, scroll_top, vis, true, 0);
 
     loop {
         if cancel.is_cancelled() {
@@ -594,9 +632,13 @@ pub fn select_menu_crossterm(
         }
         match read().map_err(|e| format!("read menu: {e}"))? {
             Event::Resize(_, _) => {
-                let prev_rows = total_rows;
-                total_rows = compute_rows();
-                draw(&mut out, selected, false, prev_rows);
+                vis = window_cap();
+                if selected < scroll_top {
+                    scroll_top = selected;
+                } else if selected >= scroll_top + vis {
+                    scroll_top = selected + 1 - vis;
+                }
+                total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
             }
             Event::Key(KeyEvent {
                 code,
@@ -612,11 +654,45 @@ pub fn select_menu_crossterm(
                         } else {
                             selected - 1
                         };
-                        draw(&mut out, selected, false, total_rows);
+                        if selected < scroll_top {
+                            scroll_top = selected;
+                        } else if selected >= scroll_top + vis {
+                            scroll_top = selected + 1 - vis;
+                        }
+                        total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         selected = (selected + 1) % items.len();
-                        draw(&mut out, selected, false, total_rows);
+                        if selected < scroll_top {
+                            scroll_top = selected;
+                        } else if selected >= scroll_top + vis {
+                            scroll_top = selected + 1 - vis;
+                        }
+                        total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
+                    }
+                    KeyCode::PageUp => {
+                        selected = selected.saturating_sub(vis);
+                        if selected < scroll_top {
+                            scroll_top = selected;
+                        }
+                        total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
+                    }
+                    KeyCode::PageDown => {
+                        selected = (selected + vis).min(items.len() - 1);
+                        if selected >= scroll_top + vis {
+                            scroll_top = selected + 1 - vis;
+                        }
+                        total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
+                    }
+                    KeyCode::Home => {
+                        selected = 0;
+                        scroll_top = 0;
+                        total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
+                    }
+                    KeyCode::End => {
+                        selected = items.len() - 1;
+                        scroll_top = items.len().saturating_sub(vis);
+                        total_rows = draw(&mut out, selected, scroll_top, vis, false, total_rows);
                     }
                     KeyCode::Enter => {
                         let _ = execute!(

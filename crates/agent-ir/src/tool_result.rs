@@ -355,6 +355,8 @@ pub enum ToolResultDetails {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell_program: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         stdout_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stderr_bytes: Option<usize>,

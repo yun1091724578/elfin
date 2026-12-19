@@ -356,7 +356,7 @@ impl CliService {
         .label();
         let prefix = state.renderer.prompt_prefix(&state.session_id);
         let mode_hint = format!(
-            "access: {access_label}  |  perm: {}  |  Shift+Tab: perm  |  /permissions  |  Shift+Enter: newline",
+            "access: {access_label}  |  perm: {}  |  Shift+Tab: perm  |  Ctrl+O: expand  |  Ctrl+S: steer (running)  |  Shift+Enter: newline",
             state
                 .header
                 .permission_mode
@@ -425,9 +425,14 @@ impl CliService {
 
     async fn record_prompt_history(&self, state: &mut InteractiveState, trimmed: &str) {
         if should_record_history(trimmed) {
-            state
-                .history
-                .push(elfin_ir::redact_secrets_in_text(trimmed));
+            let redacted = elfin_ir::redact_secrets_in_text(trimmed);
+            if state.history.last().map(String::as_str) != Some(redacted.as_str()) {
+                state.history.push(redacted);
+                if state.history.len() > crate::editor::MAX_HISTORY_ENTRIES {
+                    let drop_n = state.history.len() - crate::editor::MAX_HISTORY_ENTRIES;
+                    state.history.drain(..drop_n);
+                }
+            }
         }
         if let Some(hp) = state.history_path.clone() {
             let entry = trimmed.to_string();

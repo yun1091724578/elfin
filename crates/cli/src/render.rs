@@ -9,44 +9,18 @@ use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, Compac
 use std::sync::Arc;
 use std::time::Instant;
 
+mod banner;
+mod format;
 mod progress;
+#[cfg(test)]
+mod tests;
+
 pub use crate::help::render_logo;
-
-pub(crate) fn incomplete_reason(result: &elfin_ir::RunResult) -> Option<String> {
-    use elfin_ir::StopReason;
-    match result.stop_reason {
-        Some(StopReason::Stop) | None if result.unconsumed_steers.is_empty() => None,
-        Some(StopReason::Stop) | None => Some("incomplete: pending user input".into()),
-        Some(reason) => Some(format!("incomplete answer ({reason:?})")),
-    }
-}
-
-fn cache_hit_display(input_tokens: u64, cache_read_tokens: u64) -> String {
-    let prompt = input_tokens.saturating_add(cache_read_tokens);
-    if prompt == 0 {
-        "n/a".into()
-    } else {
-        format!("{:.1}%", cache_read_tokens as f64 / prompt as f64 * 100.0)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct HeaderState {
-    pub model: String,
-    pub session_id: String,
-    pub mode: ResolvedUiMode,
-    pub workspace: Option<String>,
-    pub isolated_tools: bool,
-    pub read_only: bool,
-    pub permission_mode: Option<elfin_ir::PermissionMode>,
-    pub sandbox_status: elfin_ir::SandboxStatusReport,
-    pub sandbox_proxy_summary: Option<String>,
-    pub ca_cert: Option<(String, elfin_provider::CaCertSource)>,
-    pub total_turns: u32,
-    pub total_in: u64,
-    pub total_out: u64,
-    pub total_cache_read: u64,
-}
+pub use banner::HeaderState;
+pub(crate) use format::incomplete_reason;
+use format::{
+    cache_hit_display, format_budget_reason, format_engine_error_kind, format_tool_arg_preview,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnStats {
@@ -184,119 +158,7 @@ impl Renderer {
     }
 
     pub fn render_banner(&self, state: &HeaderState) {
-        if self.mode == ResolvedUiMode::Json {
-            return;
-        }
-        let model = sanitize_terminal_text(&state.model);
-        let session_id = sanitize_terminal_text(&state.session_id);
-        let ws = sanitize_terminal_text(state.workspace.as_deref().unwrap_or("none"));
-        let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
-        let access = elfin_ir::AccessProfile::from_posture(
-            state.read_only,
-            state.sandbox_status.mode,
-            state.permission_mode.unwrap_or_default(),
-        )
-        .label();
-        let sandbox_badge = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
-            &state.sandbox_status,
-            state.sandbox_proxy_summary.as_deref(),
-        ));
-        match self.mode {
-            ResolvedUiMode::Json => {}
-            ResolvedUiMode::Cli => {
-                let iso = if state.isolated_tools {
-                    " | tools=isolated"
-                } else {
-                    ""
-                };
-                let ro = if state.read_only { " | read-only" } else { "" };
-                self.io.write_out(&format!(
-                    "elfin cli | model={model} | session={session_id} | access={access} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
-                ));
-                if let Some((path, src)) = &state.ca_cert {
-                    let clean_ca = sanitize_terminal_text(path);
-                    self.io.write_out(&format!(
-                        "  [tls] custom CA: {clean_ca} (source: {})\n",
-                        src.label()
-                    ));
-                }
-                self.io.write_out(
-                    "Commands: /help | /resume | /new | /model | /settings | /permissions | /expand | /web | /fork | /compact | /clear | /exit\n\n",
-                );
-                self.io.flush();
-            }
-            ResolvedUiMode::Tui => {
-                let tools_tag = if state.isolated_tools {
-                    "isolated"
-                } else {
-                    "in-process"
-                };
-                let ro_tag = if state.read_only {
-                    "  |  read-only"
-                } else {
-                    ""
-                };
-                let title = " elfin ";
-                let line1 = format!(
-                    "model: {model}  |  session: {session_id}  |  access: {access}  |  perm: {perm}  |  tools: {tools_tag} ({ws}){ro_tag}"
-                );
-                let hit = cache_hit_display(state.total_in, state.total_cache_read);
-                let line2 = format!(
-                    "tokens: in={} out={} cache={} (hit {})  |  turns={}",
-                    state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
-                );
-                let line3 =
-                    "cmds: /help  /resume  /new  /model  /settings  /permissions  /expand  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
-                let max_inner = crossterm::terminal::size()
-                    .map(|(w, _)| usize::from(w).saturating_sub(4).max(36))
-                    .unwrap_or(usize::MAX);
-                let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
-                let sandbox_line =
-                    crate::tool_display::clamp_banner_line(&sandbox_badge, max_inner);
-                let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);
-                let line3 = crate::tool_display::clamp_banner_line(line3, max_inner);
-                let ca_line = state.ca_cert.as_ref().map(|(path, src)| {
-                    let clean_ca = sanitize_terminal_text(path);
-                    crate::tool_display::clamp_banner_line(
-                        &format!("custom CA: {clean_ca} (source: {})", src.label()),
-                        max_inner,
-                    )
-                });
-                let width = display_width(&line1)
-                    .max(display_width(&sandbox_line))
-                    .max(display_width(&line2))
-                    .max(display_width(&line3))
-                    .max(ca_line.as_deref().map(display_width).unwrap_or(0))
-                    .max(display_width(title))
-                    + 2;
-                let top_fill = width.saturating_sub(display_width(title));
-                let top = format!("╭─{}{}╮\n", title, "─".repeat(top_fill));
-                let bot = format!("╰{}╯\n", "─".repeat(width + 1));
-                let pad = |s: &str| {
-                    let len = display_width(s);
-                    format!("│ {s}{}│\n", " ".repeat(width.saturating_sub(len)))
-                };
-                let sandbox_color = match state.sandbox_status.enforcement {
-                    elfin_ir::SandboxEnforcementLevel::Full => "32",
-                    elfin_ir::SandboxEnforcementLevel::Partial
-                    | elfin_ir::SandboxEnforcementLevel::Unconfined => "33",
-                };
-                self.io.write_out(&render_logo(self.color_enabled));
-                self.io.write_out("\n");
-                self.io.write_out(&self.style("1;36", &top));
-                self.io.write_out(&pad(&line1));
-                self.io
-                    .write_out(&self.style(sandbox_color, &pad(&sandbox_line)));
-                if let Some(ca) = &ca_line {
-                    self.io.write_out(&self.style("33", &pad(ca)));
-                }
-                self.io.write_out(&self.style("2", &pad(&line2)));
-                self.io.write_out(&self.style("2", &pad(&line3)));
-                self.io.write_out(&self.style("1;36", &bot));
-                self.io.write_out("\n");
-                self.io.flush();
-            }
-        }
+        banner::write_banner(self.io.as_ref(), self.mode, self.color_enabled, state);
     }
 
     pub fn prompt_prefix(&self, session_id: &str) -> String {
@@ -403,35 +265,8 @@ impl Renderer {
             last_error: None,
             md,
             pending_tool_args: std::collections::HashMap::new(),
+            last_proc_poll: None,
         }
-    }
-}
-
-fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
-    let clean = sanitize_terminal_text(s);
-    let single_line = clean.replace(['\r', '\n'], " ");
-    let trimmed = single_line.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let head: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{head}...")
-    }
-}
-
-fn format_tool_arg_preview(args: &serde_json::Value) -> String {
-    let Some(obj) = args.as_object() else {
-        return truncate_chars_clean(&args.to_string(), 80);
-    };
-    for key in ["path", "command", "query", "url", "glob", "pattern"] {
-        if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-            return format!("{key}={}", truncate_chars_clean(val, 72));
-        }
-    }
-    if obj.is_empty() {
-        String::new()
-    } else {
-        truncate_chars_clean(&args.to_string(), 80)
     }
 }
 
@@ -454,6 +289,7 @@ pub struct TurnRenderer<'a> {
     last_error: Option<String>,
     md: Option<MarkdownStreamRenderer>,
     pending_tool_args: std::collections::HashMap<String, (String, String)>,
+    last_proc_poll: Option<(String, u32, bool)>,
 }
 
 impl<'a> TurnRenderer<'a> {
@@ -510,6 +346,7 @@ impl<'a> TurnRenderer<'a> {
         self.current_thinking_chars = 0;
         self.last_thinking_status_at = None;
         if self.in_thinking_inline {
+            self.last_proc_poll = None;
             self.renderer.io.write_out("\n");
             self.renderer.io.flush();
             self.in_thinking_inline = false;
@@ -521,6 +358,7 @@ impl<'a> TurnRenderer<'a> {
         if !text.is_empty() {
             let item = self.renderer.folds.push_thinking(text);
             if self.renderer.mode != ResolvedUiMode::Json {
+                self.last_proc_poll = None;
                 let line = format_collapsed_line(&item, self.renderer.mode, |code, s| {
                     self.renderer.style(code, s)
                 });
@@ -534,6 +372,7 @@ impl<'a> TurnRenderer<'a> {
         if chunk.is_empty() {
             return;
         }
+        self.last_proc_poll = None;
         if !self.printed_text {
             let prefix = match self.renderer.mode {
                 ResolvedUiMode::Tui => self.renderer.style("1;32", "assistant › "),
@@ -643,6 +482,8 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::SteerApplied { messages, .. }
                 if self.renderer.mode != ResolvedUiMode::Json =>
             {
+                self.last_proc_poll = None;
+                self.flush_output_before_block();
                 self.renderer
                     .render_info(&format!("{} steer(s) applied", messages.len()));
             }
@@ -666,6 +507,7 @@ impl<'a> TurnRenderer<'a> {
                 self.current_thinking_chars += delta.chars().count();
                 if self.renderer.mode != ResolvedUiMode::Json {
                     if self.renderer.show_thinking {
+                        self.last_proc_poll = None;
                         self.clear_live_status();
                         if !self.in_thinking_inline {
                             self.renderer
@@ -753,27 +595,87 @@ impl<'a> TurnRenderer<'a> {
                     .unwrap_or_default();
                 let outcome_summary =
                     crate::tool_display::summarize_tool_metadata(metadata.as_ref());
+                let is_failed = result.is_error
+                    || crate::tool_display::is_nonzero_bg_outcome(metadata.as_ref());
                 // Keep command context on start, then show process state instead of raw poll options.
-                let args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref()) {
-                    ("proc_start", Some(state)) if !args_preview.is_empty() => {
+                let mut args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref())
+                {
+                    ("proc_start", Some(state))
+                        if !args_preview.is_empty() && !state.contains("(`") =>
+                    {
                         format!("{state} · {args_preview}")
                     }
                     ("proc_start" | "proc_poll" | "proc_kill", Some(state)) => state.to_owned(),
+                    (_, Some(state)) if !state.is_empty() => {
+                        if args_preview.is_empty() {
+                            state.to_owned()
+                        } else if matches!(result.tool_name.as_str(), "shell") {
+                            format!("{args_preview} · {state}")
+                        } else {
+                            args_preview
+                        }
+                    }
                     _ => args_preview,
                 };
+                if result.is_error {
+                    let err_preview = crate::tool_display::format_error_preview_line(result);
+                    if !err_preview.is_empty() {
+                        if args_preview.is_empty() {
+                            args_preview = err_preview;
+                        } else {
+                            args_preview = format!("{args_preview}: {err_preview}");
+                        }
+                    }
+                }
+                let mut replace_prev_poll = false;
+                let mut next_poll_state: Option<(String, u32)> = None;
+                if result.tool_name == "proc_poll" {
+                    if let Some((pid, running)) =
+                        crate::tool_display::background_proc_id(metadata.as_ref())
+                    {
+                        let next_count = match self.last_proc_poll.as_ref() {
+                            Some((prev_pid, count, prev_single_row))
+                                if prev_pid == &pid
+                                    && *prev_single_row
+                                    && self.renderer.mode == ResolvedUiMode::Tui =>
+                            {
+                                let c = count.saturating_add(1);
+                                args_preview = format!("{args_preview} · poll #{c}");
+                                replace_prev_poll = true;
+                                c
+                            }
+                            _ => 1,
+                        };
+                        if running && !is_failed && self.renderer.mode == ResolvedUiMode::Tui {
+                            next_poll_state = Some((pid, next_count));
+                        }
+                    }
+                }
+                self.last_proc_poll = None;
                 let diff_lines = crate::tool_display::extract_edit_diff_lines(metadata.as_ref());
                 let item = self.renderer.folds.push_tool_call_with_details(
                     &result.tool_name,
                     &result.tool_call_id,
                     &args_preview,
                     args_pretty,
-                    result.is_error,
+                    is_failed,
                     crate::fold::ToolCallDetails {
                         outcome_summary,
                         diff_lines: diff_lines.clone(),
                     },
                 );
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    if let Some((pid, count)) = next_poll_state {
+                        let term_w =
+                            crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w).max(20));
+                        let plain_row = format!("  ▸ {}", item.header_summary());
+                        if display_width(&plain_row) < term_w {
+                            self.last_proc_poll = Some((pid, count, true));
+                        }
+                    }
+                    if replace_prev_poll {
+                        self.renderer.io.write_out("\x1b[1A\r\x1b[2K");
+                    }
                     let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
                         self.renderer.style(code, text)
                     });
@@ -800,6 +702,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
                     self.flush_output_before_block();
                     let stage_label = match stage {
                         CompactionStage::MicroPrune => "micro_prune",
@@ -831,6 +734,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json && status != "allow" {
+                    self.last_proc_poll = None;
                     self.clear_live_status();
                     let detail = summary
                         .as_deref()
@@ -865,6 +769,7 @@ impl<'a> TurnRenderer<'a> {
                 self.md = (self.renderer.mode == ResolvedUiMode::Tui)
                     .then(|| MarkdownStreamRenderer::new(self.renderer.color_enabled));
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
                     self.clear_live_status();
                     if self.in_thinking_inline {
                         self.renderer.io.write_out("\n");
@@ -896,6 +801,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
                     self.flush_output_before_block();
                     let line = format!(
                         "  [context overflow: retry #{attempt} (level {compaction_level})]\n"
@@ -913,6 +819,7 @@ impl<'a> TurnRenderer<'a> {
                     self.last_error = Some(reason.clone());
                 }
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
                     self.flush_output_before_block();
                     if let Some(reason) = incomplete {
                         self.renderer.render_error(&reason);
@@ -948,9 +855,43 @@ impl<'a> TurnRenderer<'a> {
                     self.renderer.io.flush();
                 }
             }
+            AgentEvent::PromptCacheMiss {
+                cause,
+                missed_tokens,
+                prompt_tokens,
+                ..
+            } => {
+                if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
+                    self.flush_output_before_block();
+                    let line = format!(
+                        "  [cache miss: {cause:?} · {missed_tokens}/{prompt_tokens} tokens]\n"
+                    );
+                    self.renderer
+                        .io
+                        .write_out(&self.renderer.style_tui("33", &line));
+                    self.renderer.io.flush();
+                }
+            }
+            AgentEvent::CompactionThrash { rewrite_turns, .. } => {
+                if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
+                    self.flush_output_before_block();
+                    let line =
+                        format!("  [warning: compaction thrash across turns {rewrite_turns:?}]\n");
+                    self.renderer
+                        .io
+                        .write_out(&self.renderer.style_tui("33", &line));
+                    self.renderer.io.flush();
+                }
+            }
             AgentEvent::RunFailed { error, .. } => {
-                let err_msg =
-                    sanitize_terminal_text(&format!("{:?}: {}", error.kind, error.message));
+                self.last_proc_poll = None;
+                let err_msg = sanitize_terminal_text(&format!(
+                    "{}: {}",
+                    format_engine_error_kind(error.kind),
+                    error.message
+                ));
                 self.last_error = Some(err_msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
                     self.flush_output_before_block();
@@ -964,6 +905,7 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::RunCancelled { .. } => {
                 self.last_error = Some("run cancelled".to_string());
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.last_proc_poll = None;
                     self.finish_thinking_block();
                     self.clear_live_status();
                     self.flush_markdown();
@@ -972,7 +914,11 @@ impl<'a> TurnRenderer<'a> {
                 }
             }
             AgentEvent::RunBudgetExceeded { reason, .. } => {
-                let msg = sanitize_terminal_text(&format!("budget exceeded: {reason:?}"));
+                self.last_proc_poll = None;
+                let msg = sanitize_terminal_text(&format!(
+                    "budget exceeded: {}",
+                    format_budget_reason(*reason)
+                ));
                 self.last_error = Some(msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
                     self.finish_thinking_block();
@@ -1001,96 +947,5 @@ impl<'a> TurnRenderer<'a> {
             }
         }
         (self.assistant_text, self.stats, self.last_error)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_width_counts_cjk_wide_chars_as_two_columns() {
-        assert_eq!(display_width("hello"), 5);
-        assert_eq!(display_width("E:\\code\\新架构\\elfin"), 20);
-    }
-
-    #[test]
-    fn cache_hit_display_distinguishes_unknown_and_zero_hits() {
-        assert_eq!(cache_hit_display(0, 0), "n/a");
-        assert_eq!(cache_hit_display(1, 0), "0.0%");
-        assert_eq!(cache_hit_display(34_505, 160_384), "82.3%");
-    }
-
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct CaptureIo(Mutex<String>);
-    impl TerminalIo for CaptureIo {
-        fn is_tty(&self) -> bool {
-            false
-        }
-        fn write_out(&self, text: &str) {
-            self.0.lock().expect("lock").push_str(text);
-        }
-        fn write_err(&self, _text: &str) {}
-        fn flush(&self) {}
-        fn read_line(
-            &self,
-            _cancel: corin::core::CancelToken,
-        ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
-            Box::pin(async { Ok(None) })
-        }
-    }
-
-    #[test]
-    fn cancelled_turn_keeps_usage_and_does_not_echo_queued_input() {
-        let mut result: elfin_ir::RunResult = serde_json::from_value(serde_json::json!({
-            "session_id":"s", "run_id":"r", "status":"cancelled",
-            "turns":2, "tool_calls":1, "usage":{"input":10,"output":4,"cache_read":7}
-        }))
-        .unwrap();
-        result
-            .unconsumed_steers
-            .push(vec![elfin_ir::UserContent::text("private")]);
-        let io = Arc::new(CaptureIo::default());
-        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
-        let mut turn = renderer.start_turn();
-        turn.on_event(&AgentEventEnvelope {
-            v: 1,
-            seq: 1,
-            ts_ms: 1,
-            session_id: "s".into(),
-            run_id: "r".into(),
-            event: AgentEvent::RunCancelled {
-                result,
-                partial: None,
-            },
-        });
-        let (_, stats, err) = turn.finish();
-        assert!(err.is_some());
-        assert_eq!(
-            (
-                stats.turns,
-                stats.input_tokens,
-                stats.output_tokens,
-                stats.cache_read_tokens
-            ),
-            (2, 10, 4, 7)
-        );
-        assert!(!io.0.lock().unwrap().contains("private"));
-    }
-
-    #[test]
-    fn queued_input_prevents_a_clean_cli_completion() {
-        let mut result: elfin_ir::RunResult = serde_json::from_value(serde_json::json!({
-            "session_id":"s", "run_id":"r", "status":"completed", "stop_reason":"stop",
-            "turns":1, "tool_calls":0, "usage":{}
-        }))
-        .unwrap();
-        assert!(incomplete_reason(&result).is_none());
-        result
-            .unconsumed_steers
-            .push(vec![elfin_ir::UserContent::text("pending")]);
-        assert!(incomplete_reason(&result).is_some());
     }
 }

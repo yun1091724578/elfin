@@ -65,7 +65,7 @@ impl CliService {
                 match self
                     .io
                     .select_menu(
-                        "Permissions & Access (↑/↓ + Enter, Esc to cancel)",
+                        "Permissions & Access (↑/↓ + Enter, Esc to cancel; Shift+Tab cycles perm)",
                         &items,
                         self.lifecycle_cancel.clone(),
                     )

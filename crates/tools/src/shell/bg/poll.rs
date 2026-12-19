@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_POLL_WAIT_MS: u64 = 10_000;
-const DEFAULT_WAIT_FOR_EXIT_MS: u64 = 30_000;
-const MAX_WAIT_FOR_EXIT_MS: u64 = 60_000;
+const DEFAULT_WAIT_FOR_EXIT_MS: u64 = 120_000;
+const MAX_WAIT_FOR_EXIT_MS: u64 = 300_000;
 const POLL_STEP: Duration = Duration::from_millis(25);
 
 pub(crate) fn proc_poll_spec() -> ToolSpec {
@@ -36,7 +36,7 @@ pub(crate) fn proc_poll_spec() -> ToolSpec {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": MAX_WAIT_FOR_EXIT_MS,
-                    "description": "Ms to wait (default: 0, max 10000 for incremental poll; default: 30000, max 60000 when `wait_for_exit: true`)."
+                    "description": "Ms to wait (default: 0, max 10000 for incremental poll; default: 120000, max 300000 when `wait_for_exit: true`)."
                 },
                 "wait_for_exit": {
                     "type": "boolean",
@@ -91,6 +91,7 @@ struct PollSnapshot {
     duration_ms: u64,
     cwd_rel: String,
     shell_prog: &'static str,
+    command_preview: String,
     out_path: PathBuf,
     out_off: u64,
     err_path: PathBuf,
@@ -126,6 +127,7 @@ fn snapshot_proc(
                 duration_ms: entry.duration_ms(),
                 cwd_rel: entry.cwd_display.clone(),
                 shell_prog: entry.shell_program,
+                command_preview: entry.command_preview.clone(),
                 out_path: entry.temp_files.stdout_path.clone(),
                 out_off: entry.stdout_offset,
                 err_path: entry.temp_files.stderr_path.clone(),
@@ -296,6 +298,7 @@ pub(crate) async fn exec_proc_poll(
         let duration_ms = snap.duration_ms;
         let cwd_rel = snap.cwd_rel.clone();
         let shell_prog = snap.shell_prog;
+        let command_preview = snap.command_preview.clone();
         let bounded_exit_drain = parsed.wait_for_exit && !running;
         let drain = match run_blocking_io(cancel.clone(), move |_| {
             drain_unread_sync(&snap, max_bytes, max_disk_bytes, bounded_exit_drain)
@@ -351,6 +354,7 @@ pub(crate) async fn exec_proc_poll(
                     duration_ms: Some(duration_ms),
                     cwd: None,
                     shell_program: None,
+                    command_preview: (!command_preview.is_empty()).then_some(command_preview),
                     stdout_bytes: None,
                     stderr_bytes: None,
                     has_more_output: false,
@@ -409,6 +413,7 @@ pub(crate) async fn exec_proc_poll(
                     duration_ms: Some(duration_ms),
                     cwd: Some(cwd_rel),
                     shell_program: Some(shell_prog.to_string()),
+                    command_preview: (!command_preview.is_empty()).then_some(command_preview),
                     stdout_bytes: Some(drain.out_bytes_len),
                     stderr_bytes: Some(drain.err_bytes_len),
                     has_more_output: has_more,
@@ -448,7 +453,11 @@ mod tests {
         assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 58_500);
         assert_eq!(args.wait_budget(Some(59_999)).as_millis(), 58_499);
         args.wait_ms = None;
-        assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 30_000);
+        assert_eq!(args.wait_budget(None).as_millis(), 120_000);
+        assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 58_500);
+        args.wait_ms = Some(400_000);
+        assert_eq!(args.wait_budget(None).as_millis(), 300_000);
+        args.wait_ms = None;
         args.wait_for_exit = false;
         assert_eq!(args.wait_budget(Some(60_000)), Duration::ZERO);
         args.wait_ms = Some(15_000);

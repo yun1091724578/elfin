@@ -17,6 +17,9 @@ pub const MAX_FOLD_ITEMS: usize = 200;
 /// Maximum bytes of pretty-printed tool arguments retained for on-demand expansion.
 pub const MAX_TOOL_ARGS_DETAIL_BYTES: usize = 4096;
 
+/// Maximum bytes retained per stored thinking block in memory (`200 * 64 KiB <= 12.8 MiB`).
+pub const MAX_THINKING_DETAIL_BYTES: usize = 64 * 1024;
+
 /// Optional structured outcome details attached to a folded tool call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolCallDetails {
@@ -152,7 +155,15 @@ impl FoldStore {
         }
     }
 
-    pub fn push_thinking(&self, text: String) -> FoldItem {
+    pub fn push_thinking(&self, mut text: String) -> FoldItem {
+        if text.len() > MAX_THINKING_DETAIL_BYTES {
+            let mut end = MAX_THINKING_DETAIL_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n… [thinking truncated]");
+        }
         self.push_item(FoldKind::Thinking, text)
     }
 
@@ -345,5 +356,14 @@ mod tests {
         let expanded = format_expanded_block(&tc, ResolvedUiMode::Cli, |_, s| s.to_string());
         assert!(expanded.contains("tool: read_file (call_1) [ok]"));
         assert!(expanded.contains("\"path\": \"src/lib.rs\""));
+    }
+
+    #[test]
+    fn push_thinking_truncates_safely_on_utf8_boundary() {
+        let store = FoldStore::new();
+        let big = "界".repeat(MAX_THINKING_DETAIL_BYTES);
+        let item = store.push_thinking(big);
+        assert!(item.body.ends_with("\n… [thinking truncated]"));
+        assert!(item.body.len() <= MAX_THINKING_DETAIL_BYTES + 64);
     }
 }

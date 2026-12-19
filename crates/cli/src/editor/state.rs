@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const MAX_HISTORY_ENTRIES: usize = 500;
+pub(crate) const MAX_HISTORY_ENTRIES: usize = 500;
 const MAX_COMPLETIONS: usize = 6;
 const PASTE_FOLD_MIN_LINES: usize = 4;
 const PASTE_FOLD_MIN_CHARS: usize = 300;
@@ -162,8 +162,42 @@ impl EditorState {
         (parsed_end == end).then_some(open)
     }
 
+    fn paste_marker_containing(&self, pos: usize) -> Option<(usize, usize)> {
+        if self.pastes.is_empty() || pos == 0 || pos >= self.buf.len() {
+            return None;
+        }
+        for (open, _) in self.buf.match_indices("[paste #") {
+            if open >= pos {
+                break;
+            }
+            if let Some((end, _)) = self.parse_paste_marker_at(open) {
+                if pos < end {
+                    return Some((open, end));
+                }
+            }
+        }
+        None
+    }
+
+    fn snap_cursor_out_of_paste(&mut self, prefer_right: bool) {
+        if let Some((start, end)) = self.paste_marker_containing(self.cursor_byte) {
+            self.cursor_byte = if prefer_right { end } else { start };
+        }
+    }
+
     pub fn insert_newline(&mut self) {
         self.insert_char('\n');
+    }
+
+    fn prune_orphan_pastes(&mut self) {
+        if self.pastes.is_empty() {
+            return;
+        }
+        let buf = &self.buf;
+        self.pastes.retain(|(id, _)| {
+            let prefix = format!("[paste #{id} ");
+            buf.contains(&prefix)
+        });
     }
 
     pub fn backspace(&mut self) {
@@ -173,12 +207,14 @@ impl EditorState {
         if let Some(start) = self.paste_marker_ending_at(self.cursor_byte) {
             self.buf.drain(start..self.cursor_byte);
             self.cursor_byte = start;
+            self.prune_orphan_pastes();
             self.history_idx = None;
             return;
         }
         if let Some((prev_idx, _)) = self.buf[..self.cursor_byte].char_indices().next_back() {
             self.buf.drain(prev_idx..self.cursor_byte);
             self.cursor_byte = prev_idx;
+            self.prune_orphan_pastes();
             self.history_idx = None;
         }
     }
@@ -189,12 +225,14 @@ impl EditorState {
         }
         if let Some((end, _)) = self.parse_paste_marker_at(self.cursor_byte) {
             self.buf.drain(self.cursor_byte..end);
+            self.prune_orphan_pastes();
             self.history_idx = None;
             return;
         }
         if let Some(ch) = self.buf[self.cursor_byte..].chars().next() {
             self.buf
                 .drain(self.cursor_byte..self.cursor_byte + ch.len_utf8());
+            self.prune_orphan_pastes();
             self.history_idx = None;
         }
     }
@@ -206,12 +244,14 @@ impl EditorState {
         if let Some(start) = self.paste_marker_ending_at(self.cursor_byte) {
             self.buf.drain(start..self.cursor_byte);
             self.cursor_byte = start;
+            self.prune_orphan_pastes();
             self.history_idx = None;
             return;
         }
         let target = self.prev_word_boundary(self.cursor_byte);
         self.buf.drain(target..self.cursor_byte);
         self.cursor_byte = target;
+        self.prune_orphan_pastes();
         self.history_idx = None;
     }
 
@@ -226,6 +266,7 @@ impl EditorState {
         if line_start < self.cursor_byte {
             self.buf.drain(line_start..self.cursor_byte);
             self.cursor_byte = line_start;
+            self.prune_orphan_pastes();
             self.history_idx = None;
         }
     }
@@ -237,6 +278,7 @@ impl EditorState {
             .unwrap_or(self.buf.len());
         if line_end > self.cursor_byte {
             self.buf.drain(self.cursor_byte..line_end);
+            self.prune_orphan_pastes();
             self.history_idx = None;
         }
     }
@@ -298,6 +340,7 @@ impl EditorState {
             .map(|(i, _)| i)
             .unwrap_or(prev_line.len());
         self.cursor_byte = prev_line_start + byte_off;
+        self.snap_cursor_out_of_paste(false);
         true
     }
 
@@ -323,15 +366,18 @@ impl EditorState {
             .map(|(i, _)| i)
             .unwrap_or(next_line.len());
         self.cursor_byte = next_line_start + byte_off;
+        self.snap_cursor_out_of_paste(false);
         true
     }
 
     pub fn move_word_left(&mut self) {
         self.cursor_byte = self.prev_word_boundary(self.cursor_byte);
+        self.snap_cursor_out_of_paste(false);
     }
 
     pub fn move_word_right(&mut self) {
         self.cursor_byte = self.next_word_boundary(self.cursor_byte);
+        self.snap_cursor_out_of_paste(true);
     }
 
     fn prev_word_boundary(&self, from: usize) -> usize {

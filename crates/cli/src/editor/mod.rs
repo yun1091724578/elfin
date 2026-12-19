@@ -8,12 +8,14 @@ pub(crate) use guard::{
     flush_coordinated, steer_prompt_active, write_stderr_coordinated, write_stdout_coordinated,
 };
 pub use guard::{is_raw_mode_active, restore_terminal_state};
+pub(crate) use state::MAX_HISTORY_ENTRIES;
 pub use state::{
     append_history_sync, char_display_width, default_history_path, display_width,
     load_history_sync, mask_sensitive_input, sanitize_terminal_text,
     scan_workspace_files_cancellable, scan_workspace_files_sync, should_record_history,
     CompletionItem, EditorState, PromptOutcome,
 };
+pub(crate) use terminal::read_prompt_crossterm_preserving_draft;
 pub use terminal::{
     read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_secret_line_crossterm,
     read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
@@ -256,5 +258,32 @@ mod tests {
         assert_eq!(s.completions()[0].insert, "/settings setup");
         assert!(s.accept_completion());
         assert_eq!(s.text(), "/settings setup");
+    }
+
+    #[test]
+    fn paste_marker_prunes_orphans_and_snaps_cursor_on_word_and_line_moves() {
+        let mut st = EditorState::new(vec![]);
+        st.insert_pasted("l1\nl2\nl3\nl4");
+        assert_eq!(st.text(), "[paste #1 +4 lines]");
+        st.clear_to_line_start();
+        assert_eq!(st.text(), "");
+        st.insert_str("[paste #1 +4 lines]");
+        assert_eq!(st.expand_pastes(), "[paste #1 +4 lines]");
+
+        let mut nav = EditorState::new(vec![]);
+        nav.insert_str("12345678\n");
+        nav.insert_pasted("a\nb\nc\nd");
+        nav.move_word_left();
+        assert_eq!(nav.cursor_byte(), "12345678\n".len());
+        nav.move_word_right();
+        assert_eq!(nav.cursor_byte(), nav.text().len());
+
+        // Moving down from a shorter/different line into the middle of a paste marker snaps out.
+        let mut vert = EditorState::new(vec![]);
+        vert.insert_str("0123456789\n");
+        vert.insert_pasted("a\nb\nc\nd");
+        vert.move_line_up();
+        vert.move_line_down();
+        assert_eq!(vert.cursor_byte(), "0123456789\n".len());
     }
 }

@@ -11,6 +11,56 @@ use serde_json::Value;
 const MAX_DISPLAY_DIFF_LINES: usize = 12;
 const MAX_DISPLAY_PATCH_PATHS: usize = 4;
 
+/// Format millisecond durations compactly for human reading (`42ms`, `4.2s`, `1m35s`, `1h02m`).
+pub fn format_duration_human(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    if ms < 60_000 {
+        return format!("{:.1}s", ms as f64 / 1_000.0);
+    }
+    let total_secs = (ms + 500) / 1_000;
+    if total_secs < 3_600 {
+        return format!("{}m{:02}s", total_secs / 60, total_secs % 60);
+    }
+    format!("{}h{:02}m", total_secs / 3_600, (total_secs % 3_600) / 60)
+}
+
+/// Format byte counts compactly (`219 B`, `4.2 KiB`, `1.3 MiB`).
+pub fn format_bytes_human(bytes: usize) -> String {
+    if bytes < 1_024 {
+        format!("{bytes} B")
+    } else if bytes < 1_024 * 1_024 {
+        format!("{:.1} KiB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1_024.0 * 1_024.0))
+    }
+}
+
+/// Return `true` if `BackgroundProcess` metadata indicates a failed, killed, or disk-capped exit.
+pub fn is_nonzero_bg_outcome(metadata: Option<&Value>) -> bool {
+    matches!(
+        ToolResultDetails::from_metadata(metadata),
+        Some(ToolResultDetails::BackgroundProcess {
+            running: false,
+            killed,
+            disk_cap_exceeded,
+            exit_code,
+            ..
+        }) if disk_cap_exceeded || killed || exit_code.is_some_and(|c| c != 0)
+    )
+}
+
+/// Extract `(proc_id, running)` from typed `BackgroundProcess` metadata.
+pub fn background_proc_id(metadata: Option<&Value>) -> Option<(String, bool)> {
+    match ToolResultDetails::from_metadata(metadata) {
+        Some(ToolResultDetails::BackgroundProcess {
+            proc_id, running, ..
+        }) => Some((proc_id, running)),
+        _ => None,
+    }
+}
+
 /// Summarize typed `ToolResultDetails` metadata into a concise single-line string.
 pub fn summarize_tool_metadata(metadata: Option<&Value>) -> Option<String> {
     let details = ToolResultDetails::from_metadata(metadata)?;
@@ -249,9 +299,10 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             ..
         } => {
             if *timed_out {
+                let dur = format_duration_human(*duration_ms);
                 match timeout_ms {
-                    Some(ms) => format!("timed out after {ms}ms ({duration_ms}ms)"),
-                    None => format!("timed out ({duration_ms}ms)"),
+                    Some(ms) => format!("timed out after {} ({dur})", format_duration_human(*ms)),
+                    None => format!("timed out ({dur})"),
                 }
             } else {
                 let scope = if shell_program.as_deref() == Some("direct") {
@@ -259,6 +310,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 } else {
                     "shell"
                 };
+                let dur = format_duration_human(*duration_ms);
                 match exit_code {
                     Some(code) => {
                         let note = match test_signal {
@@ -268,9 +320,9 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                             Some(elfin_ir::TestOutputSignal::NoTests) => " [no tests reported]",
                             Some(elfin_ir::TestOutputSignal::TestsReported) | None => "",
                         };
-                        format!("{scope} exit={code} ({duration_ms}ms){note}")
+                        format!("{scope} exit={code} ({dur}){note}")
                     }
-                    None => format!("{duration_ms}ms"),
+                    None => dur,
                 }
             }
         }
@@ -280,12 +332,19 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             killed,
             exit_code,
             duration_ms,
+            command_preview,
             stdout_bytes,
             stderr_bytes,
             disk_cap_exceeded,
             ..
         } => {
             let pid = sanitize_line(proc_id);
+            let label = command_preview
+                .as_deref()
+                .map(sanitize_line)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!("{pid} (`{c}`)"))
+                .unwrap_or(pid);
             let state = if *disk_cap_exceeded {
                 "killed (disk cap)".to_string()
             } else if *killed {
@@ -298,8 +357,8 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 "stopped".to_string()
             };
             let mut summary = match duration_ms {
-                Some(ms) => format!("{pid} {state} ({ms}ms)"),
-                None => format!("{pid} {state}"),
+                Some(ms) => format!("{label} {state} ({})", format_duration_human(*ms)),
+                None => format!("{label} {state}"),
             };
             if stdout_bytes.is_some() || stderr_bytes.is_some() {
                 let bytes = stdout_bytes
@@ -308,7 +367,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 if bytes == 0 {
                     summary.push_str(" · no new output");
                 } else {
-                    summary.push_str(&format!(" · +{bytes} B"));
+                    summary.push_str(&format!(" · +{}", format_bytes_human(bytes)));
                 }
             }
             summary
@@ -416,6 +475,10 @@ fn append_diff_preview<F>(
             out.push_str(&note);
         }
     }
+}
+
+pub(crate) fn format_error_preview_line(result: &ToolResultMessage) -> String {
+    format_error_preview(result)
 }
 
 fn format_error_preview(result: &ToolResultMessage) -> String {
@@ -586,5 +649,64 @@ mod tests {
         assert!(!safe_out.contains("evil"), "{safe_out}");
         assert!(safe_out.contains("ab.rs"), "{safe_out}");
         assert!(safe_out.contains("+ok"), "{safe_out}");
+    }
+
+    #[test]
+    fn formats_durations_bytes_and_detects_nonzero_bg_outcomes() {
+        assert_eq!(format_duration_human(42), "42ms");
+        assert_eq!(format_duration_human(4_200), "4.2s");
+        assert_eq!(format_duration_human(95_000), "1m35s");
+        assert_eq!(format_duration_human(3_720_000), "1h02m");
+
+        assert_eq!(format_bytes_human(219), "219 B");
+        assert_eq!(format_bytes_human(2_048), "2.0 KiB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024), "2.0 MiB");
+
+        let mk_bg = |running: bool, exit_code: Option<i32>, killed: bool, disk_cap: bool| {
+            ToolResultDetails::BackgroundProcess {
+                proc_id: "proc_9".into(),
+                running,
+                killed,
+                was_running: None,
+                exit_code,
+                duration_ms: Some(95_000),
+                cwd: None,
+                shell_program: None,
+                command_preview: Some("cargo test".into()),
+                stdout_bytes: Some(219),
+                stderr_bytes: Some(0),
+                has_more_output: false,
+                disk_cap_exceeded: disk_cap,
+            }
+            .to_value()
+        };
+        assert!(!is_nonzero_bg_outcome(Some(&mk_bg(
+            true, None, false, false
+        ))));
+        assert!(!is_nonzero_bg_outcome(Some(&mk_bg(
+            false,
+            Some(0),
+            false,
+            false
+        ))));
+        assert!(is_nonzero_bg_outcome(Some(&mk_bg(
+            false,
+            Some(2),
+            false,
+            false
+        ))));
+        assert!(is_nonzero_bg_outcome(Some(&mk_bg(
+            false, None, true, false
+        ))));
+        assert!(is_nonzero_bg_outcome(Some(&mk_bg(
+            false,
+            Some(0),
+            false,
+            true
+        ))));
+        assert_eq!(
+            summarize_tool_metadata(Some(&mk_bg(false, Some(2), false, false))).as_deref(),
+            Some("proc_9 (`cargo test`) exited(2) (1m35s) · +219 B")
+        );
     }
 }
