@@ -571,6 +571,11 @@ async fn pipe_text_to_command_with_timeout(
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+            if bin.eq_ignore_ascii_case("powershell") || bin.eq_ignore_ascii_case("pwsh") {
+                // Prevent PowerShell from scanning machine/user module trees when only built-in
+                // `$PSHOME\Modules` (`Set-Clipboard` / `[Console]::In`) is needed.
+                cmd.env("PSModulePath", "");
+            }
         }
 
         let (mut child, _) = corin_process::sandbox::launch_managed(

@@ -132,6 +132,14 @@ fn build_command(rule: &HookRule, cwd: Option<&Path>) -> Command {
     }
     #[cfg(windows)]
     {
+        if !rule.inherit_all_env
+            && !rule
+                .env
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("PSModulePath"))
+        {
+            cmd.env("PSModulePath", "");
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);

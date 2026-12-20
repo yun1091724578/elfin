@@ -165,12 +165,18 @@ fn windows_shell_commands_inject_utf8_python_defaults_unless_overridden() {
         get_env(&cmd_default, "PYTHONIOENCODING").as_deref(),
         Some("utf-8")
     );
+    assert_eq!(get_env(&cmd_default, "PSModulePath").as_deref(), Some(""));
 
     let mut override_env = BTreeMap::new();
     override_env.insert("PYTHONUTF8".to_string(), "0".to_string());
+    override_env.insert("PSModulePath".to_string(), r"C:\CustomMods".to_string());
     let cmd_override =
         platform::build_shell_command("echo ok", &std::env::temp_dir(), &cfg, &override_env);
     assert_eq!(get_env(&cmd_override, "PYTHONUTF8").as_deref(), Some("0"));
+    assert_eq!(
+        get_env(&cmd_override, "PSModulePath").as_deref(),
+        Some(r"C:\CustomMods")
+    );
 }
 
 fn setup_backpressure_temp_files(dir: &std::path::Path) -> TempOutputFiles {

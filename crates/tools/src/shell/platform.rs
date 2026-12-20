@@ -484,6 +484,14 @@ const NON_INTERACTIVE_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("PYTHONUTF8", "1"),
     #[cfg(windows)]
     ("PYTHONIOENCODING", "utf-8"),
+    // Keep Windows PowerShell 5.1 inside the filtered env boundary: when `PSModulePath` is
+    // absent, PowerShell falls back to machine registry `HKLM\...\PSModulePath` and
+    // `Program Files\WindowsPowerShell\Modules`, stalling 25-35s rebuilding
+    // `ModuleAnalysisCache` in fresh `LOCALAPPDATA` / AppContainer sandboxes. Setting it empty
+    // suppresses registry fallback while `$PSHOME\Modules` built-in cmdlets still autoload;
+    // explicit `shell_env_allowlist` / `shell_inherit_all_env` / per-call overrides still win.
+    #[cfg(windows)]
+    ("PSModulePath", ""),
 ];
 
 fn apply_non_interactive_env_defaults(cmd: &mut Command, inherit_all: bool) {

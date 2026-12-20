@@ -969,6 +969,12 @@ pub fn build_filtered_child_env(cmd: &Command, private_tmp: &Path) -> Vec<(OsStr
                 pairs.push((OsString::from("PATH"), val));
             }
         }
+        // AppContainer children receive a fresh `LOCALAPPDATA`; pin `PSModulePath` empty when not
+        // explicitly provided so PowerShell 5.1 never falls back to host machine registry module
+        // paths and stalls rebuilding `ModuleAnalysisCache`.
+        if !has_env(&pairs, "PSModulePath", true) {
+            pairs.push((OsString::from("PSModulePath"), OsString::new()));
+        }
     } else {
         upsert_env(&mut pairs, "TMPDIR", tmp_os, false);
         if !has_env(&pairs, "PATH", false) {
@@ -1059,5 +1065,29 @@ mod tests {
             .expect("PATH present");
         let entries: Vec<PathBuf> = std::env::split_paths(path_val).collect();
         assert_eq!(entries, vec![PathBuf::from(good)]);
+
+        if cfg!(windows) {
+            let psmp = pairs
+                .iter()
+                .find(|(k, _)| {
+                    k.to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("PSModulePath"))
+                })
+                .map(|(_, v)| v.as_os_str());
+            assert_eq!(psmp, Some(OsStr::new("")));
+
+            let mut explicit_psmp = Command::new("echo");
+            explicit_psmp.env("PSModulePath", r"C:\CustomModules");
+            let explicit_pairs =
+                build_filtered_child_env(&explicit_psmp, Path::new("/tmp/private"));
+            let preserved = explicit_pairs
+                .iter()
+                .find(|(k, _)| {
+                    k.to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("PSModulePath"))
+                })
+                .map(|(_, v)| v.as_os_str());
+            assert_eq!(preserved, Some(OsStr::new(r"C:\CustomModules")));
+        }
     }
 }

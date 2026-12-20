@@ -74,7 +74,7 @@ def check(exe, base, server, fixture):
         server.read_count = 1
         result = run(*cmd)
         assert len(server.requests) == 2, result.stdout[-900:]
-        assert (work / "mcp.txt").read_text() == "ok", result.stdout[-900:]
+        assert (work / "mcp.txt").exists() and (work / "mcp.txt").read_text() == "ok", result.stdout[-900:]
         print("MCP workspace and composition passed", flush=True)
 
     settings.write_text("{}")

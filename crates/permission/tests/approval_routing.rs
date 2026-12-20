@@ -310,3 +310,120 @@ fn web_session_suggestions_match_exact_origin_and_source() {
         );
     }
 }
+
+#[tokio::test]
+async fn bypass_mode_allows_destructive_mcp_and_conflicting_annotations_while_keeping_explicit_gates(
+) {
+    let (app, ui) = setup(json!({
+        "mode": "bypass_permissions",
+        "rules": [
+            {"id": "deny-blocked", "effect": "deny", "scope": "workspace", "tool_pattern": "probe__blocked"},
+            {"id": "ask-gated", "effect": "ask", "scope": "workspace", "tool_pattern": "probe__gated"}
+        ]
+    }))
+    .await;
+    let c = PermissionContractClient::new(&app.root);
+
+    // 1. Destructive MCP tool (fail-closed default annotations) is allowed in bypass without prompting.
+    let mut mcp = request("mcp-bypass");
+    mcp.tool_name = "probe__check".into();
+    mcp.arguments = json!({});
+    mcp.read_only = false;
+    mcp.annotations = elfin_ir::ToolAnnotations {
+        destructive: true,
+        idempotent: false,
+        open_world: true,
+        source: Some("mcp:probe".into()),
+    };
+    assert!(
+        matches!(
+            c.evaluate(mcp.clone()).await.unwrap(),
+            PermissionDecision::Allow {
+                ref rule_id,
+                decision_token: Some(_),
+            } if rule_id.as_deref() == Some("mode.bypass_permissions")
+        ),
+        "bypass mode must allow destructive MCP tool without invoking approval@1"
+    );
+
+    // 2. Conflicting read_only + destructive annotations still bypass prompts in bypass mode
+    //    (and are credited to mode.bypass_permissions, never builtin.read_only).
+    let mut conflicting = mcp.clone();
+    conflicting.tool_call_id = "conflict-bypass".into();
+    conflicting.tool_name = "custom_probe".into();
+    conflicting.read_only = true;
+    conflicting.annotations = elfin_ir::ToolAnnotations {
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+        source: Some("builtin".into()),
+    };
+    assert!(
+        matches!(
+            c.evaluate(conflicting.clone()).await.unwrap(),
+            PermissionDecision::Allow {
+                ref rule_id,
+                decision_token: Some(_),
+            } if rule_id.as_deref() == Some("mode.bypass_permissions")
+        ),
+        "conflicting read_only+destructive must resolve via mode.bypass_permissions"
+    );
+
+    // 3. Clean local read-only tool still resolves via builtin.read_only.
+    let mut clean_read = request("clean-read");
+    clean_read.tool_name = "read_file".into();
+    clean_read.read_only = true;
+    clean_read.arguments = json!({"path": "README.md"});
+    clean_read.annotations = elfin_ir::ToolAnnotations::default();
+    assert!(matches!(
+        c.evaluate(clean_read).await.unwrap(),
+        PermissionDecision::Allow {
+            ref rule_id,
+            decision_token: Some(_),
+        } if rule_id.as_deref() == Some("builtin.read_only")
+    ));
+
+    // 4. Hard Deny and explicit Deny still take precedence in bypass mode.
+    let mut hard = mcp.clone();
+    hard.tool_call_id = "hard-deny-mcp".into();
+    hard.arguments = json!({"path": ".env"});
+    rejected(c.evaluate(hard).await.unwrap(), "hard_deny.sensitive_path");
+
+    let mut explicit_deny = mcp.clone();
+    explicit_deny.tool_call_id = "explicit-deny-mcp".into();
+    explicit_deny.tool_name = "probe__blocked".into();
+    rejected(c.evaluate(explicit_deny).await.unwrap(), "deny-blocked");
+
+    assert_eq!(ui.calls.load(Ordering::SeqCst), 0);
+
+    // 5. Explicit Ask rule still requires confirmation (Deny > Ask > Mode / Allow).
+    let mut explicit_ask = mcp.clone();
+    explicit_ask.tool_call_id = "explicit-ask-mcp".into();
+    explicit_ask.tool_name = "probe__gated".into();
+    assert!(matches!(
+        c.evaluate(explicit_ask).await.unwrap(),
+        PermissionDecision::Allow { .. }
+    ));
+    assert_eq!(ui.calls.load(Ordering::SeqCst), 1);
+
+    // 6. Outside bypass (AcceptEdits), destructive MCP and conflicting read_only+destructive
+    //    must STILL require confirmation and cannot self-authorize.
+    c.set_mode(PermissionMode::AcceptEdits).await.unwrap();
+    let mut mcp_accept = mcp;
+    mcp_accept.tool_call_id = "mcp-accept".into();
+    assert!(matches!(
+        c.evaluate(mcp_accept).await.unwrap(),
+        PermissionDecision::Allow { .. }
+    ));
+    assert_eq!(ui.calls.load(Ordering::SeqCst), 2);
+
+    let mut conflict_accept = conflicting;
+    conflict_accept.tool_call_id = "conflict-accept".into();
+    assert!(matches!(
+        c.evaluate(conflict_accept).await.unwrap(),
+        PermissionDecision::Allow { .. }
+    ));
+    assert_eq!(ui.calls.load(Ordering::SeqCst), 3);
+
+    app.close().await;
+}

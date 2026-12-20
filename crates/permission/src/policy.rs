@@ -55,12 +55,14 @@ fn compute_workspace_policy_facts(
     let ws = cfg.workspace_root.as_deref();
     let hard_deny =
         check_hard_deny_with_workspace(input.tool_name, input.arguments, &cfg.hard_deny_paths, ws);
-    // Steps 1–4 of `evaluate_policy` (Hard Deny, Explicit Deny, local read-only, BypassPermissions)
-    // never consult the remaining workspace path checks; short-circuiting here skips redundant
-    // `std::fs::canonicalize` syscalls on every read-only and bypass tool call.
+    // Steps 1–6 of `evaluate_policy` (Hard Deny, Explicit Deny, Explicit Ask, clean local
+    // read-only, BypassPermissions, and mandatory confirmation gates) never consult the remaining
+    // workspace path checks; short-circuiting here skips redundant `std::fs::canonicalize`
+    // syscalls while staying 1-to-1 aligned with the pure policy kernel.
     if hard_deny.is_some()
-        || (input.read_only && !input.annotations.open_world)
+        || (input.read_only && !input.annotations.open_world && !input.annotations.destructive)
         || cfg.mode == PermissionMode::BypassPermissions
+        || input.requires_confirmation()
     {
         return WorkspacePolicyFacts {
             hard_deny,
@@ -193,8 +195,9 @@ pub(crate) fn evaluate_policy(
         }
     }
 
-    // Explicit Ask rules take precedence over mode postures (`readonly_shell`, `auto`,
-    //    `accept_edits`) and `Allow` rules, guaranteeing `Deny > Ask > Mode / Allow`.
+    // 3. Explicit Ask rules take precedence over mode postures (`readonly_shell`, `auto`,
+    //    `accept_edits`, `bypass_permissions`) and `Allow` rules, guaranteeing
+    //    `Deny > Ask > Mode / Allow`.
     for rule in session_rules.iter().chain(cfg.rules.iter()) {
         if rule.effect == PermissionRuleEffect::Ask
             && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
@@ -211,38 +214,43 @@ pub(crate) fn evaluate_policy(
         }
     }
 
-    // A conflicting read-only hint or destructive MCP tool cannot authorize itself.
-    // Auto still consults the classifier for a hard rejection, never for admission here.
-    if input.requires_confirmation() {
-        return if cfg.mode == PermissionMode::Auto {
-            PolicyVerdict::NeedsAutoClassify {
-                suggested_rules: Vec::new(),
-            }
-        } else {
-            PolicyVerdict::NeedsApproval {
-                explicit_rule: false,
-                suggested_rules: Vec::new(),
-                risk_reason: Some("Destructive or conflicting tool annotations".into()),
-            }
-        };
-    }
-
-    // 3. Built-in local read-only tools are allowed (after Hard Deny & explicit Deny checks).
-    //    Open-world network tools (`annotations.open_world == true`, e.g. `web_search` / `web_fetch`)
-    //    never bypass governance here because outbound queries/URLs can exfiltrate workspace secrets.
-    if input.read_only && !input.annotations.open_world {
+    // 4. Built-in local read-only tools are allowed (after Hard Deny, explicit Deny, and explicit
+    //    Ask checks). Open-world network tools (`annotations.open_world == true`, e.g. `web_search`
+    //    / `web_fetch`) and conflicting destructive annotations never fast-path here.
+    if input.read_only && !input.annotations.open_world && !input.annotations.destructive {
         return PolicyVerdict::Allow {
             rule_id: "builtin.read_only".to_string(),
             consume_once_rule: None,
         };
     }
 
-    // 4. BypassPermissions mode skips all interactive prompts and LLM classification while still
-    //    enforcing Step 1 Hard Deny (catastrophic system destruction) and Step 2 explicit Deny.
+    // 5. BypassPermissions mode skips all interactive prompts and LLM classification (including
+    //    destructive MCP tools and conflicting annotations) while still enforcing Hard Deny,
+    //    explicit Deny, and explicit Ask rules above.
     if cfg.mode == PermissionMode::BypassPermissions {
         return PolicyVerdict::Allow {
             rule_id: "mode.bypass_permissions".to_string(),
             consume_once_rule: None,
+        };
+    }
+
+    // 6. Outside BypassPermissions, a conflicting read-only hint or destructive MCP tool cannot
+    //    authorize itself via L0 fast-paths, static/session Allow rules, or classifier admission.
+    //    Auto still consults the classifier for a hard rejection, never for admission here.
+    if input.requires_confirmation() {
+        return match cfg.mode {
+            PermissionMode::Auto => PolicyVerdict::NeedsAutoClassify {
+                suggested_rules: Vec::new(),
+            },
+            PermissionMode::AcceptEdits => PolicyVerdict::NeedsApproval {
+                explicit_rule: false,
+                suggested_rules: Vec::new(),
+                risk_reason: Some("Destructive or conflicting tool annotations".into()),
+            },
+            PermissionMode::BypassPermissions => PolicyVerdict::Allow {
+                rule_id: "mode.bypass_permissions".to_string(),
+                consume_once_rule: None,
+            },
         };
     }
 

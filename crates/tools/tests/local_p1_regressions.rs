@@ -460,7 +460,7 @@ async fn p1_windows_cmd_shell_routes_single_line_to_cmd_and_multiline_to_powersh
                 tool_call_id: "s2".into(),
                 name: "shell".into(),
                 arguments: json!({
-                    "command": "Write-Output \"multi-1\"\nWrite-Output \"multi-2\""
+                    "command": "Write-Output \"multi-1\"\nWrite-Output \"multi-2\"\nWrite-Output (\"PSMP=<\" + $env:PSModulePath + \">\")"
                 }),
                 timeout_ms: None,
                 session_id: None,
@@ -471,7 +471,10 @@ async fn p1_windows_cmd_shell_routes_single_line_to_cmd_and_multiline_to_powersh
         .await;
     assert!(!multi.is_error, "{}", text_of(&multi));
     let out = text_of(&multi);
-    assert!(out.contains("multi-1") && out.contains("multi-2"), "{out}");
+    assert!(
+        out.contains("multi-1") && out.contains("multi-2") && out.contains("PSMP=<>"),
+        "expected multiline PowerShell output with isolated empty PSModulePath: {out}"
+    );
     assert_eq!(
         multi.metadata.as_ref().and_then(|m| m.get("shell_program")),
         Some(&json!("powershell"))
