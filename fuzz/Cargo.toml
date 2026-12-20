@@ -2,6 +2,7 @@
 name = "elfin-fuzz"
 version = "0.0.0"
 publish = false
+license-file = "../LICENSE"
 edition = "2021"
 
 [package.metadata]

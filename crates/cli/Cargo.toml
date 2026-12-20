@@ -3,7 +3,7 @@ name = "elfin-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 description = "Minimal Corin CLI/TUI plugin and binary entry point for elfin"
 

@@ -3,7 +3,7 @@ name = "elfin-web"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tier-1 Corin web@1 plugin providing SSRF-hardened web_search and web_fetch for elfin"
 
 [dependencies]

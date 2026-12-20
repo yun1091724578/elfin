@@ -13,7 +13,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = {"elfin.exe", "elfin-tools-worker.exe"}
 PACKAGE_FILES = (
-    "LICENSE-MIT", "LICENSE-APACHE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+    "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
     "docs/assets/elfin-logo-banner.jpg", "docs/cli-reference.md", "docs/approval-alignment.md", "docs/release.md",
     "docs/sandbox-guide.md", "docs/architecture.md",
     "docs/adr/0002-agent-loop-evolution.md", "docs/adr/0003-tools-process-isolation.md",

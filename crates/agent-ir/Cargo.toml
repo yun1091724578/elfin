@@ -3,7 +3,7 @@ name = "elfin-ir"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tier-0 pure IR, streaming event, error-taxonomy, and redaction contract for elfin (zero async runtime, HTTP, or Corin dependencies)"
 
 [dependencies]

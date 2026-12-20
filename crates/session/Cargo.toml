@@ -3,7 +3,7 @@ name = "elfin-session"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tier-1 persistent JSONL session@1 plugin with O(delta) append, optimistic CAS, and fail-closed corruption guards"
 
 [dependencies]

@@ -66,6 +66,8 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertEqual(set(archive.namelist()), {*manifest["sha256"], "manifest.json"})
                 self.assertTrue({*release.PROGRAMS, "README.md", "CHANGELOG.md",
                                  "docs/cli-reference.md", "docs/approval-alignment.md", "docs/release.md"} <= set(archive.namelist()))
+                self.assertEqual({n for n in archive.namelist() if n.startswith("LICENSE")}, {"LICENSE"})
+                self.assertEqual(archive.read("LICENSE"), (release.ROOT / "LICENSE").read_bytes())
                 for name, digest in manifest["sha256"].items():
                     data = archive.read(name)
                     self.assertEqual(digest, hashlib.sha256(data).hexdigest(), name)

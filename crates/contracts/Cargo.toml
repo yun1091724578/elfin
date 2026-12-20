@@ -3,7 +3,7 @@ name = "elfin-contracts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 description = "Pure corin #[corin::service] contracts and typed Clients for elfin"
 

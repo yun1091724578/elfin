@@ -19,6 +19,45 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# Only Elfin's own crates use MITNC. Keep the third-party allowlist unchanged.
+# cargo-deny checks the shared LICENSE hash before applying each clarification.
+exceptions = [
+    { crate = "elfin-cli", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-context", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-contracts", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-engine", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-eval", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-fs", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-host", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-integration-tests", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-ir", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-permission", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-provider", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-sandbox", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-session", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-tools", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-web", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "xtask", allow = ["LicenseRef-MITNC-1.0"] },
+]
+clarify = [
+    { crate = "elfin-cli", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-context", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-contracts", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-engine", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-eval", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-fs", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-host", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-integration-tests", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-ir", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-permission", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-provider", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-sandbox", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-session", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-tools", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-web", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "xtask", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../LICENSE", hash = 0xe0e15232 }] },
+]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"

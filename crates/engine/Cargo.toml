@@ -3,7 +3,7 @@ name = "elfin-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tier-2 replaceable Corin agent main-loop plugin (engine@1) decoupled via provider@1 and tools@1 service contracts"
 
 [dependencies]

@@ -3,7 +3,7 @@ name = "elfin-context"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tier-1 KV-cache-friendly context@1 projection, pruning, summarization, and overflow-recovery plugin for elfin"
 
 [dependencies]

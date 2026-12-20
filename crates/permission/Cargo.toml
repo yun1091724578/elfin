@@ -3,7 +3,7 @@ name = "elfin-permission"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tier-1 Corin permission@1 policy service, rule engine, and L1/L2 host enforcement for elfin"
 
 [dependencies]

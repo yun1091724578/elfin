@@ -4,7 +4,7 @@
 
 # Elfin
 
-Elfin 是一个基于 **Corin 1.5.0** 构建的开源 AI Agent 运行时与终端 CLI。它把大模型接入本地工作区：读写文件、执行命令、搜索网页、经 MCP 连接外部工具，并在长会话中持续保持上下文。默认开启工作区沙箱与权限治理，适合直接用于日常开发，也便于嵌入到自己的宿主程序里。
+Elfin 是一个基于 **Corin 1.5.0** 构建的 AI Agent 运行时与终端 CLI。它把大模型接入本地工作区：读写文件、执行命令、搜索网页、经 MCP 连接外部工具，并在长会话中持续保持上下文。默认开启工作区沙箱与权限治理，适合直接用于日常开发，也便于嵌入到自己的宿主程序里。
 
 ## 特性
 
@@ -81,3 +81,9 @@ cargo run --locked -p elfin-cli -- --json -p "总结当前仓库结构"
 | 变更记录与升级提示 | [CHANGELOG.md](CHANGELOG.md) |
 | 贡献规范与本地回归探针 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 安全边界与漏洞披露 | [SECURITY.md](SECURITY.md) |
+
+## 许可证
+
+Elfin 与 [Corin](https://github.com/yun1091724578/corin/blob/main/LICENSE) 采用相同的 **MIT + NO CLAUDE License（MITNC-1.0）**。完整条款见 [LICENSE](LICENSE)，SPDX 标识为 `LicenseRef-MITNC-1.0`。
+
+该许可允许大多数用户使用、修改和分发代码。第 2 条排除了 Anthropic、其关联方及代表它们行事的人员和系统。再分发时须保留版权与许可声明，并遵守第 2 条。由于存在主体限制，本项目属于源码可得（source-available），不符合 [OSI 的开源定义](https://opensource.org/osd)。
