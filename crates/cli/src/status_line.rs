@@ -9,9 +9,9 @@ use crate::tool_display::clamp_banner_line;
 
 const SEP: &str = " · ";
 const IDLE_SHORTCUT_HINT_FULL: &str =
-    "Shift+Tab: perm · Ctrl+O: expand · Ctrl+R: history · Ctrl+Z: undo · Ctrl+S: steer · Shift+Enter: newline";
+    "Shift+Tab: perm · Ctrl+O: expand · Ctrl+R: history · Ctrl+Z: undo · Shift+Enter: newline · Type while running to steer";
 const IDLE_SHORTCUT_HINT_SHORT: &str =
-    "Shift+Tab: perm · Ctrl+O: expand · Ctrl+R: hist · Ctrl+S: steer";
+    "Shift+Tab: perm · Ctrl+O: expand · Ctrl+R: hist · Type to steer";
 
 /// Live or last-completed model response speed snapshot for the status bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

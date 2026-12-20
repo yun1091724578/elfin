@@ -257,27 +257,24 @@ fn write_raw_aware(is_stderr: bool, text: &str) {
     }
 }
 
-/// Write stdout text coordinated against an active `[steer]> ` prompt so `TurnRenderer` deltas
-/// never overwrite the user's live steer line mid-keystroke.
+/// Write stdout text coordinated against an active `[steer]> ` prompt and external approval
+/// live-region clears so concurrent terminal writers never interleave mid-escape.
 pub(crate) fn write_stdout_coordinated(text: &str) {
-    {
-        let mut state = steer_output_gate().lock();
-        if state.steer_active {
-            push_deferred(&mut state, false, text);
-            return;
-        }
+    let mut state = steer_output_gate().lock();
+    if state.steer_active {
+        push_deferred(&mut state, false, text);
+        return;
     }
     write_raw_aware(false, text);
 }
 
-/// Write stderr text coordinated against an active `[steer]> ` prompt.
+/// Write stderr text coordinated against an active `[steer]> ` prompt and external approval
+/// live-region clears.
 pub(crate) fn write_stderr_coordinated(text: &str) {
-    {
-        let mut state = steer_output_gate().lock();
-        if state.steer_active {
-            push_deferred(&mut state, true, text);
-            return;
-        }
+    let mut state = steer_output_gate().lock();
+    if state.steer_active {
+        push_deferred(&mut state, true, text);
+        return;
     }
     write_raw_aware(true, text);
 }
@@ -404,6 +401,29 @@ fn push_deferred(state: &mut SteerOutputState, is_stderr: bool, text: &str) {
     state.deferred.push((is_stderr, safe.to_string()));
 }
 
+fn clear_active_live_region_locked() {
+    let was_active = LIVE_REGION_ACTIVE.swap(false, Ordering::AcqRel);
+    let up_rows = LIVE_REGION_CURSOR_ROW.swap(0, Ordering::AcqRel);
+    if !was_active {
+        return;
+    }
+    LIVE_REGION_CLEARED_EXTERNALLY.store(true, Ordering::Release);
+    let mut out = io::stdout();
+    if up_rows > 0 {
+        let _ = write!(out, "\x1b[{up_rows}A");
+    }
+    let _ = write!(out, "\r\x1b[J\x1b[?25h");
+    let _ = out.flush();
+}
+
+/// Clear any active bottom [`LiveRegion`] before an external interactive prompt (e.g. approval or
+/// sandbox escalation) writes to stdout, serialized under the same output gate as
+/// [`write_stdout_coordinated`] so `TurnRenderer` frames never interleave with approval prompts.
+pub(crate) fn clear_active_live_region_externally() {
+    let _gate = steer_output_gate().lock();
+    clear_active_live_region_locked();
+}
+
 /// RAII guard active while `read_steer_line_crossterm` owns the terminal line.
 ///
 /// Defers concurrent `TurnRenderer` output while the user types and replays it immediately on drop.
@@ -413,20 +433,10 @@ pub(crate) struct SteerPromptGuard {
 
 impl SteerPromptGuard {
     pub(crate) fn enter(initial_draft: &str) -> Self {
-        let was_active = LIVE_REGION_ACTIVE.swap(false, Ordering::AcqRel);
-        let up_rows = LIVE_REGION_CURSOR_ROW.swap(0, Ordering::AcqRel);
-        {
-            let mut state = steer_output_gate().lock();
-            state.steer_active = true;
-        }
+        let mut state = steer_output_gate().lock();
+        state.steer_active = true;
+        clear_active_live_region_locked();
         let mut out = io::stdout();
-        if was_active {
-            LIVE_REGION_CLEARED_EXTERNALLY.store(true, Ordering::Release);
-            if up_rows > 0 {
-                let _ = write!(out, "\x1b[{up_rows}A");
-            }
-            let _ = write!(out, "\r\x1b[J");
-        }
         let _ = write!(out, "\r\n[steer]> {initial_draft}");
         let _ = out.flush();
         Self { active: true }

@@ -1,26 +1,34 @@
 mod fold_inspector;
 mod guard;
 mod history_edit;
+mod live_control;
 mod live_region;
+mod live_steer;
 mod state;
 mod terminal;
 mod text_util;
 
 pub use fold_inspector::{inspect_folds_crossterm, FoldInspectEntry};
 pub(crate) use guard::{
-    flush_coordinated, steer_prompt_active, write_stderr_coordinated, write_stdout_coordinated,
+    clear_active_live_region_externally, flush_coordinated, steer_prompt_active,
+    write_stderr_coordinated, write_stdout_coordinated,
 };
 pub use guard::{is_raw_mode_active, restore_terminal_state};
+pub use live_control::{
+    read_secret_line_crossterm, watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm,
+    LiveControlSync, SteerInputOutcome,
+};
 pub(crate) use live_region::{FrameLine, LiveFrame, LiveRegion};
+pub(crate) use live_steer::merge_pending_steer_draft;
+pub use live_steer::{LiveSteerSnapshot, LiveSteerState};
 pub(crate) use state::MAX_HISTORY_ENTRIES;
 pub use state::{
     default_history_path, load_history_sync, CompletionItem, EditorState, PromptOutcome,
 };
-pub(crate) use terminal::read_prompt_crossterm_preserving_draft;
+pub(crate) use terminal::{measure_wrapped_line, read_prompt_crossterm_preserving_draft};
 pub use terminal::{
-    read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_secret_line_crossterm,
-    read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
-    watch_interrupt_or_steer_crossterm, LiveControlSync, PromptReadParams, SteerInputOutcome,
+    read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_single_approval_key_crossterm,
+    select_menu_crossterm, PromptReadParams,
 };
 pub use text_util::{
     append_history_sync, char_display_width, display_width, mask_sensitive_input,
@@ -61,7 +69,7 @@ mod tests {
 
     #[test]
     fn preserve_steer_draft_retains_partial_input_and_drops_whitespace_only() {
-        use super::terminal::preserve_steer_draft;
+        use super::live_control::preserve_steer_draft;
 
         assert_eq!(
             preserve_steer_draft("pivot to unit tests".to_string()),

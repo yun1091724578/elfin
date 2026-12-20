@@ -32,19 +32,54 @@ pub(super) fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
     }
 }
 
-pub(super) fn format_tool_arg_preview(args: &serde_json::Value) -> String {
+pub(super) fn format_tool_arg_preview(
+    tool_name: &str,
+    args: &serde_json::Value,
+    max_chars: usize,
+) -> String {
+    let limit = max_chars.max(24);
     let Some(obj) = args.as_object() else {
-        return truncate_chars_clean(&args.to_string(), 80);
+        return truncate_chars_clean(&args.to_string(), limit);
     };
-    for key in ["path", "command", "query", "url", "glob", "pattern"] {
+    let keys: &[&str] = match tool_name {
+        "search_files" => &["query", "glob", "pattern", "path"],
+        "shell" | "proc_start" => &["command", "cwd"],
+        _ => &["path", "command", "query", "url", "glob", "pattern"],
+    };
+    for &key in keys {
         if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-            return format!("{key}={}", truncate_chars_clean(val, 72));
+            let formatted = if key == "path" {
+                crate::tool_display::middle_truncate_path(
+                    &crate::tool_display::sanitize_line(val),
+                    limit,
+                )
+            } else {
+                truncate_chars_clean(val, limit)
+            };
+            return format!("{key}={formatted}");
+        }
+    }
+    if tool_name == "search_files" {
+        if let Some(syms) = obj.get("test_symbols").and_then(|v| v.as_array()) {
+            let joined: Vec<&str> = syms.iter().filter_map(|v| v.as_str()).collect();
+            if !joined.is_empty() {
+                return format!(
+                    "test_symbols={}",
+                    truncate_chars_clean(&joined.join(","), limit)
+                );
+            }
+        }
+        if let Some(paths) = obj.get("paths").and_then(|v| v.as_array()) {
+            let joined: Vec<&str> = paths.iter().filter_map(|v| v.as_str()).collect();
+            if !joined.is_empty() {
+                return format!("paths={}", truncate_chars_clean(&joined.join(","), limit));
+            }
         }
     }
     if obj.is_empty() {
         String::new()
     } else {
-        truncate_chars_clean(&args.to_string(), 80)
+        truncate_chars_clean(&args.to_string(), limit)
     }
 }
 

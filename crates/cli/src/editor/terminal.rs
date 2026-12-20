@@ -1,34 +1,14 @@
-use super::guard::{RawModeGuard, SteerPromptGuard};
+use super::guard::RawModeGuard;
 use super::live_region::{FrameLine, LiveFrame, LiveRegion};
 use super::state::{EditorState, PromptOutcome};
 use super::text_util::{char_display_width, mask_sensitive_input, sanitize_terminal_text};
-use corin::core::sync::{Condvar, Mutex};
 use corin::core::CancelToken;
 use crossterm::cursor::{MoveToColumn, MoveUp};
 use crossterm::event::{poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{size, Clear, ClearType};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SteerInputOutcome {
-    Submitted(String),
-    Draft(String),
-    Cancelled,
-}
-
-/// Shared synchronization primitives coordinating the live interrupt/steer watcher with
-/// interactive approval prompts and draft preservation.
-pub struct LiveControlSync<'a> {
-    pub stop: &'a AtomicBool,
-    pub paused: &'a AtomicBool,
-    pub watcher_in_raw: &'a (Mutex<bool>, Condvar),
-    pub stdin_lock: &'a Mutex<()>,
-    pub steer_tx: Option<&'a tokio::sync::mpsc::UnboundedSender<String>>,
-    pub pending_draft: Option<&'a Mutex<Option<String>>>,
-}
 
 fn clear_rendered_block(out: &mut impl Write, region: &mut LiveRegion) {
     let seq = region.take_clear_sequence();
@@ -77,6 +57,14 @@ pub(crate) fn should_treat_enter_as_paste_newline(
     burst_chars >= 4 && since_last_char.is_some_and(|d| d <= Duration::from_millis(25))
 }
 
+fn normalize_display_tabs(s: &str) -> String {
+    if s.contains('\t') {
+        s.replace('\t', "    ")
+    } else {
+        s.to_string()
+    }
+}
+
 fn redraw_editor(
     out: &mut impl Write,
     region: &mut LiveRegion,
@@ -92,7 +80,8 @@ fn redraw_editor(
     let before_cursor = &text[..masked_cursor];
     let cursor_line_idx = before_cursor.bytes().filter(|&b| b == b'\n').count();
     let line_start_byte = before_cursor.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let clean_before_cursor = sanitize_terminal_text(&before_cursor[line_start_byte..]);
+    let clean_before_cursor =
+        normalize_display_tabs(&sanitize_terminal_text(&before_cursor[line_start_byte..]));
     let term_w_u16 = size().map(|(w, _)| w.max(20)).unwrap_or(80);
     let term_w = usize::from(term_w_u16);
     let mut frame_lines = Vec::new();
@@ -104,7 +93,7 @@ fn redraw_editor(
         } else {
             4
         };
-        let clean_line = sanitize_terminal_text(line);
+        let clean_line = normalize_display_tabs(&sanitize_terminal_text(line));
         let (wrapped, _) = measure_wrapped_line(prefix_w, &clean_line, term_w);
         if idx < cursor_line_idx {
             visual_rows_before_cursor = visual_rows_before_cursor.saturating_add(wrapped);
@@ -276,7 +265,7 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                     let shift = modifiers.contains(KeyModifiers::SHIFT);
                     let alt = modifiers.contains(KeyModifiers::ALT);
 
-                    let is_burst_text_key = matches!(code, KeyCode::Char(_) if !ctrl && !alt)
+                    let is_burst_text_key = matches!(code, KeyCode::Char(c) if !ctrl && !alt && !matches!(c, '\x08' | '\x7f'))
                         || (matches!(code, KeyCode::Enter) && !shift && !alt && !ctrl);
                     if !is_burst_text_key && !burst_buf.is_empty() {
                         state.insert_pasted(&burst_buf);
@@ -297,7 +286,11 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                                 state.accept_reverse_search();
                                 dirty = true;
                             }
-                            KeyCode::Backspace => {
+                            KeyCode::Backspace | KeyCode::Char('\x08' | '\x7f') => {
+                                state.reverse_search_backspace();
+                                dirty = true;
+                            }
+                            KeyCode::Char('h') if ctrl => {
                                 state.reverse_search_backspace();
                                 dirty = true;
                             }
@@ -521,7 +514,17 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                             }
                             dirty = true;
                         }
-                        KeyCode::Backspace => {
+                        KeyCode::Backspace if ctrl || alt => {
+                            burst_chars = 0;
+                            state.delete_word_backward();
+                            dirty = true;
+                        }
+                        KeyCode::Backspace | KeyCode::Char('\x08' | '\x7f') => {
+                            burst_chars = 0;
+                            state.backspace();
+                            dirty = true;
+                        }
+                        KeyCode::Char('h') if ctrl => {
                             burst_chars = 0;
                             state.backspace();
                             dirty = true;
@@ -555,7 +558,11 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
             }
         }
         if !burst_buf.is_empty() {
-            state.insert_pasted(&burst_buf);
+            let mut chars = burst_buf.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch != '\n' => state.insert_char(ch),
+                _ => state.insert_pasted(&burst_buf),
+            }
             burst_buf.clear();
         }
         if dirty {
@@ -796,285 +803,4 @@ pub fn select_menu_crossterm(
             _ => {}
         }
     }
-}
-
-struct WatcherRawFlagReset<'a> {
-    flag: &'a (Mutex<bool>, Condvar),
-}
-
-impl Drop for WatcherRawFlagReset<'_> {
-    fn drop(&mut self) {
-        let mut g = self.flag.0.lock();
-        *g = false;
-        self.flag.1.notify_all();
-    }
-}
-
-pub fn watch_interrupt_crossterm(
-    cancel: &CancelToken,
-    stop: &AtomicBool,
-    paused: &AtomicBool,
-    watcher_in_raw: &(Mutex<bool>, Condvar),
-    stdin_lock: &Mutex<()>,
-) {
-    watch_interrupt_or_steer_crossterm(
-        cancel,
-        &LiveControlSync {
-            stop,
-            paused,
-            watcher_in_raw,
-            stdin_lock,
-            steer_tx: None,
-            pending_draft: None,
-        },
-    );
-}
-
-/// Watch for `Esc` / `Ctrl+C` cancellation and (when `steer_tx` is provided) `Ctrl+S` mid-run
-/// steer prompts while the model is streaming in TTY mode.
-///
-/// Serializes all `crossterm::event::{poll, read}` calls under `sync.stdin_lock` and guarantees
-/// via an RAII drop guard that `watcher_in_raw` is always cleared and notified on pause, exit,
-/// or panic so approval prompts never race a live watcher thread.
-pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveControlSync<'_>) {
-    let _always_reset = WatcherRawFlagReset {
-        flag: sync.watcher_in_raw,
-    };
-    let set_raw_flag = |val: bool| {
-        let mut g = sync.watcher_in_raw.0.lock();
-        *g = val;
-        sync.watcher_in_raw.1.notify_all();
-    };
-    let mut raw_guard: Option<RawModeGuard> = None;
-    while !sync.stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
-        if sync.paused.load(Ordering::Acquire) {
-            if raw_guard.take().is_some() {
-                set_raw_flag(false);
-            }
-            let guard = sync.watcher_in_raw.0.lock();
-            let _ = sync
-                .watcher_in_raw
-                .1
-                .wait_timeout(guard, Duration::from_millis(25));
-            continue;
-        }
-
-        let _stdin_guard = sync.stdin_lock.lock();
-        if sync.paused.load(Ordering::Acquire)
-            || sync.stop.load(Ordering::Acquire)
-            || cancel.is_cancelled()
-        {
-            if raw_guard.take().is_some() {
-                set_raw_flag(false);
-            }
-            continue;
-        }
-        if raw_guard.is_none() {
-            match RawModeGuard::enter(true) {
-                Ok(g) => {
-                    raw_guard = Some(g);
-                    set_raw_flag(true);
-                }
-                Err(_) => return,
-            }
-        }
-        match poll(Duration::from_millis(40)) {
-            Ok(true) if !sync.paused.load(Ordering::Acquire) => {
-                if let Ok(Event::Key(KeyEvent {
-                    code,
-                    modifiers,
-                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                    ..
-                })) = read()
-                {
-                    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-                    if code == KeyCode::Esc || (ctrl && code == KeyCode::Char('c')) {
-                        cancel.cancel();
-                        break;
-                    }
-                    if ctrl && code == KeyCode::Char('s') {
-                        if let Some(tx) = sync.steer_tx {
-                            let initial_draft = sync
-                                .pending_draft
-                                .and_then(|slot| slot.lock().take())
-                                .unwrap_or_default();
-                            match read_steer_line_crossterm(
-                                cancel,
-                                sync.stop,
-                                sync.paused,
-                                &initial_draft,
-                            ) {
-                                SteerInputOutcome::Submitted(msg) => {
-                                    let _ = tx.send(msg);
-                                }
-                                SteerInputOutcome::Draft(draft) => {
-                                    if let Some(slot) = sync.pending_draft {
-                                        *slot.lock() = Some(draft);
-                                    }
-                                }
-                                SteerInputOutcome::Cancelled => {}
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    if raw_guard.take().is_some() {
-        set_raw_flag(false);
-    }
-}
-
-/// Cooperatively cancellable single-line steer prompt running inside raw mode with 40ms poll
-/// intervals so stream completion, approval pauses, or cancellation never hang waiting on stdin.
-///
-/// Coordinates stdout via [`SteerPromptGuard`] so `TurnRenderer` never overwrites `[steer]> `
-/// mid-keystroke, and returns any unfinished draft as [`SteerInputOutcome::Draft`] when the turn
-/// ends or pauses for approval instead of silently discarding user input.
-fn read_steer_line_crossterm(
-    cancel: &CancelToken,
-    stop: &AtomicBool,
-    paused: &AtomicBool,
-    initial_draft: &str,
-) -> SteerInputOutcome {
-    let clean_initial = sanitize_terminal_text(initial_draft);
-    let guard = SteerPromptGuard::enter(&clean_initial);
-    let mut buf = clean_initial;
-    while !stop.load(Ordering::Acquire) && !cancel.is_cancelled() && !paused.load(Ordering::Acquire)
-    {
-        match poll(Duration::from_millis(40)) {
-            Ok(true) => match read() {
-                Ok(Event::Paste(text)) => {
-                    let clean = sanitize_terminal_text(&text);
-                    let single_line: String = clean
-                        .chars()
-                        .map(|c| if c == '\n' { ' ' } else { c })
-                        .collect();
-                    if !single_line.is_empty() {
-                        buf.push_str(&single_line);
-                        guard.write_live(&single_line);
-                    }
-                }
-                Ok(Event::Key(KeyEvent {
-                    code,
-                    modifiers,
-                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                    ..
-                })) => {
-                    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-                    match code {
-                        KeyCode::Char('c') if ctrl => {
-                            cancel.cancel();
-                            return SteerInputOutcome::Cancelled;
-                        }
-                        KeyCode::Esc => {
-                            return SteerInputOutcome::Cancelled;
-                        }
-                        KeyCode::Enter => {
-                            let trimmed = buf.trim();
-                            return if trimmed.is_empty() {
-                                SteerInputOutcome::Cancelled
-                            } else {
-                                SteerInputOutcome::Submitted(trimmed.to_string())
-                            };
-                        }
-                        KeyCode::Backspace => {
-                            if let Some(ch) = buf.pop() {
-                                let cols = char_display_width(ch).max(1);
-                                let erase = "\x08 \x08".repeat(cols);
-                                guard.write_live(&erase);
-                            }
-                        }
-                        KeyCode::Char(ch) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => {
-                            let clean = sanitize_terminal_text(&ch.to_string());
-                            if !clean.is_empty() {
-                                buf.push_str(&clean);
-                                guard.write_live(&clean);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => return preserve_steer_draft(buf),
-            },
-            Ok(false) => {}
-            Err(_) => return preserve_steer_draft(buf),
-        }
-    }
-    preserve_steer_draft(buf)
-}
-
-pub(crate) fn preserve_steer_draft(buf: String) -> SteerInputOutcome {
-    if buf.trim().is_empty() {
-        SteerInputOutcome::Cancelled
-    } else {
-        SteerInputOutcome::Draft(buf)
-    }
-}
-
-/// Read a single secret line in raw mode while echoing `*` per character instead of plaintext.
-pub fn read_secret_line_crossterm(cancel: &CancelToken) -> Result<Option<String>, String> {
-    let _guard = RawModeGuard::enter(true)?;
-    let mut out = io::stdout();
-    let mut buf = String::new();
-    while !cancel.is_cancelled() {
-        if !poll(Duration::from_millis(40)).map_err(|e| format!("poll secret input: {e}"))? {
-            continue;
-        }
-        match read().map_err(|e| format!("read secret input: {e}"))? {
-            Event::Paste(text) => {
-                for ch in text.chars() {
-                    if ch != '\r' && ch != '\n' {
-                        buf.push(ch);
-                        let _ = write!(out, "*");
-                    }
-                }
-                let _ = out.flush();
-            }
-            Event::Key(KeyEvent {
-                code,
-                modifiers,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            }) => {
-                let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-                match code {
-                    KeyCode::Char('c') if ctrl => {
-                        let _ = write!(out, "\r\n");
-                        let _ = out.flush();
-                        return Ok(None);
-                    }
-                    KeyCode::Esc => {
-                        let _ = write!(out, "\r\n");
-                        let _ = out.flush();
-                        return Ok(None);
-                    }
-                    KeyCode::Enter => {
-                        let _ = write!(out, "\r\n");
-                        let _ = out.flush();
-                        return Ok(Some(buf));
-                    }
-                    KeyCode::Backspace => {
-                        if buf.pop().is_some() {
-                            let _ = write!(out, "\x08 \x08");
-                            let _ = out.flush();
-                        }
-                    }
-                    KeyCode::Char(ch) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => {
-                        buf.push(ch);
-                        let _ = write!(out, "*");
-                        let _ = out.flush();
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    let _ = write!(out, "\r\n");
-    let _ = out.flush();
-    Ok(None)
 }

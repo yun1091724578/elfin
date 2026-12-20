@@ -480,6 +480,10 @@ const NON_INTERACTIVE_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
     #[cfg(unix)]
     ("PAGER", "cat"),
+    #[cfg(windows)]
+    ("PYTHONUTF8", "1"),
+    #[cfg(windows)]
+    ("PYTHONIOENCODING", "utf-8"),
 ];
 
 fn apply_non_interactive_env_defaults(cmd: &mut Command, inherit_all: bool) {

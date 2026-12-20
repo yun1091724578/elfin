@@ -248,25 +248,35 @@ fn build_frame_diff(prev: &PrevRegion, next: &LiveFrame) -> String {
             out.push_str("\r\x1b[J");
             push_move_vertical(&mut out, start_row, next.cursor_row_from_top);
         } else {
-            // Check whether only a bounded span of equal-height lines changed.
+            // Bounded in-place repaint (`\r\x1b[2K` per line) is ONLY sound when every changed
+            // line spans strictly 1 physical row; multi-row wrapped lines (`rows > 1`) require
+            // clearing continuation rows (`\r\x1b[J`) so deleted tail characters never linger.
             let same_heights = prev.lines.len() == next.lines.len()
                 && prev
                     .lines
                     .iter()
                     .zip(next.lines.iter())
                     .all(|(a, b)| a.rows == b.rows);
-            if same_heights {
-                let last_changed = (first_changed..next.lines.len())
+            let last_changed = if same_heights {
+                (first_changed..next.lines.len())
                     .rev()
                     .find(|&i| !prev.lines[i].same_as(&next.lines[i]))
-                    .unwrap_or(first_changed);
+                    .unwrap_or(first_changed)
+            } else {
+                0
+            };
+            let all_changed_single_row = same_heights
+                && (first_changed..=last_changed)
+                    .all(|i| prev.lines[i].rows == 1 && next.lines[i].rows == 1);
+            if all_changed_single_row {
                 push_move_vertical(&mut out, prev.cursor_row_from_top, start_row);
                 out.push('\r');
                 emit_lines(&mut out, &next.lines, first_changed, last_changed + 1);
                 let cur_row = cursor_row_after_emit(&next.lines, first_changed, last_changed + 1);
                 push_move_vertical(&mut out, cur_row, next.cursor_row_from_top);
             } else {
-                // Fast path 3: append or height change at/after `first_changed`.
+                // Fast path 3: append, height change, or multi-row wrapped edit at/after
+                // `first_changed` -> clear from `start_row` down before repainting.
                 push_move_vertical(&mut out, prev.cursor_row_from_top, start_row);
                 out.push_str("\r\x1b[J");
                 emit_lines(&mut out, &next.lines, first_changed, next.lines.len());
@@ -457,5 +467,161 @@ mod tests {
         let cleared = region.take_clear_sequence();
         assert_eq!(cleared, "\r\x1b[J");
         assert!(!region.is_active());
+    }
+
+    /// Minimal VT100 2D grid interpreter verifying physical screen contents after ANSI diffs.
+    struct MiniTerm {
+        w: usize,
+        rows: Vec<Vec<char>>,
+        r: usize,
+        c: usize,
+        pending_wrap: bool,
+    }
+
+    impl MiniTerm {
+        fn new(w: usize, h: usize) -> Self {
+            Self {
+                w,
+                rows: vec![vec![' '; w]; h],
+                r: 0,
+                c: 0,
+                pending_wrap: false,
+            }
+        }
+
+        fn feed(&mut self, s: &str) {
+            let mut chars = s.chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\r' => {
+                        self.c = 0;
+                        self.pending_wrap = false;
+                    }
+                    '\n' => {
+                        self.r = (self.r + 1).min(self.rows.len() - 1);
+                        self.pending_wrap = false;
+                    }
+                    '\x1b' => {
+                        if chars.peek() == Some(&'[') {
+                            chars.next();
+                            let mut params = String::new();
+                            for esc in chars.by_ref() {
+                                if ('\x40'..='\x7e').contains(&esc) {
+                                    let n: usize =
+                                        params.trim_start_matches('?').parse().unwrap_or(0);
+                                    match esc {
+                                        'A' => {
+                                            self.r = self.r.saturating_sub(n.max(1));
+                                            self.pending_wrap = false;
+                                        }
+                                        'B' => {
+                                            self.r = (self.r + n.max(1)).min(self.rows.len() - 1);
+                                            self.pending_wrap = false;
+                                        }
+                                        'C' => {
+                                            self.c = (self.c + n.max(1)).min(self.w - 1);
+                                            self.pending_wrap = false;
+                                        }
+                                        'K' => {
+                                            if n == 2 {
+                                                self.rows[self.r].fill(' ');
+                                            }
+                                        }
+                                        'J' => {
+                                            for col in self.c..self.w {
+                                                self.rows[self.r][col] = ' ';
+                                            }
+                                            for row in (self.r + 1)..self.rows.len() {
+                                                self.rows[row].fill(' ');
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    break;
+                                }
+                                params.push(esc);
+                            }
+                        }
+                    }
+                    other => {
+                        let cw = super::super::text_util::char_display_width(other);
+                        if cw == 0 {
+                            continue;
+                        }
+                        if self.pending_wrap || self.c + cw > self.w {
+                            self.r = (self.r + 1).min(self.rows.len() - 1);
+                            self.c = 0;
+                            self.pending_wrap = false;
+                        }
+                        self.rows[self.r][self.c] = other;
+                        if cw == 2 && self.c + 1 < self.w {
+                            self.rows[self.r][self.c + 1] = '\0';
+                        }
+                        if self.c + cw >= self.w {
+                            self.c = self.w - 1;
+                            self.pending_wrap = true;
+                        } else {
+                            self.c += cw;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn row_text(&self, row: usize) -> String {
+            self.rows[row]
+                .iter()
+                .copied()
+                .filter(|&ch| ch != '\0')
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+    }
+
+    #[test]
+    fn deleting_on_wrapped_multiline_prompt_leaves_no_ghost_characters() {
+        let mut term = MiniTerm::new(20, 6);
+        let mut region = LiveRegion::new();
+        let t0 = Instant::now();
+
+        // Line 0 wraps onto 2 physical rows (width 26 -> rows=2, row 1 has "uvwxyz").
+        let f1 = LiveFrame {
+            lines: vec![
+                FrameLine::new("elfin> abcdefghijklmnopq", 2),
+                FrameLine::new("  status", 1),
+            ],
+            cursor_row_from_top: 1,
+            cursor_col: 4,
+            hide_cursor: false,
+            term_w: 20,
+        };
+        let d1 = region.render_diff_str(&f1, t0, true).unwrap();
+        term.feed(&d1);
+        assert_eq!(term.row_text(0), "elfin> abcdefghijklm");
+        assert_eq!(term.row_text(1), "nopq");
+        assert_eq!(term.row_text(2), "  status");
+
+        // Press Backspace twice while line 0 still spans 2 physical rows ("nopq" -> "no").
+        let f2 = LiveFrame {
+            lines: vec![
+                FrameLine::new("elfin> abcdefghijklmno", 2),
+                FrameLine::new("  status", 1),
+            ],
+            cursor_row_from_top: 1,
+            cursor_col: 2,
+            hide_cursor: false,
+            term_w: 20,
+        };
+        let d2 = region.render_diff_str(&f2, t0, true).unwrap();
+        term.feed(&d2);
+        assert_eq!(term.row_text(0), "elfin> abcdefghijklm");
+        assert_eq!(
+            term.row_text(1),
+            "no",
+            "deleted tail chars on wrapped row 1 must not linger as ghosts"
+        );
+        assert_eq!(term.row_text(2), "  status");
+        assert_eq!((term.r, term.c), (1, 2));
     }
 }

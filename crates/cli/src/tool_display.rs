@@ -106,6 +106,64 @@ pub fn clamp_banner_line(s: &str, max_cols: usize) -> String {
     out
 }
 
+/// Truncate a workspace path from the middle so the trailing filename (basename) stays visible
+/// within `max_cols` display cells (e.g. `observability/…/feature-history.test.ts`).
+pub fn middle_truncate_path(path: &str, max_cols: usize) -> String {
+    if crate::editor::display_width(path) <= max_cols {
+        return path.to_string();
+    }
+    if max_cols <= 3 {
+        return clamp_banner_line(path, max_cols);
+    }
+    let Some(sep_idx) = path.rfind(['/', '\\']) else {
+        return clamp_banner_line(path, max_cols);
+    };
+    let tail = &path[sep_idx + 1..];
+    if tail.is_empty() {
+        return clamp_banner_line(path, max_cols);
+    }
+    let sep = &path[sep_idx..=sep_idx];
+    let tail_w = crate::editor::display_width(tail);
+    // Need at least `…/` + tail to keep the basename intact.
+    if tail_w + 2 > max_cols {
+        // Keep the end of the filename if the basename itself exceeds `max_cols`.
+        let budget = max_cols.saturating_sub(1);
+        let mut kept: Vec<char> = Vec::new();
+        let mut cols = 0usize;
+        for ch in tail.chars().rev() {
+            let w = crate::editor::char_display_width(ch);
+            if cols + w > budget {
+                break;
+            }
+            kept.push(ch);
+            cols += w;
+        }
+        kept.reverse();
+        return format!("…{}", kept.into_iter().collect::<String>());
+    }
+    let prefix_budget = max_cols.saturating_sub(tail_w + 3); // `{prefix}{sep}…{sep}{tail}`
+    if prefix_budget == 0 {
+        return format!("…{sep}{tail}");
+    }
+    let head_src = &path[..sep_idx];
+    let mut head = String::new();
+    let mut cols = 0usize;
+    for ch in head_src.chars() {
+        let w = crate::editor::char_display_width(ch);
+        if cols + w > prefix_budget {
+            break;
+        }
+        head.push(ch);
+        cols += w;
+    }
+    let head = head.trim_end_matches(['/', '\\']);
+    if head.is_empty() {
+        format!("…{sep}{tail}")
+    } else {
+        format!("{head}{sep}…{sep}{tail}")
+    }
+}
+
 /// Format a finished tool call for Plain or TUI terminal output.
 ///
 /// `style_fn` applies ANSI SGR styling when `color` is enabled (e.g. `Renderer::style`).
@@ -438,6 +496,37 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
     }
 }
 
+fn push_styled_diff_line<F>(out: &mut String, mode: ResolvedUiMode, raw: &str, style_fn: &F)
+where
+    F: Fn(&str, &str) -> String,
+{
+    let clean = sanitize_line(raw);
+    let line = format!("    {clean}\n");
+    if mode == ResolvedUiMode::Tui {
+        let styled = if clean.starts_with('+') {
+            style_fn("32", &line)
+        } else if clean.starts_with('-') {
+            style_fn("31", &line)
+        } else {
+            style_fn("2", &line)
+        };
+        out.push_str(&styled);
+    } else {
+        out.push_str(&line);
+    }
+}
+
+fn push_diff_note<F>(out: &mut String, mode: ResolvedUiMode, note: &str, style_fn: &F)
+where
+    F: Fn(&str, &str) -> String,
+{
+    if mode == ResolvedUiMode::Tui {
+        out.push_str(&style_fn("2", note));
+    } else {
+        out.push_str(note);
+    }
+}
+
 fn append_diff_preview<F>(
     out: &mut String,
     mode: ResolvedUiMode,
@@ -449,31 +538,66 @@ fn append_diff_preview<F>(
     if diff_lines.is_empty() {
         return;
     }
+    if diff_lines.len() <= MAX_DISPLAY_DIFF_LINES {
+        for raw in diff_lines {
+            push_styled_diff_line(out, mode, raw, style_fn);
+        }
+        return;
+    }
+
+    // When a large replacement starts with >= MAX_DISPLAY_DIFF_LINES removals, split the preview
+    // budget evenly between leading removals and the first additions so `+` lines remain visible.
+    let head_has_add = diff_lines[..MAX_DISPLAY_DIFF_LINES]
+        .iter()
+        .any(|l| l.starts_with('+'));
+    let first_add_idx = diff_lines.iter().position(|l| l.starts_with('+'));
+
+    if !head_has_add {
+        if let Some(add_start) = first_add_idx {
+            let del_budget = MAX_DISPLAY_DIFF_LINES / 2;
+            let del_shown = add_start.min(del_budget);
+            for raw in &diff_lines[..del_shown] {
+                push_styled_diff_line(out, mode, raw, style_fn);
+            }
+            let skipped_before_add = add_start.saturating_sub(del_shown);
+            if skipped_before_add > 0 {
+                push_diff_note(
+                    out,
+                    mode,
+                    &format!("    ... ({skipped_before_add} more removed/context line(s))\n"),
+                    style_fn,
+                );
+            }
+            let add_budget = MAX_DISPLAY_DIFF_LINES.saturating_sub(del_shown);
+            let add_end = (add_start + add_budget).min(diff_lines.len());
+            for raw in &diff_lines[add_start..add_end] {
+                push_styled_diff_line(out, mode, raw, style_fn);
+            }
+            let trailing_omitted = diff_lines.len().saturating_sub(add_end);
+            if trailing_omitted > 0 {
+                push_diff_note(
+                    out,
+                    mode,
+                    &format!("    ... ({trailing_omitted} more diff line(s))\n"),
+                    style_fn,
+                );
+            }
+            return;
+        }
+    }
+
     let shown = diff_lines.len().min(MAX_DISPLAY_DIFF_LINES);
     for raw in &diff_lines[..shown] {
-        let clean = sanitize_line(raw);
-        let line = format!("    {clean}\n");
-        if mode == ResolvedUiMode::Tui {
-            let styled = if clean.starts_with('+') {
-                style_fn("32", &line)
-            } else if clean.starts_with('-') {
-                style_fn("31", &line)
-            } else {
-                style_fn("2", &line)
-            };
-            out.push_str(&styled);
-        } else {
-            out.push_str(&line);
-        }
+        push_styled_diff_line(out, mode, raw, style_fn);
     }
     if diff_lines.len() > shown {
         let omitted = diff_lines.len() - shown;
-        let note = format!("    ... ({omitted} more diff line(s))\n");
-        if mode == ResolvedUiMode::Tui {
-            out.push_str(&style_fn("2", &note));
-        } else {
-            out.push_str(&note);
-        }
+        push_diff_note(
+            out,
+            mode,
+            &format!("    ... ({omitted} more diff line(s))\n"),
+            style_fn,
+        );
     }
 }
 
@@ -708,5 +832,36 @@ mod tests {
             summarize_tool_metadata(Some(&mk_bg(false, Some(2), false, false))).as_deref(),
             Some("proc_9 (`cargo test`) exited(2) (1m35s) · +219 B")
         );
+    }
+
+    #[test]
+    fn middle_truncate_path_preserves_basename_and_balanced_diff_shows_additions() {
+        let long = "observability/tests/unit/diagnostics/feature-history.test.ts";
+        let truncated = middle_truncate_path(long, 40);
+        assert!(
+            crate::editor::display_width(&truncated) <= 40,
+            "{truncated}"
+        );
+        assert!(
+            truncated.ends_with("feature-history.test.ts"),
+            "basename must stay visible: {truncated}"
+        );
+        assert!(truncated.contains('…'), "{truncated}");
+
+        let mut diff_lines: Vec<String> = (1..=20).map(|i| format!("-old line {i}")).collect();
+        diff_lines.extend((1..=15).map(|i| format!("+new line {i}")));
+        let preview = format_diff_preview(ResolvedUiMode::Tui, &diff_lines, |c, s| {
+            format!("<{c}>{s}</{c}>")
+        });
+        assert!(preview.contains("-old line 1"), "{preview}");
+        assert!(
+            preview.contains("+new line 1"),
+            "large deletion must not crowd out green additions: {preview}"
+        );
+        assert!(
+            preview.contains("more removed/context line(s)"),
+            "{preview}"
+        );
+        assert!(preview.contains("more diff line(s)"), "{preview}");
     }
 }

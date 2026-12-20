@@ -1,10 +1,10 @@
 use crate::access::{SandboxEscalationApplier, SandboxEscalationChoice};
 use crate::editor::{
-    display_width, flush_coordinated, inspect_folds_crossterm,
-    read_prompt_crossterm_preserving_draft, read_secret_line_crossterm,
+    clear_active_live_region_externally, display_width, flush_coordinated, inspect_folds_crossterm,
+    merge_pending_steer_draft, read_prompt_crossterm_preserving_draft, read_secret_line_crossterm,
     read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
     watch_interrupt_or_steer_crossterm, write_stderr_coordinated, write_stdout_coordinated,
-    FoldInspectEntry, LiveControlSync, PromptOutcome, PromptReadParams,
+    FoldInspectEntry, LiveControlSync, LiveSteerState, PromptOutcome, PromptReadParams,
 };
 use crate::markdown::sanitize_terminal_text;
 use corin::core::sync::{Condvar, Mutex};
@@ -114,7 +114,15 @@ pub trait TerminalIo: Send + Sync {
         None
     }
 
+    /// Persist an unapplied steer message/draft for automatic pre-fill into the next idle prompt.
+    fn save_pending_steer_draft(&self, _draft: String) {}
+
     fn set_prompt_prefill(&self, _draft: Option<String>) {}
+
+    /// Shared docked live steer composer state (available on interactive TTY terminals).
+    fn live_steer(&self) -> Option<Arc<LiveSteerState>> {
+        None
+    }
 }
 
 struct InterruptWatchPauseGuard {
@@ -130,6 +138,7 @@ impl InterruptWatchPauseGuard {
         };
         let _ = run_blocking_io(cancel, move |_| {
             io.wait_interrupt_watch_not_in_raw();
+            clear_active_live_region_externally();
         })
         .await;
         guard
@@ -139,6 +148,9 @@ impl InterruptWatchPauseGuard {
 impl Drop for InterruptWatchPauseGuard {
     fn drop(&mut self) {
         self.io.set_interrupt_watch_paused(false);
+        if let Some(live) = self.io.live_steer() {
+            live.trigger_repaint();
+        }
     }
 }
 
@@ -149,6 +161,7 @@ pub struct StdTerminalIo {
     stdin_lock: Arc<Mutex<()>>,
     pending_steer_draft: Arc<Mutex<Option<String>>>,
     prompt_prefill: Arc<Mutex<Option<String>>>,
+    live_steer: Arc<LiveSteerState>,
 }
 
 impl StdTerminalIo {
@@ -400,8 +413,16 @@ impl TerminalIo for StdTerminalIo {
         self.pending_steer_draft.lock().take()
     }
 
+    fn save_pending_steer_draft(&self, draft: String) {
+        merge_pending_steer_draft(&self.pending_steer_draft, draft);
+    }
+
     fn set_prompt_prefill(&self, draft: Option<String>) {
         *self.prompt_prefill.lock() = draft.filter(|s| !s.is_empty());
+    }
+
+    fn live_steer(&self) -> Option<Arc<LiveSteerState>> {
+        self.is_tty().then(|| Arc::clone(&self.live_steer))
     }
 
     fn watch_interrupt(&self, cancel: CancelToken, stop: Arc<AtomicBool>) -> BoxFuture<()> {
@@ -426,6 +447,7 @@ impl TerminalIo for StdTerminalIo {
         let watcher_in_raw = Arc::clone(&self.watcher_in_raw);
         let stdin_lock = Arc::clone(&self.stdin_lock);
         let pending_draft = Arc::clone(&self.pending_steer_draft);
+        let live_steer = Arc::clone(&self.live_steer);
         Box::pin(async move {
             let _ = run_blocking_io(CancelToken::new(), move |_| {
                 watch_interrupt_or_steer_crossterm(
@@ -437,6 +459,7 @@ impl TerminalIo for StdTerminalIo {
                         stdin_lock: &stdin_lock,
                         steer_tx: Some(&steer_tx),
                         pending_draft: Some(&pending_draft),
+                        live_steer: Some(&live_steer),
                     },
                 );
             })

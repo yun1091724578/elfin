@@ -27,13 +27,18 @@ pub type WebToggleFn = Arc<dyn Fn(String) -> BoxFuture<Result<String, String>> +
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
-pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
+fn engine_error_kind(err: &corin::core::Error) -> Option<EngineErrorKind> {
     let payload = to_error_payload(err.as_ref());
-    let kind = payload
+    payload
         .detail
         .get("kind")
         .cloned()
-        .and_then(|value| serde_json::from_value::<EngineErrorKind>(value).ok());
+        .and_then(|value| serde_json::from_value::<EngineErrorKind>(value).ok())
+}
+
+pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
+    let payload = to_error_payload(err.as_ref());
+    let kind = engine_error_kind(err);
     let message = payload
         .detail
         .get("message")
@@ -45,9 +50,35 @@ pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
     }
 }
 
+async fn wait_steer_notify(live: Option<&Arc<crate::editor::LiveSteerState>>) {
+    match live {
+        Some(state) => state.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_steer_feedback(
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<crate::render::LiveSteerFeedback>>,
+) -> Option<crate::render::LiveSteerFeedback> {
+    match rx.as_mut() {
+        Some(ch) => {
+            let item = ch.recv().await;
+            if item.is_none() {
+                *rx = None;
+            }
+            item
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn consume_engine_stream(
     stream: &mut AsyncStream,
     renderer: &mut TurnRenderer<'_>,
+    live_steer: Option<&Arc<crate::editor::LiveSteerState>>,
+    mut steer_feedback_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<crate::render::LiveSteerFeedback>,
+    >,
 ) -> Result<RunResult, String> {
     let mut terminal = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -59,6 +90,10 @@ async fn consume_engine_stream(
         let received = loop {
             tokio::select! {
                 _ = tick.tick(), if renderer.progress_enabled() => renderer.tick_progress(),
+                _ = wait_steer_notify(live_steer), if live_steer.is_some() => renderer.paint_live_input(),
+                Some(feedback) = recv_steer_feedback(&mut steer_feedback_rx) => {
+                    renderer.on_steer_feedback(feedback);
+                }
                 value = &mut next => break value,
             }
         };
@@ -323,8 +358,11 @@ impl CliService {
             .map_err(|e| to_error_payload(e.as_ref()).error)
     }
 
-    /// Enqueue a live mid-run steer message on `engine@1::steer` for `session_id`.
-    pub async fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
+    async fn steer_typed(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<bool, (Option<EngineErrorKind>, String)> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Ok(false);
@@ -339,8 +377,15 @@ impl CliService {
                 self.engine_call_opts(),
             )
             .await
-            .map_err(|e| engine_error_message(&e))?;
+            .map_err(|e| (engine_error_kind(&e), engine_error_message(&e)))?;
         Ok(resp.queued > 0)
+    }
+
+    /// Enqueue a live mid-run steer message on `engine@1::steer` for `session_id`.
+    pub async fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
+        self.steer_typed(session_id, text)
+            .await
+            .map_err(|(_, msg)| msg)
     }
 
     pub fn of(ctx: &Ctx) -> Result<Arc<Self>, ResolveError> {
@@ -467,6 +512,22 @@ impl CliService {
             }
         };
 
+        struct LiveSteerActiveGuard(Option<Arc<crate::editor::LiveSteerState>>);
+        impl Drop for LiveSteerActiveGuard {
+            fn drop(&mut self) {
+                if let Some(live) = self.0.as_ref() {
+                    live.set_active(false);
+                }
+            }
+        }
+        let live_steer_for_run = (renderer.mode() != ResolvedUiMode::Json && self.io.is_tty())
+            .then(|| self.io.live_steer())
+            .flatten();
+        if let Some(live) = live_steer_for_run.as_ref() {
+            live.set_active(true);
+        }
+        let _live_active_guard = LiveSteerActiveGuard(live_steer_for_run.clone());
+
         let mut turn_renderer = renderer.start_turn();
         turn_renderer.evidence.commit_expected = self.config.commit_expected;
         let result = if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
@@ -480,8 +541,17 @@ impl CliService {
             let _stop_guard = StopFlagGuard(Arc::clone(&watch_stop));
             let stop_after = Arc::clone(&watch_stop);
             let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (feedback_tx, feedback_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::render::LiveSteerFeedback>();
+            let live_steer = live_steer_for_run.clone();
             let stream_fut = async {
-                let result = consume_engine_stream(&mut stream, &mut turn_renderer).await;
+                let result = consume_engine_stream(
+                    &mut stream,
+                    &mut turn_renderer,
+                    live_steer.as_ref(),
+                    Some(feedback_rx),
+                )
+                .await;
                 stop_after.store(true, Ordering::Release);
                 result
             };
@@ -490,19 +560,23 @@ impl CliService {
                 Arc::clone(&watch_stop),
                 steer_tx,
             );
-            let steer_fut = async {
+            let steer_fut = async move {
                 while let Some(msg) = steer_rx.recv().await {
-                    match self.steer(&steer_session_id, &msg).await {
-                        Ok(true) => renderer.render_info("steer queued for active run"),
-                        Ok(false) => renderer.render_info("no active run to steer"),
-                        Err(err) => renderer.render_error(&format!("steer failed: {err}")),
-                    }
+                    let fb = match self.steer_typed(&steer_session_id, &msg).await {
+                        Ok(true) => crate::render::LiveSteerFeedback::Queued(msg),
+                        Ok(false) | Err((Some(EngineErrorKind::SessionNotFound), _)) => {
+                            self.io.save_pending_steer_draft(msg);
+                            crate::render::LiveSteerFeedback::NotActive
+                        }
+                        Err((_, err)) => crate::render::LiveSteerFeedback::Failed(err),
+                    };
+                    let _ = feedback_tx.send(fb);
                 }
             };
             let (result, _, _) = tokio::join!(stream_fut, watch_fut, steer_fut);
             result
         } else {
-            consume_engine_stream(&mut stream, &mut turn_renderer).await
+            consume_engine_stream(&mut stream, &mut turn_renderer, None, None).await
         };
         let (assistant_text, stats, last_error) = turn_renderer.finish();
 

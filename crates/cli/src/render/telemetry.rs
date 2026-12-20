@@ -161,9 +161,12 @@ pub(super) struct LiveFrameDraft<'a> {
     pub(super) pending_line: &'a str,
     pub(super) printed_text: bool,
     pub(super) current_thinking_chars: usize,
+    pub(super) thinking_elapsed_ms: Option<u64>,
     pub(super) show_thinking: bool,
     pub(super) progress_line: Option<String>,
     pub(super) tail_lines: Option<Vec<String>>,
+    pub(super) steer: Option<crate::editor::LiveSteerSnapshot>,
+    pub(super) always_show_status: bool,
     pub(super) status_text: String,
     pub(super) color_enabled: bool,
 }
@@ -193,8 +196,18 @@ pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::edit
         ));
     } else if !d.printed_text {
         if d.current_thinking_chars > 0 && !d.show_thinking {
+            let chars = if d.current_thinking_chars >= 10_000 {
+                format!("{:.1}k chars", d.current_thinking_chars as f64 / 1_000.0)
+            } else {
+                format!("{} chars", d.current_thinking_chars)
+            };
+            let dur_suffix = d
+                .thinking_elapsed_ms
+                .filter(|&ms| ms >= 500)
+                .map(|ms| format!(" · {}", crate::tool_display::format_duration_human(ms)))
+                .unwrap_or_default();
             let text = crate::tool_display::clamp_banner_line(
-                &format!("  ▸ thinking... ({} chars)", d.current_thinking_chars),
+                &format!("  ▸ thinking... ({chars}{dur_suffix})"),
                 d.max_cols,
             );
             lines.push(crate::editor::FrameLine::new(
@@ -218,18 +231,95 @@ pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::edit
             }
         }
     }
-    if lines.is_empty() {
+
+    let active_steer = d.steer.as_ref().filter(|s| s.active);
+    if lines.is_empty() && active_steer.is_none() && !d.always_show_status {
         return None;
     }
+
+    let mut cursor_row_from_top = 0u16;
+    let mut cursor_col = 0u16;
+    let mut hide_cursor = true;
+
+    if let Some(steer) = active_steer {
+        let term_w = usize::from(d.term_w_u16).max(20);
+        let rule = "─".repeat(d.max_cols.min(term_w));
+        lines.push(crate::editor::FrameLine::new(
+            style_code(d.color_enabled, "2", &rule),
+            1,
+        ));
+
+        let composer_start_row: u16 = lines
+            .iter()
+            .fold(0u16, |acc, line| acc.saturating_add(line.rows));
+        let prefix_plain = if steer.queued_steers > 0 {
+            format!("steer[{}] › ", steer.queued_steers)
+        } else {
+            "steer › ".to_string()
+        };
+        let prefix_cols = crate::editor::display_width(&prefix_plain);
+        let styled_prefix = style_code(d.color_enabled, "1;36", &prefix_plain);
+
+        if steer.text.is_empty() {
+            let avail = d.max_cols.saturating_sub(prefix_cols);
+            let placeholder = if avail >= 38 {
+                "Type to steer · Enter send · Esc stop"
+            } else if avail >= 18 {
+                "Type to steer..."
+            } else {
+                ""
+            };
+            let rendered = if placeholder.is_empty() {
+                styled_prefix
+            } else {
+                format!(
+                    "{styled_prefix}{}",
+                    style_code(
+                        d.color_enabled,
+                        "2",
+                        &crate::tool_display::clamp_banner_line(placeholder, avail)
+                    )
+                )
+            };
+            lines.push(crate::editor::FrameLine::new(rendered, 1));
+            cursor_row_from_top = composer_start_row;
+            cursor_col = prefix_cols.min(term_w.saturating_sub(1)) as u16;
+            hide_cursor = false;
+        } else {
+            let clean_text = crate::markdown::sanitize_terminal_text(&steer.text)
+                .replace(['\r', '\n', '\t'], " ");
+            let clamped_cursor = floor_char_boundary(&steer.text, steer.cursor_byte);
+            let clean_before =
+                crate::markdown::sanitize_terminal_text(&steer.text[..clamped_cursor])
+                    .replace(['\r', '\n', '\t'], " ");
+            // Cap visual height of the docked composer to at most 4 wrapped rows so an accidental
+            // large paste can never overflow the terminal viewport and corrupt LiveRegion clears.
+            let max_composer_cols = term_w.saturating_mul(4).saturating_sub(prefix_cols + 4);
+            let (visible_text, visible_before) =
+                window_composer_text(&clean_text, clean_before.len(), max_composer_cols.max(16));
+            let (total_rows, _) =
+                crate::editor::measure_wrapped_line(prefix_cols, &visible_text, term_w);
+            let (cur_rows, cur_c) =
+                crate::editor::measure_wrapped_line(prefix_cols, &visible_before, term_w);
+            lines.push(crate::editor::FrameLine::new(
+                format!("{styled_prefix}{visible_text}"),
+                total_rows,
+            ));
+            cursor_row_from_top = composer_start_row.saturating_add(cur_rows.saturating_sub(1));
+            cursor_col = cur_c;
+            hide_cursor = false;
+        }
+    }
+
     lines.push(crate::editor::FrameLine::new(
         style_code(d.color_enabled, "2;36", &d.status_text),
         1,
     ));
     Some(crate::editor::LiveFrame {
         lines,
-        cursor_row_from_top: 0,
-        cursor_col: 0,
-        hide_cursor: true,
+        cursor_row_from_top,
+        cursor_col,
+        hide_cursor,
         term_w: d.term_w_u16,
     })
 }
@@ -239,23 +329,36 @@ pub(super) fn compose_tool_preview(
     result: &elfin_ir::ToolResultMessage,
     metadata: Option<&serde_json::Value>,
     raw_args_preview: String,
+    max_cols: usize,
 ) -> (String, Option<String>, bool) {
     let outcome_summary = crate::tool_display::summarize_tool_metadata(metadata);
     let is_failed = result.is_error || crate::tool_display::is_nonzero_bg_outcome(metadata);
+    let path_budget = max_cols.saturating_sub(32).clamp(40, 120);
     let mut args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref()) {
         ("proc_start", Some(state)) if !raw_args_preview.is_empty() && !state.contains("(`") => {
             format!("{state} · {raw_args_preview}")
         }
         ("proc_start" | "proc_poll" | "proc_kill", Some(state)) => state.to_owned(),
-        (_, Some(state)) if !state.is_empty() => {
+        ("shell", Some(state)) if !state.is_empty() => {
             if raw_args_preview.is_empty() {
                 state.to_owned()
-            } else if matches!(result.tool_name.as_str(), "shell") {
-                format!("{raw_args_preview} · {state}")
             } else {
-                raw_args_preview
+                format!("{raw_args_preview} · {state}")
             }
         }
+        ("search_files", Some(state)) if !state.is_empty() => {
+            let compact_state = compact_summary_path(state, path_budget);
+            let has_query = raw_args_preview.starts_with("query=")
+                || raw_args_preview.starts_with("glob=")
+                || raw_args_preview.starts_with("pattern=")
+                || raw_args_preview.starts_with("test_symbols=");
+            if has_query {
+                format!("{raw_args_preview} · {compact_state}")
+            } else {
+                compact_state
+            }
+        }
+        (_, Some(state)) if !state.is_empty() => compact_summary_path(state, path_budget),
         _ => raw_args_preview,
     };
     if result.is_error {
@@ -271,13 +374,126 @@ pub(super) fn compose_tool_preview(
     (args_preview, outcome_summary, is_failed)
 }
 
-/// Extract a concise target hint (e.g. `src/render.rs`) for the collapsed read-only burst line.
+/// Shorten long leading paths inside structured tool summaries (`path/to/file.ts (L1-80/200)`)
+/// using middle truncation so the filename and trailing `(L...)` / `(2 hunk(s), ...)` stay intact.
+fn compact_summary_path(summary: &str, max_cols: usize) -> String {
+    if crate::editor::display_width(summary) <= max_cols {
+        return summary.to_string();
+    }
+    if let Some(paren_idx) = summary.find(" (") {
+        let head = &summary[..paren_idx];
+        let suffix = &summary[paren_idx..];
+        let suffix_w = crate::editor::display_width(suffix);
+        if (head.contains('/') || head.contains('\\')) && max_cols > suffix_w + 12 {
+            let shortened = crate::tool_display::middle_truncate_path(head, max_cols - suffix_w);
+            return format!("{shortened}{suffix}");
+        }
+    }
+    if let Some(in_idx) = summary.find(" in ") {
+        let head = &summary[..in_idx + 4];
+        let rest = &summary[in_idx + 4..];
+        let head_w = crate::editor::display_width(head);
+        if !rest.contains(", ")
+            && (rest.contains('/') || rest.contains('\\'))
+            && max_cols > head_w + 12
+        {
+            let shortened = crate::tool_display::middle_truncate_path(rest, max_cols - head_w);
+            return format!("{head}{shortened}");
+        }
+    }
+    if !summary.contains(", ") && (summary.contains('/') || summary.contains('\\')) {
+        crate::tool_display::middle_truncate_path(summary, max_cols)
+    } else {
+        crate::tool_display::clamp_banner_line(summary, max_cols)
+    }
+}
+
+fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Keep the docked live steer composer strictly within `max_cols` display cells by returning a
+/// cursor-centered UTF-8 window (with `…` markers) whenever the draft exceeds the height budget.
+fn window_composer_text(text: &str, cursor_byte: usize, max_cols: usize) -> (String, String) {
+    let safe_cursor = floor_char_boundary(text, cursor_byte);
+    if crate::editor::display_width(text) <= max_cols {
+        return (text.to_string(), text[..safe_cursor].to_string());
+    }
+    let chars: Vec<(usize, char, usize)> = text
+        .char_indices()
+        .map(|(idx, ch)| (idx, ch, crate::editor::char_display_width(ch).max(1)))
+        .collect();
+    let cur_idx = chars
+        .iter()
+        .position(|(idx, _, _)| *idx >= safe_cursor)
+        .unwrap_or(chars.len());
+    let inner_budget = max_cols.saturating_sub(2).max(8);
+    let mut start = cur_idx;
+    let mut end = cur_idx;
+    let mut used = 0usize;
+    loop {
+        let mut grew = false;
+        if start > 0 && used + chars[start - 1].2 <= inner_budget {
+            start -= 1;
+            used += chars[start].2;
+            grew = true;
+        }
+        if end < chars.len() && used + chars[end].2 <= inner_budget {
+            used += chars[end].2;
+            end += 1;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    let start_byte = chars.get(start).map_or(text.len(), |c| c.0);
+    let end_byte = chars.get(end).map_or(text.len(), |c| c.0);
+    let cur_byte = chars
+        .get(cur_idx)
+        .map_or(text.len(), |c| c.0)
+        .clamp(start_byte, end_byte);
+    let mut vis = String::new();
+    let mut before = String::new();
+    if start > 0 {
+        vis.push('…');
+        before.push('…');
+    }
+    vis.push_str(&text[start_byte..end_byte]);
+    before.push_str(&text[start_byte..cur_byte]);
+    if end < chars.len() {
+        vis.push('…');
+    }
+    (vis, before)
+}
+
+/// Extract a concise target hint (e.g. `observability/…/feature-history.test.ts`) for the
+/// collapsed read-only burst line while preserving filenames via middle truncation.
 pub(super) fn burst_target_label(args_preview: &str) -> String {
-    let trimmed = args_preview
+    let clean = crate::tool_display::sanitize_line(args_preview);
+    let trimmed = clean
         .strip_prefix("path=")
-        .or_else(|| args_preview.strip_prefix("pattern="))
-        .or_else(|| args_preview.strip_prefix("glob="))
-        .unwrap_or(args_preview)
+        .or_else(|| clean.strip_prefix("query="))
+        .or_else(|| clean.strip_prefix("pattern="))
+        .or_else(|| clean.strip_prefix("glob="))
+        .unwrap_or(&clean)
         .trim();
-    crate::tool_display::clamp_banner_line(&crate::tool_display::sanitize_line(trimmed), 40)
+    // Strip trailing ` · ...` or ` (L...)` details for the ultra-compact burst target label.
+    let primary = trimmed
+        .split(" · ")
+        .next()
+        .unwrap_or(trimmed)
+        .split(" (")
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if primary.contains('/') || primary.contains('\\') {
+        crate::tool_display::middle_truncate_path(primary, 48)
+    } else {
+        crate::tool_display::clamp_banner_line(primary, 48)
+    }
 }

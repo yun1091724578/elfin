@@ -30,7 +30,11 @@ pub struct ToolCallDetails {
 /// Kind of collapsible process step recorded during a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldKind {
-    Thinking,
+    Thinking {
+        total_chars: usize,
+        duration_ms: Option<u64>,
+        truncated: bool,
+    },
     ToolCall {
         name: String,
         call_id: String,
@@ -57,9 +61,20 @@ impl FoldItem {
     /// interactive fold inspector.
     pub fn header_summary(&self) -> String {
         match &self.kind {
-            FoldKind::Thinking => {
-                let chars = self.body.chars().count();
-                format!("[#{}] thinking ({chars} chars)", self.id)
+            FoldKind::Thinking {
+                total_chars,
+                duration_ms,
+                ..
+            } => {
+                let chars = format_thinking_chars(*total_chars);
+                match duration_ms.filter(|&ms| ms >= 500) {
+                    Some(ms) => format!(
+                        "[#{}] thinking ({chars} · {})",
+                        self.id,
+                        crate::tool_display::format_duration_human(ms)
+                    ),
+                    None => format!("[#{}] thinking ({chars})", self.id),
+                }
             }
             FoldKind::ToolCall {
                 name,
@@ -82,7 +97,7 @@ impl FoldItem {
     /// Lines shown when the user expands this item (never includes tool execution output).
     pub fn detail_lines(&self) -> Vec<String> {
         match &self.kind {
-            FoldKind::Thinking => {
+            FoldKind::Thinking { .. } => {
                 let clean = sanitize_terminal_text(&self.body);
                 let trimmed = clean.trim();
                 if trimmed.is_empty() {
@@ -155,8 +170,18 @@ impl FoldStore {
         }
     }
 
-    pub fn push_thinking(&self, mut text: String) -> FoldItem {
-        if text.len() > MAX_THINKING_DETAIL_BYTES {
+    pub fn push_thinking(&self, text: String) -> FoldItem {
+        self.push_thinking_with_metrics(text, None)
+    }
+
+    pub fn push_thinking_with_metrics(
+        &self,
+        mut text: String,
+        duration_ms: Option<u64>,
+    ) -> FoldItem {
+        let total_chars = text.chars().count();
+        let truncated = text.len() > MAX_THINKING_DETAIL_BYTES;
+        if truncated {
             let mut end = MAX_THINKING_DETAIL_BYTES;
             while end > 0 && !text.is_char_boundary(end) {
                 end -= 1;
@@ -164,7 +189,14 @@ impl FoldStore {
             text.truncate(end);
             text.push_str("\n… [thinking truncated]");
         }
-        self.push_item(FoldKind::Thinking, text)
+        self.push_item(
+            FoldKind::Thinking {
+                total_chars,
+                duration_ms,
+                truncated,
+            },
+            text,
+        )
     }
 
     pub fn push_tool_call(
@@ -245,14 +277,11 @@ where
     F: Fn(&str, &str) -> String,
 {
     match (&item.kind, mode) {
-        (FoldKind::Thinking, ResolvedUiMode::Tui) => {
+        (FoldKind::Thinking { .. }, ResolvedUiMode::Tui) => {
             let summary = item.header_summary();
-            style(
-                "2;3",
-                &format!("  ▸ {summary}  [Ctrl+O / /expand {}]\n", item.id),
-            )
+            style("2;3", &format!("  ▸ {summary}\n"))
         }
-        (FoldKind::Thinking, _) => {
+        (FoldKind::Thinking { .. }, _) => {
             let summary = item.header_summary();
             format!("  ▸ {summary}\n")
         }
@@ -319,6 +348,14 @@ pub fn format_pretty_args(args: &serde_json::Value) -> String {
     }
 }
 
+fn format_thinking_chars(total_chars: usize) -> String {
+    if total_chars >= 10_000 {
+        format!("{:.1}k chars", total_chars as f64 / 1_000.0)
+    } else {
+        format!("{total_chars} chars")
+    }
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -362,8 +399,15 @@ mod tests {
     fn push_thinking_truncates_safely_on_utf8_boundary() {
         let store = FoldStore::new();
         let big = "界".repeat(MAX_THINKING_DETAIL_BYTES);
-        let item = store.push_thinking(big);
+        let item = store.push_thinking_with_metrics(big, Some(144_000));
         assert!(item.body.ends_with("\n… [thinking truncated]"));
         assert!(item.body.len() <= MAX_THINKING_DETAIL_BYTES + 64);
+        // Header must report the real untruncated character count (65.5k) and elapsed duration.
+        let summary = item.header_summary();
+        assert!(summary.contains("65.5k chars"), "{summary}");
+        assert!(summary.contains("2m24s"), "{summary}");
+        // Collapsed TUI line must not repeat per-row Ctrl+O / /expand suffix noise.
+        let collapsed = format_collapsed_line(&item, ResolvedUiMode::Tui, |_, s| s.to_string());
+        assert!(!collapsed.contains("[Ctrl+O"), "{collapsed}");
     }
 }
