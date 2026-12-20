@@ -219,6 +219,7 @@ impl Renderer {
         banner::render_banner(
             self.core.io.as_ref(),
             self.core.mode,
+            self.core.color_enabled,
             state,
             |code, text| self.core.style(code, text),
         );

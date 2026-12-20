@@ -267,6 +267,7 @@ impl CliService {
             }
         } else if renderer.mode() == ResolvedUiMode::Tui
             && !picked_existing
+            && crossterm::terminal::size().is_ok_and(|(_, h)| h >= 29)
             && header.total_turns == 0
         {
             renderer.render_info(crate::ui_text::tr(

@@ -79,7 +79,8 @@ def probe(exe, width, language, root, server):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             raw = screen_text()
-            text = shape(raw)
+            # Ignore the persistent startup shortcuts when checking the completion menu.
+            text = shape("\n".join(line for line in raw.splitlines() if "/help  /resume" not in line))
             if all(shape(t) in text for t in terms) and not any(shape(t) in text for t in absent):
                 if not prompt or any(line.strip()=="›" for line in raw.splitlines()):
                     return raw
@@ -102,7 +103,9 @@ def probe(exe, width, language, root, server):
     try:
         zh = language == "zh"
         home = until("Elfin", "mock-chat", "standard", "auto", "/命令" if zh else "/ cmds")
-        assert "s-20" not in home
+        assert "s-20" in home and "Tokens" in home and "⣰⣚⣛" in home, home
+        if width >= 112:
+            assert "/permissions" in home and "Shift+Tab" in home, home
         p.write("/")
         until("/settings setup", "/resume", "Tab", absent=("/delete",))
         p.write("\x1b[B")

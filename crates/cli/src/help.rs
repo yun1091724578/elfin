@@ -186,8 +186,25 @@ const ELFIN_LOGO_ROWS: &[(&str, &str)] = &[
 ];
 
 pub fn render_logo(color_enabled: bool) -> String {
+    startup_logo(color_enabled, usize::MAX)
+}
+
+pub(crate) fn startup_logo(color_enabled: bool, cols: usize) -> String {
+    if cols < 26 {
+        return String::new();
+    }
     let mut out = String::new();
     for &(row, mask) in ELFIN_LOGO_ROWS {
+        let row = if cols < 54 {
+            // The original mask marks the lettering separately from the butterfly.
+            row[..row
+                .char_indices()
+                .nth(mask.find('T').unwrap_or(mask.len()))
+                .map_or(row.len(), |(i, _)| i)]
+                .trim_end()
+        } else {
+            row
+        };
         out.push_str("  ");
         if !color_enabled {
             out.push_str(row);
