@@ -20,6 +20,7 @@ HARNESS = os.path.join(ROOT, "eval-harness")
 if HARNESS not in sys.path:
     sys.path.insert(0, HARNESS)
 from _common import resolve_elfin_bin  # noqa: E402
+from eval_timing import TimingWindow  # noqa: E402
 
 ELFIN = resolve_elfin_bin(ROOT)
 MOCK = os.path.join(HARNESS, "mock_provider.py")
@@ -186,6 +187,7 @@ class CaseRunner:
         self.settings_path = os.path.join(self.home_dir, ".elfin", "settings.json")
         self.checks = Checker()
         self.artifacts = {}
+        self.timing_windows = []
         self.notes = []
 
     def _isolated_env(self, strip_keys=(), env_extra=None):
@@ -218,16 +220,23 @@ class CaseRunner:
             kwargs["stdin"] = subprocess.DEVNULL
         else:
             kwargs["input"] = stdin_text
-        started = time.perf_counter()
+        window = TimingWindow()
         try:
-            proc = subprocess.run(cmd, **kwargs)
-            wall_ms = (time.perf_counter() - started) * 1000.0
+            with window:
+                started = time.perf_counter()
+                try:
+                    proc = subprocess.run(cmd, **kwargs)
+                finally:
+                    ended = time.perf_counter()
+            wall_ms = (ended - started) * 1000.0
             return proc.returncode, proc.stdout, proc.stderr, wall_ms, False
         except subprocess.TimeoutExpired as exc:
-            wall_ms = (time.perf_counter() - started) * 1000.0
+            wall_ms = (ended - started) * 1000.0
             out = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             err = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             return -1, out, err, wall_ms, True
+        finally:
+            self.timing_windows.append(window.report())
 
     def _stop(self, proc):
         if proc is None:
@@ -265,6 +274,7 @@ class CaseRunner:
             "server_ms": [v for v in (self._server_ms(r) for r in requests) if v is not None],
             "first_text_ms": [v for v in (self._first_text_ms(r) for r in requests) if v is not None],
             "timed_out": timed_out,
+            "timing": self.timing_windows[-1],
         }
 
     def run_cli(self, args, steps=None, stdin_text=None, timeout=90, env_extra=None,
@@ -376,6 +386,9 @@ class CaseRunner:
             "artifacts": self.artifacts,
         }
         record.update(extra)
+        if self.timing_windows:
+            record["timing_windows"] = list(self.timing_windows)
+            record["timing_eligible"] = all(w["timing_eligible"] for w in self.timing_windows)
         with open(os.path.join(self.dir, "result.json"), "w", encoding="utf-8") as f:
             json.dump(record, f, ensure_ascii=False, indent=2)
         return record
