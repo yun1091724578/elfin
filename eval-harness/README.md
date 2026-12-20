@@ -4,6 +4,27 @@
 
 ## 验证与交付耗时
 
+### 评测机暂停与时钟异常
+
+运行 `python -B eval-harness/run_eval.py --only metrics,perf --require-stable-timing`。每次 CLI 子进程启动前开启独立心跳，结束后释放。Windows 默认仅在该窗口请求系统保持运行，使用 [SetThreadExecutionState](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate) 的系统标志，不请求常亮屏幕，不修改电源计划。设置 `ELFIN_EVAL_KEEP_AWAKE=0` 可关闭请求，心跳仍运行。其他平台只做监测。主动睡眠、合盖或平台限制仍可能暂停进程。
+
+每 250ms 对比单调时钟和系统时钟。采样间隔或两个时钟增量的差值达到 2 秒，或请求、释放、监测未成功时，`timing_eligible` 为假。每个用例的 `timing_windows` 保留所有子进程窗口，任一异常都应排除整个用例的性能比较。正常长命令或模型等待期间心跳可以继续。异常也可能来自调度拥塞或时钟调整，不能单凭此信号断定待机。
+
+所有成绩、超时与失败照常保存，不自动补跑或延长预算。严格模式下先保留原有失败退出码 1，功能检查通过但缺少可靠计时时返回 2。默认模式只提示异常。`first_gap_epoch_ms` 保存第一次异常采样两端的系统时间，可用于查证电源事件。
+
+外部评测可用 `python -B eval-harness/guard_eval.py --report batch-clock.json --require-stable-timing -- python -B path/to/runner.py` 包住整批任务。每次使用新的报告路径，已有报告不会被覆盖。包装器不会记录命令参数，子进程非零退出优先，报告中 `child_exit` 保留原始结果。整批监测只能定位到批次。如需逐题标记，在单题子进程运行区间使用 `with TimingWindow() as window`，退出后读取 `window.report()`。
+
+旧轨迹可以关联同台机器相同时段的 Windows 系统事件。示例中的起止时间应覆盖整批运行，前后留出余量。PowerShell 示例：
+
+```powershell
+$filter = @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=506,507,42,107; StartTime=$start; EndTime=$end}
+$events = @(Get-WinEvent -FilterHashtable $filter | Select-Object Id,@{n='ts_ms';e={([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds()}})
+ConvertTo-Json -InputObject $events | Set-Content -Encoding utf8 power.json
+python -B eval-harness/review_power.py power.json path/to/runs
+```
+
+脚本按 `runs/<case>/elfin.stdout.jsonl` 读取，每个文件限单次运行。输出包含终态、最长事件间隔、相邻事件间隔与电源窗口的最大交集。电源事件覆盖只代表时间重叠，不能从时长里直接扣除，也不要据此删除失败样本。旧运行没有心跳，缺少重叠记录无法证明计时可靠。
+
 [限时任务对照实验](verification-delivery.md)记录了三批运行的验收、交付和资源开销。
 
 在仓库根目录运行 `python -B eval-harness/trace_timing.py <events.jsonl> [其他轨迹文件]`。每个文件应包含单次运行。输出为每次运行一行 JSON，不输出工具参数或文件内容。

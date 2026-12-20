@@ -6,7 +6,6 @@ import os
 import statistics
 import subprocess
 import tempfile
-import time
 
 from eval_runner import ELFIN, CaseRunner, read_jsonl, strip_ansi, text_steps, tool_step
 
@@ -482,7 +481,7 @@ def case_sse_exhausted():
     return c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r["wall_ms"])
 
 
-def timed(args, n=5, env_extra=None, cwd=None):
+def timed(runner, args, n=5, env_extra=None, cwd=None):
     with tempfile.TemporaryDirectory(prefix="elfin-timed-") as tmp_home:
         env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "ELFIN_SETTINGS_PATH")}
         env["HOME"] = tmp_home
@@ -493,20 +492,18 @@ def timed(args, n=5, env_extra=None, cwd=None):
             env.update(env_extra)
         times = []
         for _ in range(n):
-            t0 = time.perf_counter()
-            p = subprocess.run([ELFIN] + args, stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", cwd=cwd, env=env, timeout=60)
-            times.append((time.perf_counter() - t0) * 1000.0)
-            if p.returncode != 0:
-                times[-1] = None
+            code, _, _, wall_ms, timed_out = runner._execute(
+                [ELFIN] + args, None, 60, env, cwd or os.getcwd())
+            if timed_out:
+                raise subprocess.TimeoutExpired([ELFIN] + args, 60)
+            times.append(wall_ms if code == 0 else None)
         return [t for t in times if t is not None]
 
 
 def case_perf():
     c = CaseRunner("perf_startup", "perf")
-    ver = timed(["--version"], n=20)
-    help_ = timed(["--help"], n=10)
+    ver = timed(c, ["--version"], n=20)
+    help_ = timed(c, ["--help"], n=10)
     c.checks.ok(len(ver) >= 18, "version runs succeeded", len(ver))
     c.checks.ok(len(help_) >= 8, "help runs succeeded", len(help_))
     stats = {

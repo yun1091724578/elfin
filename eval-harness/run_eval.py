@@ -35,6 +35,8 @@ CASES = {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
+    ap.add_argument("--require-stable-timing", action="store_true",
+                    help="return 2 for missing or interrupted timing after saving all outcomes")
     args = ap.parse_args()
     selected = [s.strip() for s in args.only.split(",") if s.strip()] or list(CASES)
     os.makedirs(CASES_DIR, exist_ok=True)
@@ -86,8 +88,13 @@ def main():
             if not f["ok"]:
                 print(f"        FAIL: {f['label']} :: {f['detail'][:300]}")
     print(f"\n{passed} passed, {failed} failed, {info} info, {len(results)} total")
+    excluded = [r["id"] for r in results if r.get("timing_eligible") is not True]
+    if excluded:
+        print("Timing unavailable or interrupted: " + ", ".join(excluded))
     if failed > 0 or (ran_any_group and len(results) == 0):
         return 1
+    if args.require_stable_timing and excluded:
+        return 2
     return 0
 
 
