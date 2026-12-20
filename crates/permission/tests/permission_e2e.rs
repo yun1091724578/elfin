@@ -1189,7 +1189,7 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
 
     let provider_calls = Arc::new(CorinMutex::new(Vec::new()));
     let provider_replies = Arc::new(CorinMutex::new(std::collections::VecDeque::from([
-        "{\"verdict\":\"safe\",\"risk\":\"low\",\"reason\":\"runs local cargo tests\"}".to_string(),
+        r#"{"verdict":"safe"}"#.to_string(),
         "{\"verdict\":\"deny\",\"risk\":\"high\",\"reason\":\"exfiltrates secrets\"}".to_string(),
         "not valid json at all".to_string(),
         "{\"verdict\":\"ask\",\"risk\":\"high\",\"reason\":\"force-pushes to remote\"}".to_string(),
