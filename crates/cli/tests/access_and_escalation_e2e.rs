@@ -1032,7 +1032,7 @@ async fn shell_retry_shows_redacted_invocation_and_requires_explicit_replay_cons
             needs_write: true,
         }),
     };
-    for keys in [vec!['y'], vec!['w', 'n'], vec!['f', 'n'], vec!['y', 'y']] {
+    for keys in [vec![], vec!['n'], vec!['y'], vec!['w'], vec!['f']] {
         let io = Arc::new(ScriptedIo::new(&[], &keys));
         let provider = TerminalApprovalProvider::new(io.clone());
         let calls = Arc::new(AtomicU64::new(0));
@@ -1054,14 +1054,16 @@ async fn shell_retry_shows_redacted_invocation_and_requires_explicit_replay_cons
             .approve(request.clone(), CancelToken::new())
             .await
             .unwrap();
-        let allow = keys == ['y', 'y'];
+        let allow = matches!(keys.as_slice(), ['y' | 'w' | 'f']);
         assert_eq!(matches!(decision, ApprovalDecision::Approve), allow);
         assert_eq!(calls.load(Ordering::Relaxed), u64::from(allow));
         let out = io.out.lock().unwrap();
         assert!(
             out.contains("echo hello")
                 && out.contains("--test")
-                && out.contains("may have changed state"),
+                && out.contains("may have changed state")
+                && out.contains("repeats the entire operation once")
+                && !out.contains("Repeat the entire operation with this access?"),
             "{out}"
         );
         assert!(

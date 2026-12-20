@@ -168,7 +168,7 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
     };
     push_unique("Base claims about workspace contents on relevant observations.");
     push_unique(
-        "Prefer dedicated file/search tools over shell for listing, searching, and reading files.",
+        "Prefer dedicated file/search tools over shell for listing, searching, and reading files. For directory listings use list_dir instead of dir, ls or Get-ChildItem. Do not retry a denied listing through shell.",
     );
     push_unique(
         "Use workspace-relative paths for all tool calls and cite file paths clearly in responses.",

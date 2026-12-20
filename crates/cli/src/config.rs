@@ -854,12 +854,16 @@ impl CliArgs {
             args.apply_access_profile(profile, true);
             sandbox_mode_explicit = true;
         }
-        args.sandbox_mode_explicit = sandbox_mode_explicit;
         let has_any_proxy_flags = !args.sandbox_allow_domains.is_empty()
             || !args.sandbox_allow_presets.is_empty()
             || !args.sandbox_credentials.is_empty()
             || args.sandbox_allow_advisory_proxy;
 
+        // Explicit isolation constraints also pin the boundary at startup.
+        args.sandbox_mode_explicit = sandbox_mode_explicit
+            || sandbox_limits_explicit
+            || sandbox_allow_network_explicit
+            || has_any_proxy_flags;
         if let Some(root) = args.sandbox_root.as_ref() {
             if workspace_explicit
                 || args.workspace.is_none()

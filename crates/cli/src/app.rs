@@ -401,6 +401,7 @@ async fn bootstrap_app_inner(
 
     // Apply per-project saved access posture AFTER workspace trust verification (never auto-elevate
     // an untrusted repository, and never override explicit CLI access/sandbox flags).
+    let interactive = io.is_tty() && !args.json_output && args.prompts.is_empty();
     let startup_args = args.clone();
     let workspace_key = canonical_workspace_str.clone();
     let (effective_args, notice) = run_blocking_io(cancel.clone(), move |_| {
@@ -408,6 +409,11 @@ async fn bootstrap_app_inner(
             startup_args,
             workspace_key.as_deref(),
             workspace_trusted,
+            interactive
+                && (workspace_trusted
+                    || workspace_key
+                        .as_deref()
+                        .is_some_and(|ws| !workspace_has_project_guidance_file(Path::new(ws)))),
         )
     })
     .await

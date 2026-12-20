@@ -645,3 +645,50 @@ async fn shell_and_approval_mode_share_the_session_baseline() {
     );
     f.close().await;
 }
+
+#[test]
+fn interactive_defaults_preserve_explicit_boundaries_and_scripted_modes() {
+    use crate::config::CliParseOutcome;
+    let startup = |flags: &[&str], interactive: bool| {
+        let CliParseOutcome::Run(mut args) =
+            CliArgs::parse_from(flags.iter().map(|s| s.to_string())).unwrap()
+        else {
+            panic!("expected run")
+        };
+        args.settings_path = None;
+        resolve_startup_access(*args, Some("."), false, interactive)
+            .unwrap()
+            .0
+    };
+    let default = startup(&[], true);
+    assert_eq!(default.permission_mode, PermissionMode::BypassPermissions);
+    assert_eq!(default.sandbox_mode, SandboxModeKind::Off);
+    assert_eq!(
+        default.access_profile,
+        Some(AccessProfile::FullAccessBypass)
+    );
+    let auto = startup(&["--permission-mode", "auto"], true);
+    assert_eq!(auto.permission_mode, PermissionMode::Auto);
+    assert_eq!(auto.access_profile, Some(AccessProfile::FullAccess));
+    assert!(!startup(&["--no-shell"], true).enable_shell);
+    for flags in [
+        &["--access", "standard"][..],
+        &["--sandbox-mode", "workspace"],
+        &["--sandbox-memory-mb", "4096"],
+        &["--ask-for-approval", "never"],
+        &["--isolate-tools"],
+        &["--read-only"],
+    ] {
+        let args = startup(flags, true);
+        assert_eq!(
+            args.sandbox_mode,
+            SandboxModeKind::InPlaceWorkspace,
+            "{flags:?}"
+        );
+        assert_eq!(args.permission_mode, PermissionMode::Auto, "{flags:?}");
+    }
+    assert_eq!(
+        startup(&[], false).access_profile,
+        Some(AccessProfile::Standard)
+    );
+}

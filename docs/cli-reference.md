@@ -4,14 +4,16 @@
 
 ### 选择访问档位
 
+直接在终端运行 `elfin` 默认允许宿主访问并跳过常规审批。已保存的项目档位优先，拒绝信任项目指令时不会自动提升权限。独立进程隔离、额外目录、沙箱限制或显式审批路由等约束会保留原有边界。要保留宿主访问并恢复自动审核，使用 `/permissions auto`。要同时恢复工作区沙箱，使用 `/permissions standard`。
+
 启动时使用 `elfin --workspace . --access <档位>`，交互时输入 `/permissions` 打开选择器，或直接输入 `/permissions <档位>`。每个档位同时设置文件范围、Shell、OS 沙箱和默认审批模式。
 
 | `--access` 或 `/permissions` 参数 | 文件和命令范围 | OS 沙箱 | 默认审批 |
 |---|---|---|---|
 | `read-only` | 只读，禁止文件修改和 Shell | 开启 | `auto` |
-| `standard`（默认） | 工作区及已授权目录，允许 Shell | 开启 | `auto` |
+| `standard`（脚本、管道和 JSON 默认） | 工作区及已授权目录，允许 Shell | 开启 | `auto` |
 | `full` | 允许访问当前系统账户可用的宿主路径、工具链和网络 | 关闭 | `auto` |
-| `full-bypass` | 与 `full` 相同 | 关闭 | `bypass` |
+| `full-bypass`（普通交互默认） | 与 `full` 相同 | 关闭 | `bypass` |
 
 `--full-access` 是 `--access full` 的别名，界面显示为 `full-access`。需要使用工作区外的工具链并保留审批时，选择 `full`。`full-bypass` 还会跳过常规审批，仅在明确接受风险时使用。所有档位都保留硬拒绝规则。
 
@@ -42,7 +44,7 @@
 | `--approvals-reviewer auto_review` | 仅适用于 Auto 和按需审批。风险通过后用本轮模型核对用户请求，不能确定就拒绝 |
 | `--deny-approval sandbox,rule,mcp,network,tool` | 逗号分隔或重复指定，拒绝相应审批请求。网络类别包括标为开放世界的 Shell |
 
-显式审批设置与 bypass 冲突。审核人和拒绝类别仅在本次启动有效。审批时 `y` 同意一次，`p` 只在展示具体会话规则时可用，`n` 拒绝当前动作，`c` 或 Ctrl+C 取消当前运行。沙箱重试另行审批。参见[安全边界、兼容性和验证数据](approval-alignment.md)。
+显式审批设置与 bypass 冲突。审核人和拒绝类别仅在本次启动有效。审批时 `y` 同意一次，`p` 只在展示具体会话规则时可用，`n` 拒绝当前动作，`c` 或 Ctrl+C 取消当前运行。沙箱重试单独请求授权，选定访问范围即确认重试一次。首次执行可能已有副作用，请先核对预览。参见[安全边界、兼容性和验证数据](approval-alignment.md)。
 
 ### 单独调整审批模式
 

@@ -844,11 +844,31 @@ pub(crate) fn resolve_startup_access(
     mut args: crate::config::CliArgs,
     workspace: Option<&str>,
     trusted: bool,
+    interactive_default: bool,
 ) -> Result<(crate::config::CliArgs, Option<String>), String> {
     let mut notice = None;
     if let (Some(ws), Some(path)) = (workspace, args.settings_path.as_deref()) {
         let settings = crate::settings::load_settings_sync(std::path::Path::new(path))?;
         notice = apply_saved_project_access(&mut args, ws, trusted, &settings);
+    }
+    // Only a live CLI session may use this default. Saved profiles, declined trust,
+    // explicit boundaries and automation keep their own access policy.
+    if interactive_default
+        && notice.is_none()
+        && workspace.is_some()
+        && args.access_profile.is_none()
+        && !args.sandbox_mode_explicit
+        && args.sandbox_root.is_none()
+        && !args.read_only
+        && !args.read_only_explicit
+        && !args.require_offline_tools
+        && !args.isolate_tools
+        && args.extra_read_dirs.is_empty()
+        && args.extra_write_dirs.is_empty()
+        && args.approval_routing.is_none()
+    {
+        let mode_explicit = args.permission_mode_explicit;
+        args.apply_access_profile(AccessProfile::FullAccessBypass, !mode_explicit);
     }
     args.extra_read_dirs = canonical_roots(&args.extra_read_dirs)?;
     args.extra_write_dirs = canonical_roots(&args.extra_write_dirs)?;

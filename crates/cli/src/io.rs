@@ -623,22 +623,22 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 let clean_summary = clean(&esc.summary);
                 let clean_name = sanitize_terminal_text(&req.tool_name);
                 io.write_out(&format!("\n  [sandbox blocked] {clean_summary}"));
-                let confirm_replay = matches!(req.tool_name.as_str(), "shell" | "proc_start")
+                let warn_replay = matches!(req.tool_name.as_str(), "shell" | "proc_start")
                     || (!req.read_only && !req.annotations.idempotent);
-                if confirm_replay {
+                if warn_replay {
                     let args = args.to_string();
-                    io.write_out(&format!("\n  [retry arguments] {}\n  The first attempt may have changed state. Check its effects before repeating the entire operation.", sanitize_terminal_text(&args)));
+                    io.write_out(&format!("\n  [retry arguments] {}\n  The first attempt may have changed state. Check its effects first. Choosing access below also repeats the entire operation once.", sanitize_terminal_text(&args)));
                 }
-                let mut choices = vec!["y=retry once unconfined".to_string()];
+                let mut choices = vec!["y=repeat once outside sandbox".to_string()];
                 if let Some(dir) = esc.target_path.as_deref() {
                     let clean_dir = clean(dir);
                     let access_word = if esc.needs_write { "write" } else { "read" };
                     choices.push(format!(
-                        "w=allow `{clean_dir}` ({access_word}) for this session"
+                        "w=allow `{clean_dir}` ({access_word}) for this session and retry"
                     ));
                 }
                 if !scoped_prompt {
-                    choices.push("f=full-access for session".to_string());
+                    choices.push("f=full-access for session and retry".to_string());
                 }
                 choices.push("c=cancel run".to_string());
                 choices.push("n=deny".to_string());
@@ -683,21 +683,8 @@ impl ApprovalProvider for TerminalApprovalProvider {
                         reason: "sandbox escalation declined by user".to_string(),
                     });
                 };
-                if confirm_replay {
-                    io.write_out("\n  Repeat the entire operation with this access? [y/N] ");
-                    io.flush();
-                    let answer = io.read_approval_key(cancel.clone()).await;
-                    if cancel.is_cancelled() {
-                        return Err(approval_cancelled_error("approval prompt cancelled"));
-                    }
-                    if matches!(answer, Ok(Some('c' | 'C' | '\x03'))) {
-                        return Err(cancel_turn());
-                    }
-                    if !matches!(answer, Ok(Some('y' | 'Y'))) {
-                        return Ok(ApprovalDecision::Deny {
-                            reason: "sandbox replay not confirmed".to_string(),
-                        });
-                    }
+                if cancel.is_cancelled() {
+                    return Err(approval_cancelled_error("approval prompt cancelled"));
                 }
                 let result = tokio::select! {
                     biased;

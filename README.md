@@ -4,12 +4,12 @@
 
 # Elfin
 
-Elfin 是一个基于 **Corin 1.5.0** 构建的 AI Agent 运行时与终端 CLI。它把大模型接入本地工作区：读写文件、执行命令、搜索网页、经 MCP 连接外部工具，并在长会话中持续保持上下文。默认开启工作区沙箱与权限治理，适合直接用于日常开发，也便于嵌入到自己的宿主程序里。
+Elfin 是一个基于 **Corin 1.5.0** 构建的 AI Agent 运行时与终端 CLI。它把大模型接入本地工作区：读写文件、执行命令、搜索网页、经 MCP 连接外部工具，并在长会话中持续保持上下文。**直接在终端启动默认使用 full-bypass，可操作当前账户能访问的宿主文件和网络，跳过常规审批。** 在不熟悉的项目中请使用 `elfin --access standard`。
 
 ## 特性
 
-- **本地工作区 Agent** 提供文件读写、检索、`argv` 命令执行与 Git 观察，默认将写入限制在工作区和授权目录。
-- **默认 OS 沙箱**：开启工具时默认启用原地沙箱（Windows AppContainer + Job Object / Linux Bubblewrap / macOS Seatbelt），仅工作区与会话临时目录可写、默认断网，敏感路径（`.env`、私钥等）默认屏蔽，支持出站域名白名单与凭据代理。
+- **本地工作区 Agent** 提供文件读写、检索、`argv` 命令执行与 Git 观察，在 standard 档将写入限制在工作区和授权目录。
+- **工作区 OS 沙箱**：standard 档启用原地沙箱（Windows AppContainer + Job Object / Linux Bubblewrap / macOS Seatbelt），仅工作区与会话临时目录可写、默认断网，敏感路径（`.env`、私钥等）默认屏蔽，支持出站域名白名单与凭据代理。
 - **访问控制** 支持 `read-only`、`standard`、`full` 和 `full-bypass` 四档访问范围，支持按项目保存。审批模式可单独调整。
 - **长程上下文**：面向 KV-Cache 的上下文压缩与折叠、大输出外部化为 Artifact、头尾结构化摘要，支持长时间会话不丢主线。
 - **多模型供应商**：兼容 OpenAI、Anthropic 以及 DeepSeek、OpenRouter、Moonshot 等兼容端点，支持流式输出、工具调用与离线回放。
@@ -26,7 +26,7 @@ Elfin 是一个基于 **Corin 1.5.0** 构建的 AI Agent 运行时与终端 CLI�
 # 1. 设置 API Key（支持 deepseek / openai / anthropic / openrouter / moonshot）
 $env:DEEPSEEK_API_KEY = "sk-..."
 
-# 2. 启动交互式终端（默认挂载当前目录工具、PermissionMode::Auto、默认开启工作区 OS 沙箱）
+# 2. 启动交互式终端（默认 full-bypass，无 OS 沙箱，跳过常规审批）
 .\elfin
 # 或直接通过 cargo 运行：
 cargo run --locked -p elfin-cli
@@ -63,7 +63,7 @@ cargo run --locked -p elfin-cli -- --json -p "总结当前仓库结构"
 
 交互界面的常用提示跟随终端语言。在 PowerShell 中可运行 `$env:ELFIN_LANG = "zh"` 或 `$env:ELFIN_LANG = "en"` 后重新启动。此设置不改变模型、审批策略或 `--json` 事件。
 
-默认使用 `--access standard`。只读检查可用 `--access read-only`。需要访问宿主工具链并保留审批时可用 `--access full`，选择 `full-bypass` 还会跳过常规审批。
+脚本、管道和 JSON 默认使用 `--access standard`。交互启动优先沿用已保存的有效项目档位。只读检查可用 `--access read-only`。需要访问宿主工具链并保留审批时可用 `--access full`，选择 `full-bypass` 还会跳过常规审批。
 
 在交互终端输入 `/permissions` 选择档位，输入 `/permissions save` 保存当前项目选择。`Shift+Tab` 用于切换审批模式。模型与供应商设置可通过 `/settings` 保存到 `~/.elfin/settings.json`。
 

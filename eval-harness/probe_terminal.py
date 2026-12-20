@@ -102,7 +102,7 @@ def probe(exe, width, language, root, server):
 
     try:
         zh = language == "zh"
-        home = until("Elfin", "mock-chat", "standard", "auto", "/命令" if zh else "/ cmds")
+        home = until("Elfin", "mock-chat", "full-bypass", "bypass-permissions", "/命令" if zh else "/ cmds")
         assert "s-20" in home and "Tokens" in home and "⣰⣚⣛" in home, home
         if width >= 112:
             assert "/permissions" in home and "Shift+Tab" in home, home
@@ -120,6 +120,11 @@ def probe(exe, width, language, root, server):
         until("› /", absent=("/resume",))
         p.write("\x03")
         until("›", absent=("› /",))
+        p.write("/permissions auto")
+        until("› /permissions auto")
+        time.sleep(0.12)
+        p.write("\r")
+        until("full-access · auto", prompt=True)
         p.write("第一行\r第二行")
         until("· 第二行")
         p.write("\x0e")
@@ -153,9 +158,14 @@ def probe(exe, width, language, root, server):
         until("› /permissions")
         time.sleep(0.12)
         p.write("\r")
-        until("● standard", "full-bypass", "跳过常规审批" if zh else "No sandbox or normal review")
+        until("● full-access", "full-bypass", "跳过常规审批" if zh else "No sandbox or normal review")
         p.write("\x1b")
-        until("standard · auto", absent=("full-bypass",), prompt=True)
+        until("full-access · auto", absent=("● full-access",), prompt=True)
+        p.write("/permissions standard")
+        until("› /permissions standard")
+        time.sleep(0.12)
+        p.write("\r")
+        until("standard · auto", prompt=True)
         # The stub now edits README.md, then answers ok.
         ask = "把 Hello 改成 Hello Elfin" if zh else "make Hello say Hello Elfin"
         p.write(ask)
