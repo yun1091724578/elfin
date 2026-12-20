@@ -1,4 +1,5 @@
 use super::format::cache_hit_display;
+use super::phase_tests::replay_ansi_screen;
 use super::*;
 use crate::config::ResolvedUiMode;
 use crate::editor::display_width;
@@ -172,21 +173,22 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
     let out = io.0.lock().clone();
     assert!(
         out.contains("poll #2"),
-        "second poll should collapse: {out}"
+        "second running poll should coalesce in LiveRegion: {out}"
+    );
+    let screen = replay_ansi_screen(&out);
+    assert!(
+        screen.contains("still waiting"),
+        "assistant text must remain visible: {screen}"
     );
     assert!(
-        out.contains("\x1b[1A\r\x1b[2K"),
-        "second poll should overwrite first: {out}"
-    );
-    assert_eq!(
-        out.matches("\x1b[1A\r\x1b[2K").count(),
-        1,
-        "assistant text must break poll collapsing: {out}"
+        !screen.contains("poll #2"),
+        "running polls before assistant reply must collapse on reply: {screen}"
     );
     assert!(
-        out.lines()
+        screen
+            .lines()
             .any(|line| line.contains("exited(2)") && line.contains('×')),
-        "nonzero exit must render failure glyph: {out}"
+        "nonzero exit must stay visibly surfaced with failure glyph: {screen}"
     );
 }
 
@@ -537,6 +539,7 @@ fn subline_text_deltas_do_not_clear_docked_composer_and_deactivation_clears_stal
     let frame = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
         term_w_u16: 40,
         max_cols: 39,
+        phase_lines: Vec::new(),
         pending_line: "",
         printed_text: false,
         current_thinking_chars: 0,
@@ -658,6 +661,7 @@ fn thinking_to_subline_text_immediately_repaints_docked_composer_and_handles_mid
     let frame = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
         term_w_u16: 40,
         max_cols: 39,
+        phase_lines: Vec::new(),
         pending_line: "",
         printed_text: false,
         current_thinking_chars: 0,

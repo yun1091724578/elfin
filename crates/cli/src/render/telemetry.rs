@@ -1,4 +1,4 @@
-//! Cross-turn status telemetry and consecutive read-only tool burst-collapsing state.
+//! Cross-turn status telemetry and TUI live-frame composition.
 
 use crate::status_line::{SpeedSnapshot, StatusLineSnapshot};
 use std::collections::HashSet;
@@ -78,97 +78,11 @@ impl SessionTelemetry {
     }
 }
 
-/// Tracks a contiguous run of successful read-only exploration tool calls so TUI mode can
-/// collapse them into a single summary line while keeping every individual item in `FoldStore`.
-#[derive(Debug, Clone)]
-pub(super) struct ReadOnlyBurst {
-    pub(super) start_id: usize,
-    pub(super) end_id: usize,
-    compact: super::review::Exploration,
-    pub(super) reads: u32,
-    pub(super) searches: u32,
-    pub(super) lists: u32,
-    pub(super) latest: String,
-    pub(super) prev_single_row: bool,
-}
-
-impl ReadOnlyBurst {
-    pub(super) fn is_collapsible_tool(name: &str) -> bool {
-        super::review::is_exploration(name)
-    }
-
-    pub(super) fn new(item_id: usize, tool_name: &str, latest: String) -> Self {
-        let mut b = Self {
-            start_id: item_id,
-            end_id: item_id,
-            compact: Default::default(),
-            reads: 0,
-            searches: 0,
-            lists: 0,
-            latest,
-            prev_single_row: false,
-        };
-        b.record(item_id, tool_name, None);
-        b
-    }
-
-    pub(super) fn record(&mut self, item_id: usize, tool_name: &str, latest: Option<String>) {
-        self.end_id = item_id;
-        self.compact.push(
-            tool_name,
-            &format!("path={}", latest.as_ref().unwrap_or(&self.latest)),
-        );
-        match tool_name {
-            "read_file" => self.reads = self.reads.saturating_add(1),
-            "search_files" => self.searches = self.searches.saturating_add(1),
-            "list_dir" => self.lists = self.lists.saturating_add(1),
-            _ => {}
-        }
-        if let Some(l) = latest {
-            self.latest = l;
-        }
-    }
-
-    pub(super) fn count(&self) -> u32 {
-        self.reads
-            .saturating_add(self.searches)
-            .saturating_add(self.lists)
-    }
-
-    pub(super) fn format_summary(&self) -> String {
-        if crate::ui_text::chinese() || crossterm::terminal::size().is_ok_and(|(w, _)| w < 74) {
-            if let Some(line) = self.compact.clone().take_line() {
-                return line;
-            }
-        }
-        let mut parts = Vec::with_capacity(3);
-        if self.reads > 0 {
-            parts.push(format!("{} read", self.reads));
-        }
-        if self.searches > 0 {
-            parts.push(format!("{} search", self.searches));
-        }
-        if self.lists > 0 {
-            parts.push(format!("{} list", self.lists));
-        }
-        let latest_part = if self.latest.is_empty() {
-            String::new()
-        } else {
-            format!(" · latest: {}", self.latest)
-        };
-        format!(
-            "  ▸ [#{}–#{}] explored: {}{latest_part} ✓\n",
-            self.start_id,
-            self.end_id,
-            parts.join(", ")
-        )
-    }
-}
-
 /// Helper inputs for building a single TUI `LiveFrame` without inflating `render.rs`.
 pub(super) struct LiveFrameDraft<'a> {
     pub(super) term_w_u16: u16,
     pub(super) max_cols: usize,
+    pub(super) phase_lines: Vec<crate::editor::FrameLine>,
     pub(super) pending_line: &'a str,
     pub(super) printed_text: bool,
     pub(super) current_thinking_chars: usize,
@@ -206,6 +120,7 @@ pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::edit
             1,
         ));
     } else if !d.printed_text {
+        lines.extend(d.phase_lines);
         if d.current_thinking_chars > 0 && !d.show_thinking {
             let chars = if d.current_thinking_chars >= 10_000 {
                 format!("{:.1}k chars", d.current_thinking_chars as f64 / 1_000.0)

@@ -7,9 +7,12 @@ use std::sync::Arc;
 mod banner;
 mod core;
 mod format;
+mod phase;
 mod progress;
 mod review;
 use crate::ui_text::tr;
+#[cfg(test)]
+mod phase_tests;
 mod telemetry;
 #[cfg(test)]
 mod tests;

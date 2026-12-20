@@ -42,6 +42,15 @@ fn preview<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     rows
 }
 
+/// Sanitized snapshot of a confirmed file edit for live preview rendering in `LiveRegion`.
+#[derive(Debug, Clone)]
+pub(super) struct EditPreview {
+    pub(super) edit_index: Option<usize>,
+    pub(super) paths: String,
+    pub(super) label: String,
+    pub(super) lines: Vec<String>,
+}
+
 impl Review {
     fn draft(&mut self, id: &str, name: &str, args: &Value) {
         if self.drafts.len() >= KEEP_EDITS || self.drafts.contains_key(id) || id.len() > 512 {
@@ -204,12 +213,13 @@ impl Review {
         true
     }
 
-    pub(super) fn inline(&self, style: &dyn Fn(&str, &str) -> String) -> String {
-        let mut text = String::new();
-        if let Some(edit) = self.edits.back() {
-            edit.render(style, &mut text, self.omitted + self.edits.len(), 4);
-        }
-        text
+    pub(super) fn latest_edit_snapshot(&self) -> Option<EditPreview> {
+        self.edits.back().map(|edit| EditPreview {
+            edit_index: Some(self.omitted + self.edits.len()),
+            paths: edit.paths.join(", "),
+            label: edit.label.clone(),
+            lines: edit.lines.clone(),
+        })
     }
 
     fn files(&self) -> usize {
@@ -428,7 +438,15 @@ impl Exploration {
             }
         }
     }
+    #[cfg(test)]
     pub(super) fn take_line(&mut self) -> Option<String> {
+        let width = crossterm::terminal::size()
+            .map_or(80, |(w, _)| usize::from(w))
+            .saturating_sub(1);
+        self.take_line_with_width(width)
+    }
+
+    pub(super) fn take_line_with_width(&mut self, width: usize) -> Option<String> {
         if self.is_empty() {
             return None;
         }
@@ -446,9 +464,6 @@ impl Exploration {
         if !group.latest.is_empty() {
             parts.push(group.latest);
         }
-        let width = crossterm::terminal::size()
-            .map_or(80, |(w, _)| usize::from(w))
-            .saturating_sub(1);
         let mut line = format!("  ✓ {}", parts.join(" · "));
         if crate::editor::display_width(&line) + 9 <= width {
             line.push_str("   Ctrl+O");

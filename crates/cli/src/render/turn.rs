@@ -6,9 +6,8 @@ use super::format::{
     format_hook_executed_line, format_run_completed_metrics, format_tool_arg_preview,
     incomplete_reason, serialize_json_envelope,
 };
-use super::{progress, review, telemetry};
+use super::{phase, progress, review, telemetry};
 use crate::config::ResolvedUiMode;
-use crate::editor::display_width;
 use crate::fold::{format_collapsed_line, format_pretty_args};
 use crate::markdown::{sanitize_terminal_text, MarkdownStreamRenderer};
 use crate::ui_text::tr;
@@ -43,8 +42,7 @@ pub struct TurnRenderer<'a> {
     md: Option<MarkdownStreamRenderer>,
     last_term_w: usize,
     pending_tool_args: std::collections::HashMap<String, (String, String)>,
-    last_proc_poll: Option<(String, u32, bool)>,
-    read_only_burst: Option<telemetry::ReadOnlyBurst>,
+    phase: phase::ProcessPhase,
 }
 
 impl<'a> TurnRenderer<'a> {
@@ -80,8 +78,7 @@ impl<'a> TurnRenderer<'a> {
             md,
             last_term_w: 0,
             pending_tool_args: std::collections::HashMap::new(),
-            last_proc_poll: None,
-            read_only_burst: None,
+            phase: phase::ProcessPhase::default(),
         };
         turn.repaint_docked_if_tty();
         turn
@@ -118,7 +115,7 @@ impl<'a> TurnRenderer<'a> {
         if self.renderer.mode == ResolvedUiMode::Json {
             return;
         }
-        self.reset_collapse_state();
+        self.commit_process_phase();
         self.clear_live_status();
         match feedback {
             LiveSteerFeedback::Queued(msg) => {
@@ -145,9 +142,31 @@ impl<'a> TurnRenderer<'a> {
         self.repaint_docked_if_tty();
     }
 
-    fn reset_collapse_state(&mut self) {
-        self.last_proc_poll = None;
-        self.read_only_burst = None;
+    fn current_max_cols(&self) -> usize {
+        let (term_w_u16, _) = crossterm::terminal::size().unwrap_or((100, 30));
+        usize::from(term_w_u16).max(20).saturating_sub(1).max(16)
+    }
+
+    /// Collapse any accumulated TUI `ProcessPhase` into one permanent scrollback line, clearing
+    /// the bottom `LiveRegion` first so no transient preview lines linger in scrollback.
+    fn commit_process_phase(&mut self) -> bool {
+        if self.renderer.mode != ResolvedUiMode::Tui || self.phase.is_empty() {
+            return false;
+        }
+        self.clear_live_status();
+        let max_cols = self.current_max_cols();
+        if let Some(line) = self
+            .phase
+            .take_committed_summary(max_cols, &|code, text| self.renderer.style(code, text))
+        {
+            self.renderer.io.write_out(&line);
+            if !self.has_active_docked_composer() {
+                self.renderer.io.flush();
+            }
+            self.emitted_any_block = true;
+            return true;
+        }
+        false
     }
 
     fn current_speed(&self, now: Instant) -> crate::status_line::SpeedSnapshot {
@@ -224,7 +243,7 @@ impl<'a> TurnRenderer<'a> {
             return;
         }
 
-        let (term_w_u16, _) = crossterm::terminal::size().unwrap_or((100, 30));
+        let (term_w_u16, term_h_u16) = crossterm::terminal::size().unwrap_or((100, 30));
         let term_w = usize::from(term_w_u16).max(20);
         if self.last_term_w != term_w {
             self.last_term_w = term_w;
@@ -257,9 +276,32 @@ impl<'a> TurnRenderer<'a> {
         let thinking_elapsed_ms = self
             .thinking_started_at
             .map(|started| now.saturating_duration_since(started).as_millis() as u64);
+
+        // Compute strict physical row budget for live intermediate process lines so `LiveRegion`
+        // can never exceed `term_h - 1` rows and leak ghost lines into scrollback.
+        let active_rows = if !pending_line.is_empty()
+            || (self.current_thinking_chars > 0 && !self.renderer.show_thinking)
+        {
+            1
+        } else if progress_line.is_some() {
+            1 + tail_lines.as_ref().map_or(0, Vec::len)
+        } else {
+            0
+        };
+        let composer_rows = if always_show_status { 5 } else { 0 };
+        let reserved_rows = active_rows + composer_rows + 1 /* status */ + 2 /* margin */;
+        let phase_row_budget = usize::from(term_h_u16).saturating_sub(reserved_rows).min(8);
+        let phase_lines = if pending_line.is_empty() && !self.printed_text {
+            self.phase
+                .render_live_lines(phase_row_budget, max_cols, self.renderer.color_enabled)
+        } else {
+            Vec::new()
+        };
+
         let Some(frame) = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
             term_w_u16,
             max_cols,
+            phase_lines,
             pending_line,
             printed_text: self.printed_text,
             current_thinking_chars: self.current_thinking_chars,
@@ -294,15 +336,15 @@ impl<'a> TurnRenderer<'a> {
         if self.current_thinking.is_empty() && !self.in_thinking_inline {
             return false;
         }
-        self.clear_live_status();
         let text = std::mem::take(&mut self.current_thinking);
+        let total_chars = self.current_thinking_chars;
         self.current_thinking_chars = 0;
         let duration_ms = self
             .thinking_started_at
             .take()
             .map(|started| started.elapsed().as_millis() as u64);
         if self.in_thinking_inline {
-            self.reset_collapse_state();
+            self.clear_live_status();
             self.renderer.io.write_out("\n");
             self.renderer.io.flush();
             self.in_thinking_inline = false;
@@ -320,16 +362,35 @@ impl<'a> TurnRenderer<'a> {
                 .renderer
                 .folds
                 .push_thinking_with_metrics(text, duration_ms);
-            if self.renderer.mode != ResolvedUiMode::Json {
-                self.reset_collapse_state();
-                let line = format_collapsed_line(&item, self.renderer.mode, |code, s| {
-                    self.renderer.style(code, s)
-                });
-                self.renderer.io.write_out(&line);
-                if !self.has_active_docked_composer() {
-                    self.renderer.io.flush();
+            match self.renderer.mode {
+                ResolvedUiMode::Json => {}
+                ResolvedUiMode::Tui => {
+                    // Keep collapsed thinking inside the active `ProcessPhase` so it renders in
+                    // `LiveRegion` during work and collapses cleanly with surrounding tool steps
+                    // as soon as the model starts replying.
+                    let single_line =
+                        format_collapsed_line(&item, ResolvedUiMode::Tui, |code, s| {
+                            self.renderer.style(code, s)
+                        });
+                    let live_label = format!("▸ {}", item.header_summary());
+                    self.phase.record_thinking(
+                        item.id,
+                        total_chars,
+                        duration_ms,
+                        single_line,
+                        live_label,
+                    );
+                    return false;
                 }
-                self.emitted_any_block = true;
+                ResolvedUiMode::Cli => {
+                    self.clear_live_status();
+                    let line = format_collapsed_line(&item, self.renderer.mode, |code, s| {
+                        self.renderer.style(code, s)
+                    });
+                    self.renderer.io.write_out(&line);
+                    self.renderer.io.flush();
+                    self.emitted_any_block = true;
+                }
             }
         }
         true
@@ -339,7 +400,7 @@ impl<'a> TurnRenderer<'a> {
         if chunk.is_empty() {
             return;
         }
-        self.reset_collapse_state();
+        self.commit_process_phase();
         if !self.printed_text {
             if self.renderer.mode == ResolvedUiMode::Tui && self.emitted_any_block {
                 self.renderer.io.write_out("\n");
@@ -373,19 +434,28 @@ impl<'a> TurnRenderer<'a> {
     }
 
     /// Process an incoming text delta, clearing the bottom `LiveRegion` ONLY when finalized
-    /// scrollback lines are actually ready to be emitted so sub-line streaming tokens never
-    /// flicker or erase the docked composer / status bar.
+    /// scrollback lines (or a newly committed `ProcessPhase` summary) are ready to be emitted so
+    /// sub-line streaming tokens never flicker or erase the docked composer / status bar.
     fn emit_text_chunk(&mut self, text: &str) -> bool {
         if self.renderer.mode == ResolvedUiMode::Json {
             return false;
         }
         let flushed_thinking = self.finish_thinking_block();
+        let committed_phase = if self.renderer.mode == ResolvedUiMode::Tui
+            && !self.printed_text
+            && !self.phase.is_empty()
+            && !text.trim().is_empty()
+        {
+            self.commit_process_phase()
+        } else {
+            false
+        };
         let chunk = match self.md.as_mut() {
             Some(md) => md.push(text),
             None => sanitize_terminal_text(text),
         };
         if chunk.is_empty() {
-            return flushed_thinking;
+            return flushed_thinking || committed_phase;
         }
         self.clear_live_status();
         self.emit_assistant_chunk(&chunk);
@@ -396,8 +466,32 @@ impl<'a> TurnRenderer<'a> {
         self.flush_output_with_spacing(false);
     }
 
+    fn flush_assistant_text_before_tool(&mut self) {
+        let flushed_inline_thinking = self.finish_thinking_block();
+        let has_pending_md = self
+            .md
+            .as_ref()
+            .is_some_and(|md| !md.pending_line().is_empty());
+        if self.printed_text || has_pending_md || flushed_inline_thinking {
+            self.clear_live_status();
+            self.flush_markdown();
+            if self.printed_text {
+                if !self.last_text_ended_with_nl {
+                    self.renderer.io.write_out("\n");
+                }
+                if self.renderer.mode == ResolvedUiMode::Tui {
+                    self.renderer.io.write_out("\n");
+                }
+                self.printed_text = false;
+                self.last_text_ended_with_nl = true;
+                self.emitted_any_block = true;
+            }
+        }
+    }
+
     fn flush_output_with_spacing(&mut self, trailing_blank_in_tui: bool) {
         self.finish_thinking_block();
+        self.commit_process_phase();
         self.clear_live_status();
         self.flush_markdown();
         if self.printed_text {
@@ -453,6 +547,7 @@ impl<'a> TurnRenderer<'a> {
             }
 
             if !result.unconsumed_steers.is_empty() && self.renderer.mode != ResolvedUiMode::Json {
+                self.flush_output_before_block();
                 self.renderer.render_error(&format!(
                     "{} steer(s) not applied",
                     result.unconsumed_steers.len()
@@ -466,7 +561,6 @@ impl<'a> TurnRenderer<'a> {
                 if let Some(live) = self.renderer.io.live_steer() {
                     live.dec_queued(messages.len());
                 }
-                self.reset_collapse_state();
                 self.flush_output_with_spacing(true);
                 self.renderer
                     .render_info(&format!("{} steer(s) applied", messages.len()));
@@ -478,6 +572,11 @@ impl<'a> TurnRenderer<'a> {
                 event: AssistantMessageEvent::Start { .. },
                 ..
             } => {
+                if matches!(envelope.event, AgentEvent::TurnStarted { .. })
+                    && self.renderer.mode != ResolvedUiMode::Json
+                {
+                    self.flush_assistant_text_before_tool();
+                }
                 self.turn_saw_text_delta = false;
                 self.turn_text_start = self.assistant_text.len();
                 self.response_started_at = Instant::now();
@@ -499,7 +598,7 @@ impl<'a> TurnRenderer<'a> {
                 self.current_thinking_chars += delta.chars().count();
                 if self.renderer.mode != ResolvedUiMode::Json {
                     if self.renderer.show_thinking {
-                        self.reset_collapse_state();
+                        self.commit_process_phase();
                         self.clear_live_status();
                         if !self.in_thinking_inline {
                             self.renderer
@@ -528,14 +627,13 @@ impl<'a> TurnRenderer<'a> {
                 let emitted = self.emit_text_chunk(delta);
                 if self.renderer.mode == ResolvedUiMode::Tui {
                     let has_composer = self.has_active_docked_composer();
-                    if emitted && has_composer {
+                    let has_pending = self
+                        .md
+                        .as_ref()
+                        .is_some_and(|md| !md.pending_line().is_empty());
+                    if emitted && (has_composer || has_pending) {
                         self.paint_live_region(Instant::now(), true);
-                    } else if has_composer
-                        || self
-                            .md
-                            .as_ref()
-                            .is_some_and(|md| !md.pending_line().is_empty())
-                    {
+                    } else if has_composer || has_pending {
                         self.paint_live_region(Instant::now(), false);
                     }
                 }
@@ -595,7 +693,7 @@ impl<'a> TurnRenderer<'a> {
             }
             AgentEvent::ToolCallStarted { .. } => {
                 if self.progress_enabled() {
-                    self.flush_output_with_spacing(true);
+                    self.flush_assistant_text_before_tool();
                     if self.renderer.mode == ResolvedUiMode::Tui {
                         self.paint_live_region(Instant::now(), true);
                     }
@@ -617,46 +715,22 @@ impl<'a> TurnRenderer<'a> {
                     .lock()
                     .apply_bg_metadata(metadata.as_ref());
                 self.finish_thinking_block();
-                self.clear_live_status();
                 let term_w =
                     crossterm::terminal::size().map_or(100, |(w, _)| usize::from(w).max(20));
                 let (raw_args_preview, args_pretty) = self
                     .pending_tool_args
                     .remove(&result.tool_call_id)
                     .unwrap_or_default();
-                let (mut args_preview, outcome_summary, is_failed) =
-                    telemetry::compose_tool_preview(
-                        result,
-                        metadata.as_ref(),
-                        raw_args_preview,
-                        term_w,
-                    );
-                let mut replace_prev_poll = false;
-                let mut next_poll_state: Option<(String, u32)> = None;
-                if result.tool_name == "proc_poll" {
-                    self.read_only_burst = None;
-                    if let Some((pid, running)) =
-                        crate::tool_display::background_proc_id(metadata.as_ref())
-                    {
-                        let next_count = match self.last_proc_poll.as_ref() {
-                            Some((prev_pid, count, prev_single_row))
-                                if prev_pid == &pid
-                                    && *prev_single_row
-                                    && self.renderer.mode == ResolvedUiMode::Tui =>
-                            {
-                                let c = count.saturating_add(1);
-                                args_preview = format!("{args_preview} · poll #{c}");
-                                replace_prev_poll = true;
-                                c
-                            }
-                            _ => 1,
-                        };
-                        if running && !is_failed && self.renderer.mode == ResolvedUiMode::Tui {
-                            next_poll_state = Some((pid, next_count));
-                        }
-                    }
-                }
-                self.last_proc_poll = None;
+                let (args_preview, outcome_summary, is_failed) = telemetry::compose_tool_preview(
+                    result,
+                    metadata.as_ref(),
+                    raw_args_preview,
+                    term_w,
+                );
+                let running_poll_pid = (result.tool_name == "proc_poll" && !is_failed)
+                    .then(|| crate::tool_display::background_proc_id(metadata.as_ref()))
+                    .flatten()
+                    .and_then(|(pid, running)| running.then_some(pid));
                 let diff_lines = crate::tool_display::extract_edit_diff_lines(metadata.as_ref());
                 let item = self.renderer.folds.push_tool_call_with_details(
                     &result.tool_name,
@@ -669,92 +743,68 @@ impl<'a> TurnRenderer<'a> {
                         diff_lines: diff_lines.clone(),
                     },
                 );
-                if self.renderer.mode != ResolvedUiMode::Json {
-                    self.emitted_any_block = true;
-                    let collapsible_ro = self.renderer.mode == ResolvedUiMode::Tui
-                        && !is_failed
-                        && diff_lines.is_empty()
-                        && telemetry::ReadOnlyBurst::is_collapsible_tool(&result.tool_name);
-                    if edited {
-                        self.reset_collapse_state();
-                        self.renderer.io.write_out(
-                            &self
-                                .review
-                                .inline(&|code, text| self.renderer.style(code, text)),
-                        );
-                        self.renderer.io.flush();
-                    } else if collapsible_ro {
-                        let latest = telemetry::burst_target_label(&args_preview);
-                        let (replace_burst, line) = match self.read_only_burst.as_mut() {
-                            Some(burst) if burst.prev_single_row => {
-                                burst.record(item.id, &result.tool_name, Some(latest));
-                                (true, burst.format_summary())
-                            }
-                            _ => {
-                                let burst = telemetry::ReadOnlyBurst::new(
-                                    item.id,
-                                    &result.tool_name,
-                                    latest,
-                                );
-                                self.read_only_burst = Some(burst);
-                                let single = format_collapsed_line(
-                                    &item,
-                                    self.renderer.mode,
-                                    |code, text| self.renderer.style(code, text),
-                                );
-                                (false, single)
-                            }
-                        };
-                        if replace_burst {
-                            self.renderer.io.write_out("\x1b[1A\r\x1b[2K");
-                            let styled = self.renderer.style("2;33", &line);
-                            self.renderer.io.write_out(&styled);
-                        } else {
-                            self.renderer.io.write_out(&line);
-                        }
-                        if let Some(burst) = self.read_only_burst.as_mut() {
-                            let plain_row = if burst.count() >= 2 {
-                                burst.format_summary()
-                            } else {
-                                format!("  ▸ {}", item.header_summary())
-                            };
-                            burst.prev_single_row =
-                                display_width(plain_row.trim_end_matches('\n')) < term_w;
-                        }
+                match self.renderer.mode {
+                    ResolvedUiMode::Json => {}
+                    ResolvedUiMode::Tui if is_failed => {
+                        // Commit any prior successful phase steps first so chronological order
+                        // stays intact, then surface the failed tool permanently in scrollback.
+                        self.commit_process_phase();
+                        self.clear_live_status();
+                        let msg =
+                            format_collapsed_line(&item, ResolvedUiMode::Tui, |code, text| {
+                                self.renderer.style(code, text)
+                            });
+                        self.renderer.io.write_out(&msg);
+                        self.emitted_any_block = true;
                         if !self.has_active_docked_composer() {
                             self.renderer.io.flush();
                         }
-                    } else {
-                        self.read_only_burst = None;
-                        if let Some((pid, count)) = next_poll_state {
-                            let plain_row = format!("  ▸ {}", item.header_summary());
-                            if display_width(&plain_row) < term_w {
-                                self.last_proc_poll = Some((pid, count, true));
-                            }
-                        }
-                        if replace_prev_poll {
-                            self.renderer.io.write_out("\x1b[1A\r\x1b[2K");
-                        }
+                        self.repaint_docked_if_tty();
+                    }
+                    ResolvedUiMode::Tui => {
+                        let edit_preview = if edited {
+                            self.review.latest_edit_snapshot()
+                        } else if !diff_lines.is_empty() {
+                            Some(review::EditPreview {
+                                edit_index: None,
+                                paths: args_preview.clone(),
+                                label: tr("Edited", "修改").into(),
+                                lines: diff_lines,
+                            })
+                        } else {
+                            None
+                        };
+                        let clean_name = crate::tool_display::sanitize_line(&result.tool_name);
+                        let action_label = crate::ui_text::action(&clean_name);
+                        let clean_preview = crate::tool_display::sanitize_line(&args_preview);
+                        let clean_preview = clean_preview
+                            .strip_prefix("path=")
+                            .unwrap_or(&clean_preview);
+                        let live_label = format!("✓ {action_label}  #{}  {clean_preview}", item.id);
+                        let single_line_summary =
+                            format_collapsed_line(&item, ResolvedUiMode::Tui, |code, text| {
+                                self.renderer.style(code, text)
+                            });
+                        self.phase.record_tool(phase::PhaseToolRecord {
+                            fold_id: item.id,
+                            tool_name: &result.tool_name,
+                            args_preview: &args_preview,
+                            single_line_summary,
+                            live_label,
+                            edit_preview,
+                            running_poll_pid,
+                        });
+                        self.paint_live_region(Instant::now(), true);
+                    }
+                    ResolvedUiMode::Cli => {
+                        self.clear_live_status();
                         let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
                             self.renderer.style(code, text)
                         });
                         self.renderer.io.write_out(&msg);
-                        if self.renderer.mode == ResolvedUiMode::Tui
-                            && !result.is_error
-                            && !diff_lines.is_empty()
-                        {
-                            let preview = crate::tool_display::format_diff_preview(
-                                self.renderer.mode,
-                                &diff_lines,
-                                |code, text| self.renderer.style(code, text),
-                            );
-                            self.renderer.io.write_out(&preview);
-                        }
-                        if !self.has_active_docked_composer() {
-                            self.renderer.io.flush();
-                        }
+                        self.emitted_any_block = true;
+                        self.renderer.io.flush();
                     }
-                    self.repaint_docked_if_tty();
                 }
             }
             AgentEvent::ContextCompacted {
@@ -766,7 +816,6 @@ impl<'a> TurnRenderer<'a> {
             } => {
                 self.renderer.telemetry.lock().last_prompt_tokens = *tokens_after as u64;
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line = format_compacted_line(
                         *stage,
@@ -792,7 +841,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json && status != "allow" {
-                    self.reset_collapse_state();
+                    self.commit_process_phase();
                     self.clear_live_status();
                     let (code, line) = format_hook_executed_line(
                         *event,
@@ -823,7 +872,7 @@ impl<'a> TurnRenderer<'a> {
                 self.md = (self.renderer.mode == ResolvedUiMode::Tui)
                     .then(|| MarkdownStreamRenderer::new(self.renderer.color_enabled));
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
+                    self.commit_process_phase();
                     self.clear_live_status();
                     if self.in_thinking_inline {
                         self.renderer.io.write_out("\n");
@@ -858,7 +907,6 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line = format!(
                         "  [context overflow: retry #{attempt} (level {compaction_level})]\n"
@@ -878,7 +926,6 @@ impl<'a> TurnRenderer<'a> {
                     self.last_error = Some(reason.clone());
                 }
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     if let Some(reason) = incomplete {
                         self.renderer.render_error(&reason);
@@ -927,7 +974,6 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line = format!(
                         "  [cache miss: {cause:?} · {missed_tokens}/{prompt_tokens} tokens]\n"
@@ -942,7 +988,6 @@ impl<'a> TurnRenderer<'a> {
             }
             AgentEvent::CompactionThrash { rewrite_turns, .. } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
                     self.flush_output_before_block();
                     let line =
                         format!("  [warning: compaction thrash across turns {rewrite_turns:?}]\n");
@@ -955,7 +1000,6 @@ impl<'a> TurnRenderer<'a> {
                 }
             }
             AgentEvent::RunFailed { error, .. } => {
-                self.reset_collapse_state();
                 let err_msg = sanitize_terminal_text(&format!(
                     "{}: {}",
                     format_engine_error_kind(error.kind),
@@ -974,8 +1018,8 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::RunCancelled { .. } => {
                 self.last_error = Some("run cancelled".to_string());
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.reset_collapse_state();
                     self.finish_thinking_block();
+                    self.commit_process_phase();
                     self.clear_live_status();
                     self.flush_markdown();
                     self.renderer.io.write_out("\n  [cancelled]\n");
@@ -983,7 +1027,6 @@ impl<'a> TurnRenderer<'a> {
                 }
             }
             AgentEvent::RunBudgetExceeded { reason, .. } => {
-                self.reset_collapse_state();
                 let msg = sanitize_terminal_text(&format!(
                     "budget exceeded: {}",
                     format_budget_reason(*reason)
@@ -991,6 +1034,7 @@ impl<'a> TurnRenderer<'a> {
                 self.last_error = Some(msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
                     self.finish_thinking_block();
+                    self.commit_process_phase();
                     self.clear_live_status();
                     self.flush_markdown();
                     self.renderer
