@@ -18,9 +18,11 @@
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
 
 mod bg;
+mod cleanup;
 pub(crate) mod diagnostics;
 mod platform;
 pub(crate) mod sandbox_seam;
+pub(crate) mod timing;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
@@ -36,9 +38,9 @@ use elfin_ir::{
 };
 use platform::{
     build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
-    format_shell_output, normalize_shell_command_and_argv, read_bounded_file, read_delta_chunk,
-    resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes, validate_shell_invocation,
-    ShellInvocation, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
+    format_shell_output, normalize_shell_command_and_argv, read_delta_chunk, resolve_shell_cwd,
+    resolve_shell_program, temp_files_total_bytes, validate_shell_invocation, ShellInvocation,
+    TempOutputFiles, MAX_SHELL_STDIN_BYTES,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
@@ -353,7 +355,11 @@ pub(crate) async fn execute_shell_with_internal_env(
         },
         Failed(String),
     }
+    timing::deadline(deadline);
+    timing::mark("spawn_queued");
+    let trace = timing::current();
     let spawned = run_blocking_io(cancel.clone(), move |task_cancel| {
+        timing::stamp(trace.as_deref(), "spawn_worker");
         if task_cancel.is_cancelled() {
             return SpawnOutcome::Cancelled {
                 certainty: "not_executed",
@@ -417,6 +423,7 @@ pub(crate) async fn execute_shell_with_internal_env(
                 message: "shell command cancelled immediately after spawn".to_string(),
             };
         }
+        timing::stamp(trace.as_deref(), "spawned");
         // Return `guard` before `temp_files` so any future drop terminates the child before unlinking.
         SpawnOutcome::Spawned(guard, temp_files, cwd_rel)
     })
@@ -566,6 +573,7 @@ pub(crate) async fn execute_shell_with_internal_env(
                 };
             }
             _ = tokio::time::sleep_until(deadline) => {
+                timing::mark("timeout_observed");
                 let (stdout, stderr, truncated) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
                 return ToolExecOutcome::Completed(
@@ -769,21 +777,15 @@ async fn stream_new_shell_deltas(
 
 async fn collect_outputs_offloaded(
     guard: Option<ManagedChild>,
-    temp_files: TempOutputFiles,
-    max_output_bytes: usize,
+    files: TempOutputFiles,
+    limit: usize,
     tail_only: bool,
 ) -> (String, String, bool) {
     // Cleanup & output reads MUST finish even when the tool's cancel token is already cancelled.
+    timing::mark("cleanup_queued");
+    let trace = timing::current();
     run_blocking_io(CancelToken::new(), move |_| {
-        if let Some(mut g) = guard {
-            g.terminate_and_reap();
-        }
-        let (stdout, out_cut) =
-            read_bounded_file(&temp_files.stdout_path, max_output_bytes, tail_only);
-        let (stderr, err_cut) =
-            read_bounded_file(&temp_files.stderr_path, max_output_bytes, tail_only);
-        drop(temp_files);
-        (stdout, stderr, out_cut || err_cut)
+        cleanup::collect(guard, files, limit, tail_only, trace.as_deref())
     })
     .await
     .unwrap_or_else(|_| (String::new(), String::new(), true))
