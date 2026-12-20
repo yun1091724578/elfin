@@ -471,7 +471,15 @@ impl ToolsService {
         let scope = hctx.resource_owner().zip(hctx.run_id.clone());
         let check_key = crate::checks::scope_key(&req.arguments);
         let args_for_diag = req.arguments.clone();
-        let mut outcome = handler.execute(hctx, req.arguments, cancel).await;
+        let timing = req.name == "shell"
+            && std::env::var_os("ELFIN_SHELL_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let run = timing.then(|| hctx.run_id.clone()).flatten();
+        let handler = handler.execute(hctx, req.arguments, cancel);
+        let mut outcome = if timing {
+            crate::shell::timing::observe(run.as_deref(), &req.tool_call_id, handler).await
+        } else {
+            handler.await
+        };
         if let ToolExecOutcome::Completed(out) = &mut outcome {
             if !one_shot_unconfined {
                 let shell_report = self.shell_sandbox_report();
