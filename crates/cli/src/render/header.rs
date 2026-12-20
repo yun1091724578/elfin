@@ -109,7 +109,7 @@ pub(super) fn render_banner(
             );
             let full = state.sandbox_status.enforcement == elfin_ir::SandboxEnforcementLevel::Full;
             if full
-                && display_width(&sandbox_badge) > available
+                && (display_width(&sandbox_badge) > available || crate::ui_text::chinese())
                 && state.sandbox_status.network_isolated
                 && state.sandbox_status.gaps.is_empty()
                 && state.sandbox_proxy_summary.is_none()

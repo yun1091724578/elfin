@@ -193,6 +193,8 @@ impl CliService {
                 self.io.write_out(crate::ui_text::quick_help());
                 self.io.flush();
             }
+            SlashCommand::Diff(index) => state.renderer.show_review(index),
+            SlashCommand::Undo => state.renderer.draft_undo(),
             SlashCommand::Stats => {
                 state.renderer.render_stats(&state.header);
             }
@@ -236,7 +238,11 @@ impl CliService {
                     .await
                 {
                     Ok(list) if !list.session_ids.contains(&id) && id != state.session_id => {
-                        let notice = format!("new session -> `{id}` (fresh context)");
+                        let notice = crate::ui_text::tr(
+                            &format!("new session -> `{id}` (fresh context)"),
+                            "已新建会话，输入 /stats 查看会话 ID。",
+                        )
+                        .to_owned();
                         self.transition_session_view(state, id, &notice, false)
                             .await;
                     }
@@ -555,13 +561,21 @@ impl CliService {
                     state.renderer.render_error(&err);
                     return;
                 }
-                let notice = format!("resumed session -> `{target_id}`");
+                let notice = crate::ui_text::tr(
+                    &format!("resumed session -> `{target_id}`"),
+                    "已恢复会话，输入 /stats 查看会话 ID。",
+                )
+                .to_owned();
                 self.transition_session_view(state, target_id, &notice, true)
                     .await;
             }
             super::quick_actions::SessionPickOutcome::NewFresh => {
                 let id = crate::session_ux::generate_fresh_session_id();
-                let notice = format!("new session -> `{id}` (fresh context)");
+                let notice = crate::ui_text::tr(
+                    &format!("new session -> `{id}` (fresh context)"),
+                    "已新建会话，输入 /stats 查看会话 ID。",
+                )
+                .to_owned();
                 self.transition_session_view(state, id, &notice, false)
                     .await;
             }

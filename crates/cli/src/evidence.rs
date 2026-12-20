@@ -45,6 +45,19 @@ impl RunEvidence {
     }
 
     pub(crate) fn summary(&self) -> Option<String> {
+        self.notes(false)
+    }
+    pub(crate) fn localized_summary(&self) -> Option<String> {
+        self.notes(true)
+    }
+    fn notes(&self, localized: bool) -> Option<String> {
+        let label = |en: &'static str, zh: &'static str| {
+            if localized {
+                crate::ui_text::tr(en, zh)
+            } else {
+                en
+            }
+        };
         if !self.edited
             && !self.commit_expected
             && !self.pending
@@ -59,37 +72,70 @@ impl RunEvidence {
         }
         let mut notes = Vec::new();
         if self.pending || matches!(self.last, Some(C::Partial | C::Pending)) {
-            notes.push("unresolved or pending checks");
+            notes.push(label("unresolved or pending checks", "仍有检查待完成"));
         } else {
             notes.push(match self.last {
-                Some(C::Reported) => "tests reported for the observed scope only",
-                Some(C::Failed) => "last execution failed",
-                Some(C::Empty) => "no tests observed",
-                _ => "no current direct test evidence",
+                Some(C::Reported) => label(
+                    "tests reported for the observed scope only",
+                    "已观察到测试通过，仅限当次范围",
+                ),
+                Some(C::Failed) => label("last execution failed", "上次执行失败"),
+                Some(C::Empty) => label("no tests observed", "未发现测试"),
+                _ => label(
+                    "no current direct test evidence",
+                    "未确认当前版本的测试结果",
+                ),
             });
         }
         if self.regression_detected {
-            notes.push("baseline contract regression observed");
+            notes.push(label(
+                "baseline contract regression observed",
+                "原有检查出现回归",
+            ));
         } else if self.discriminating_current {
-            notes.push("discriminating baseline comparison passed");
+            notes.push(label(
+                "discriminating baseline comparison passed",
+                "基线对比通过",
+            ));
         }
         if self.checks_changed {
             if self.contract_preserved_current {
-                notes.push("verification files changed (baseline contract compared)");
+                notes.push(label(
+                    "verification files changed (baseline contract compared)",
+                    "验证文件有修改，已比对基线",
+                ));
             } else {
-                notes.push("verification files changed without baseline comparison");
+                notes.push(label(
+                    "verification files changed without baseline comparison",
+                    "验证文件有修改，未比对基线",
+                ));
             }
         }
         if self.commit_expected {
             notes.push(match &self.snapshot {
-                None => "final Git state unconfirmed",
-                Some(d) if !d.head_changed => "requested commit not observed",
-                Some(d) if !d.clean => "changes remain outside HEAD",
-                Some(d) if d.branch.is_none() => "detached HEAD",
-                Some(_) => "HEAD moved, attached branch, observed tree clean",
+                None => label("final Git state unconfirmed", "未确认最终 Git 状态"),
+                Some(d) if !d.head_changed => {
+                    label("requested commit not observed", "未观察到要求的提交")
+                }
+                Some(d) if !d.clean => label("changes remain outside HEAD", "仍有未提交改动"),
+                Some(d) if d.branch.is_none() => label("detached HEAD", "HEAD 已分离"),
+                Some(_) => label(
+                    "HEAD moved, attached branch, observed tree clean",
+                    "HEAD 已更新，分支工作区干净",
+                ),
             });
         }
-        Some(format!("evidence | {}", notes.join(" | ")))
+        let label_text = label("evidence | ", "验证  ");
+        let mut text = format!("{label_text}{}", notes.join(label(" | ", " · ")));
+        if localized
+            && crate::editor::display_width(&text)
+                > crossterm::terminal::size()
+                    .map_or(80, |(w, _)| usize::from(w))
+                    .saturating_sub(3)
+        {
+            text = format!("{label_text}{}", notes.join("\n    · "));
+        }
+        Some(text)
     }
 }
 

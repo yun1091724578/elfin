@@ -93,6 +93,71 @@ pub struct SessionMenuEntry {
     pub label: String,
 }
 
+/// Display-only metadata. A picker returns an index, never a reconstructed session id.
+#[derive(Clone, Debug)]
+pub struct SessionChoice {
+    pub id: String,
+    pub title: String,
+    pub meta: String,
+    pub current: bool,
+    pub fallback: String,
+}
+
+/// The service owns loading history. The terminal receives just one selected recap.
+#[derive(Debug)]
+pub struct SessionBrowser {
+    pub items: std::sync::Arc<[SessionChoice]>,
+    pub preview: Option<(usize, String, String)>,
+}
+
+#[derive(Debug)]
+pub enum SessionSelection {
+    Open(usize),
+    Preview { index: usize, query: String },
+}
+
+pub(crate) fn choices(
+    list: &SessionListResponse,
+    entries: &[SessionMenuEntry],
+    current: &str,
+    now: u64,
+) -> Vec<SessionChoice> {
+    use crate::ui_text::tr;
+    let safe = |text: &str| clean_single_line(&elfin_ir::redact_secrets_in_text(text), 256);
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let summary = list.summaries.get(i).filter(|s| s.session_id == e.id);
+            let title = summary
+                .map(|s| safe(&s.preview))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| safe(&e.id));
+            let meta = summary
+                .map(|s| {
+                    let age = format_relative_age(s.updated_at_ms, now);
+                    let age = tr(
+                        &age,
+                        &age.replace("just now", "刚刚")
+                            .replace("m ago", " 分钟前")
+                            .replace("h ago", " 小时前")
+                            .replace("d ago", " 天前"),
+                    )
+                    .to_owned();
+                    format!("{} {}  {age}", s.message_count, tr("msgs", "条消息"))
+                })
+                .unwrap_or_default();
+            SessionChoice {
+                id: safe(&e.id),
+                title,
+                meta,
+                current: e.id == current,
+                fallback: safe(&e.label),
+            }
+        })
+        .collect()
+}
+
 fn clean_single_line(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
@@ -242,12 +307,16 @@ pub fn format_recent_session_recap(messages: &[Message], max_exchanges: usize) -
     }
     items.reverse();
     let mut lines = Vec::with_capacity(items.len() + 1);
-    lines.push(format!(
-        "recent context ({} total messages):",
-        messages.len()
-    ));
+    let title = format!("recent context ({} total messages):", messages.len());
+    lines.push(
+        crate::ui_text::tr(&title, &format!("近期对话 · 共 {} 条消息", messages.len())).to_owned(),
+    );
     for (role, text) in items {
-        lines.push(format!("  {role}: {text}"));
+        let who = crate::ui_text::tr(role, if role == "you" { "你" } else { "Elfin" });
+        lines.push(format!(
+            "  {who}: {}",
+            elfin_ir::redact_secrets_in_text(&text)
+        ));
     }
     Some(lines.join("\n"))
 }

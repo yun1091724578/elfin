@@ -19,6 +19,11 @@ class DelayedReply(Stub):
         super().send_sse(chunks)
 
 
+def flat(value):
+    """Drop layout whitespace so phrases wrapped at 48 columns still match."""
+    return "".join(value.split())
+
+
 def probe(exe, width, language, root, server):
     from winpty import PtyProcess
     import pyte
@@ -32,12 +37,20 @@ def probe(exe, width, language, root, server):
            {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC"}}
     env.update(HOME=str(root), USERPROFILE=str(root), ELFIN_LANG=language,
                ELFIN_TRUST_PATH=str(trust), NO_PROXY="127.0.0.1")
-    args = [str(exe), "--settings", str(root / "settings.json"), "--no-web", "--no-session",
+    args = [str(exe), "--settings", str(root / "settings.json"), "--no-web",
+            "--session-dir", str(root / "sessions"),
             "--api-key", "local-probe", "--provider", "openai", "--api", "openai-completions",
             "--model", "mock-chat", "--base-url", f"http://127.0.0.1:{server.server_port}/v1"]
     server.ready = threading.Event()
     server.requests, server.watch = [], None
-    server.steps, server.read_count = [("read_file", {"path": "README.md"})], 1
+    # Request 1 reads the file, request 2 answers ok, request 3 edits it, request 4 answers ok.
+    server.steps = [
+        ("read_file", {"path": "README.md"}),
+        [],
+        ("edit_file", {"path": "README.md",
+                       "edits": [{"old_text": "Hello", "new_text": "Hello Elfin"}]}),
+    ]
+    server.read_count = len(server.steps)
     screen = pyte.Screen(width, 24)
     stream = pyte.Stream(screen)
     lock = threading.Lock()
@@ -57,16 +70,34 @@ def probe(exe, width, language, root, server):
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
 
-    def until(*terms, absent=(), prompt=False):
+    def screen_text():
+        with lock:
+            return "\n".join(screen.display)
+
+    def until(*terms, absent=(), prompt=False, squash=False):
+        shape = flat if squash else (lambda value: value)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            with lock:
-                text = "\n".join(screen.display)
-            if all(t in text for t in terms) and not any(t in text for t in absent):
-                if not prompt or any(line.strip()=="›" for line in text.splitlines()):
-                    return text
+            raw = screen_text()
+            text = shape(raw)
+            if all(shape(t) in text for t in terms) and not any(shape(t) in text for t in absent):
+                if not prompt or any(line.strip()=="›" for line in raw.splitlines()):
+                    return raw
             time.sleep(0.04)
-        raise AssertionError((terms, absent, text))
+        raise AssertionError((terms, absent, raw))
+
+    def edited(target):
+        """Poll the real file until the edit lands, so a stalled run fails on state."""
+        content, deadline = None, time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                content = (ws / "README.md").read_text(encoding="utf8")
+            except OSError:
+                content = None
+            if content == target:
+                return content
+            time.sleep(0.05)
+        raise AssertionError((target, content, screen_text()))
 
     try:
         zh = language == "zh"
@@ -122,6 +153,67 @@ def probe(exe, width, language, root, server):
         until("● standard", "full-bypass", "跳过常规审批" if zh else "No sandbox or normal review")
         p.write("\x1b")
         until("standard · auto", absent=("full-bypass",), prompt=True)
+        # The stub now edits README.md, then answers ok.
+        ask = "把 Hello 改成 Hello Elfin" if zh else "make Hello say Hello Elfin"
+        p.write(ask)
+        until("› " + ask)
+        time.sleep(0.12)
+        p.write("\r")
+        assert edited("Hello Elfin") == "Hello Elfin"
+        until("Elfin › ok", "/diff", "次工具调用" if zh else "1 tool call",
+              absent=("等待模型回复" if zh else "waiting for model",), prompt=width != 120)
+        assert len(server.requests) == 4, len(server.requests)
+        p.write("/diff")
+        until("› /diff")
+        time.sleep(0.12)
+        p.write("\r")
+        until("工具预览" if zh else "tool previews", "README.md", "+Hello Elfin", squash=True)
+        p.write("/undo")
+        until("› /undo")
+        time.sleep(0.12)
+        p.write("\r")
+        undo = "只撤销" if zh else "Undo only"
+        draft = until(undo, squash=True)
+        # The undo text is a draft behind the prompt, not a submitted turn.
+        assert "›" + flat(undo) in flat(draft), draft
+        assert len(server.requests) == 4, len(server.requests)
+        p.write("\x03")
+        until("›", absent=(undo,), squash=True, prompt=True)
+        time.sleep(0.25)
+        assert (ws / "README.md").read_text(encoding="utf8") == "Hello Elfin"
+        assert len(server.requests) == 4, len(server.requests)
+        # The picker searches the session index. Preview and empty results are read-only.
+        def command(name):
+            p.write(name)
+            until("› " + name)
+            time.sleep(.12)
+            p.write("\r")
+
+        command("/new")
+        until("已新建会话" if zh else "new session", prompt=True)
+        p.write("Second task")
+        until("› Second task")
+        time.sleep(.12)
+        p.write("\r")
+        until("Elfin › ok", "/stats", prompt=True)
+        command("/resume")
+        until("Tab", "Ctrl+U", "Second task")
+        p.write("zz_no_results")
+        until("没有匹配项" if zh else "No matches")
+        p.write("\r")
+        time.sleep(.12)
+        until("Ctrl+U", "zz_no_results")
+        p.write("\x15")
+        until("Second task")
+        p.write("README")
+        until("1 / 1", absent=("Second task",))
+        p.write("\t")
+        until("近期对话" if zh else "recent context", "Hello Elfin", squash=True)
+        p.write("\r")
+        until("已恢复会话" if zh else "resumed session", "Hello Elfin", squash=True, prompt=True)
+        command("/diff")
+        until("没有已确认" if zh else "No confirmed", absent=("+Hello Elfin",))
+        assert len(server.requests) == 5, len(server.requests)
         print("PASS", language, width, "columns", flush=True)
     finally:
         server.ready.set()

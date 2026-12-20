@@ -81,6 +81,25 @@ pub trait TerminalIo: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    fn select_session(
+        &self,
+        browser: crate::session_ux::SessionBrowser,
+        cancel: CancelToken,
+    ) -> BoxFuture<Result<Option<crate::session_ux::SessionSelection>, String>> {
+        let mut labels: Vec<_> = browser.items.iter().map(|e| e.fallback.clone()).collect();
+        labels.push("+ Start new session".into());
+        let selection = self.select_menu(
+            "Sessions (newest first, ↑/↓ + Enter, Esc to cancel)",
+            &labels,
+            cancel,
+        );
+        Box::pin(async move {
+            selection
+                .await
+                .map(|opt| opt.map(crate::session_ux::SessionSelection::Open))
+        })
+    }
+
     fn inspect_folds(
         &self,
         _title: &str,
@@ -342,6 +361,32 @@ impl TerminalIo for StdTerminalIo {
                     | BlockingError::CancelledInFlight(msg),
                 ) => Err(msg),
                 Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn select_session(
+        &self,
+        browser: crate::session_ux::SessionBrowser,
+        cancel: CancelToken,
+    ) -> BoxFuture<Result<Option<crate::session_ux::SessionSelection>, String>> {
+        if !self.is_tty() {
+            return Box::pin(async { Ok(None) });
+        }
+        let stdin_lock = Arc::clone(&self.stdin_lock);
+        Box::pin(async move {
+            match run_blocking_io(cancel, move |token| {
+                let _stdin_guard = stdin_lock.lock();
+                crate::editor::choose_session(&browser, token)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg)
+                    | BlockingError::Failed(msg),
+                ) => Err(msg),
             }
         })
     }

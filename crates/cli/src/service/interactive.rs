@@ -239,10 +239,16 @@ impl CliService {
         let runtime_api_key = self.runtime_api_key.clone();
         renderer.render_banner(&header);
         if self.config.continue_latest && session_id != self.config.session_id {
-            renderer.render_info(&format!("continued latest session -> `{session_id}`"));
+            renderer.render_info(crate::ui_text::tr(
+                &format!("continued latest session -> `{session_id}`"),
+                "已继续上次会话。",
+            ));
             self.render_session_recap(&session_id, &renderer).await;
         } else if picked_existing {
-            renderer.render_info(&format!("resumed session -> `{session_id}`"));
+            renderer.render_info(crate::ui_text::tr(
+                &format!("resumed session -> `{session_id}`"),
+                "已恢复会话。",
+            ));
             self.render_session_recap(&session_id, &renderer).await;
         }
         if self.provider_client.is_some()
@@ -316,9 +322,12 @@ impl CliService {
                 .await;
             }
             Ok(SessionResumeState::Settled { message_count }) => {
-                state.renderer.render_info(&format!(
-                    "resumed session `{}` ({message_count} messages; ready for next turn)",
-                    state.session_id
+                state.renderer.render_info(crate::ui_text::tr(
+                    &format!(
+                        "resumed session `{}` ({message_count} messages; ready for next turn)",
+                        state.session_id
+                    ),
+                    &format!("已恢复会话，共 {message_count} 条消息。"),
                 ));
                 if !self.config.resume_picker {
                     self.render_session_recap(&state.session_id, &state.renderer)
@@ -379,13 +388,26 @@ impl CliService {
             .header
             .permission_mode
             .map_or("unknown", |mode| mode.label());
-        let mode_hint = format!(
+        let mut mode_hint = format!(
             "{access_label} · {perm}   {}",
             crate::ui_text::tr(
                 "/ cmds  @ files  Ctrl+N newline",
                 "/命令  @文件  Ctrl+N 换行"
             )
         );
+        let width = crossterm::terminal::size()
+            .map_or(80, |(w, _)| usize::from(w))
+            .saturating_sub(3);
+        for hint in [
+            crate::ui_text::tr("   /diff", "   /diff 变更"),
+            crate::ui_text::tr("   Ctrl+O details", "   Ctrl+O 详情"),
+        ] {
+            if crate::editor::display_width(&mode_hint) + crate::editor::display_width(hint) > width
+            {
+                break;
+            }
+            mode_hint.push_str(hint);
+        }
         let (prompt_res, prompt_interrupted) = run_cancellable_by_sigint(
             &state.interactive_cancel,
             &mut state.sigint_rx,

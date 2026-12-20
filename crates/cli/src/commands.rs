@@ -32,6 +32,8 @@ pub enum SlashCommand {
     Help,
     HelpAll,
     Stats,
+    Diff(Option<usize>),
+    Undo,
     Exit,
     New(Option<String>),
     Sessions,
@@ -78,6 +80,8 @@ slash_commands! {
     ("/permissions", "/permissions [tier|mode|save|rules|clear]", "Review access and approval rules"),
     ("/resume", "/resume [id]", "Continue a saved session"),
     ("/new", "/new [name]", "Start a fresh session"),
+    ("/diff", "/diff [number]", "Inspect file changes from the last task"),
+    ("/undo", "/undo", "Draft a request to undo the last task"),
     ("/settings", "/settings", "Interactive settings menu"),
     ("/settings show", "/settings show", "Print current settings"),
     ("/settings profile", "/settings profile [name]", "Manage or switch saved model profiles"),
@@ -130,6 +134,18 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if !trimmed.starts_with('/') {
         return None;
+    }
+    if trimmed == "/diff" {
+        return Some(SlashCommand::Diff(None));
+    }
+    if let Some(index) = trimmed.strip_prefix("/diff ") {
+        return Some(match index.trim().parse::<usize>() {
+            Ok(i) if i > 0 => SlashCommand::Diff(Some(i)),
+            _ => SlashCommand::Unknown(trimmed.to_owned()),
+        });
+    }
+    if trimmed == "/undo" {
+        return Some(SlashCommand::Undo);
     }
     if trimmed == "/stats" {
         return Some(SlashCommand::Stats);

@@ -1,5 +1,7 @@
 //! Per-run display state. Only the tools service owns and queries child processes.
+use crate::editor::display_width;
 use crate::tool_display::clamp_banner_line;
+use crate::ui_text::tr;
 use elfin_engine::{AgentEvent, AssistantMessageEvent};
 use elfin_ir::{ContentBlock, ToolResultDetails};
 use std::collections::HashMap;
@@ -8,6 +10,14 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Progress {
     active: Vec<ActiveCall>,
+    thinking: bool,
+    thinking_chars: usize,
+    last_delta: Option<Instant>,
+    composing: bool,
+    completed: usize,
+    failed: usize,
+    turn: u32,
+    recent: Option<String>,
     pending_ids: HashMap<String, String>,
     processes: HashMap<String, ProcessReport>,
     waiting_for_model: Option<Instant>,
@@ -50,20 +60,39 @@ impl Progress {
 
     pub(super) fn observe(&mut self, event: &AgentEvent, now: Instant) {
         match event {
-            AgentEvent::TurnStarted { .. } => {
+            AgentEvent::TurnStarted { turn } => {
+                self.turn = *turn;
+                self.thinking_chars = 0;
+                self.last_delta = None;
+                self.thinking = false;
+                self.composing = false;
                 self.waiting_for_model = Some(now);
                 self.pending_ids.clear();
             }
             AgentEvent::ModelEvent { event, .. } => match event {
+                AssistantMessageEvent::ToolCallStart { .. }
+                | AssistantMessageEvent::ToolCallDelta { .. } => {
+                    self.composing = true;
+                    self.last_delta = Some(now);
+                    self.thinking = false;
+                    self.waiting_for_model = None;
+                }
                 AssistantMessageEvent::ToolCallEnd {
                     id,
                     name,
                     arguments,
                     ..
                 } => {
+                    self.thinking = false;
+                    self.composing = true;
                     self.remember_proc(id, name, arguments);
                 }
                 AssistantMessageEvent::Done { message, .. } => {
+                    self.thinking = false;
+                    self.composing = message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
                     self.waiting_for_model = None;
                     // Some providers only deliver tool arguments in the final message.
                     for block in &message.content {
@@ -78,8 +107,16 @@ impl Progress {
                         }
                     }
                 }
-                AssistantMessageEvent::TextDelta { .. }
-                | AssistantMessageEvent::ThinkingDelta { .. } => {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => {
+                    self.thinking_chars = self.thinking_chars.saturating_add(delta.chars().count());
+                    self.last_delta = Some(now);
+                    self.thinking = true;
+                    self.composing = false;
+                    self.waiting_for_model = None;
+                }
+                AssistantMessageEvent::TextDelta { .. } => {
+                    self.thinking = false;
+                    self.composing = false;
                     self.waiting_for_model = None;
                 }
                 _ => {}
@@ -88,6 +125,8 @@ impl Progress {
                 tool_call_id, name, ..
             } => {
                 self.waiting_for_model = None;
+                self.composing = false;
+                self.thinking = false;
                 self.active.push(ActiveCall {
                     id: tool_call_id.clone(),
                     name: clamp_banner_line(crate::tool_display::sanitize_line(name).trim(), 40),
@@ -112,6 +151,27 @@ impl Progress {
             AgentEvent::ToolCallFinished {
                 result, metadata, ..
             } => {
+                self.completed = self.completed.saturating_add(1);
+                let action = crate::ui_text::action(&result.tool_name);
+                self.recent = if matches!(
+                    result.tool_name.as_str(),
+                    "read_file"
+                        | "list_dir"
+                        | "search_files"
+                        | "write_file"
+                        | "edit_file"
+                        | "shell"
+                        | "apply_patch"
+                        | "delete_file"
+                ) {
+                    Some(format!(
+                        "{} {action}",
+                        if result.is_error { "×" } else { "✓" }
+                    ))
+                } else {
+                    None
+                };
+                self.failed += usize::from(result.is_error);
                 self.active.retain(|c| c.id != result.tool_call_id);
                 self.pending_ids.remove(&result.tool_call_id);
                 if !matches!(
@@ -148,13 +208,114 @@ impl Progress {
                     }
                 }
             }
-            AgentEvent::TurnWithdrawn { .. }
-            | AgentEvent::RunCompleted { .. }
+            AgentEvent::TurnWithdrawn { .. } => {
+                self.thinking = false;
+                self.composing = false;
+                self.waiting_for_model = None;
+                self.pending_ids.clear();
+                self.active.clear();
+            }
+            AgentEvent::RunCompleted { .. }
             | AgentEvent::RunFailed { .. }
             | AgentEvent::RunCancelled { .. }
             | AgentEvent::RunBudgetExceeded { .. } => *self = Self::default(),
             _ => {}
         }
+    }
+
+    // Reserve controls first. A long tool name must never push Esc off screen.
+    pub(super) fn dashboard(&self, now: Instant, started: Instant, width: usize) -> Option<String> {
+        let elapsed = now.saturating_duration_since(started);
+        let seconds = elapsed.as_secs();
+        let total = if seconds < 60 {
+            format!("{seconds}s")
+        } else {
+            format!("{}m{:02}s", seconds / 60, seconds % 60)
+        };
+        let phase = if let Some(call) = self.active.first() {
+            let mut name = crate::ui_text::action(&call.name).to_owned();
+            if let Some(id) = &call.proc_id {
+                name.push_str(&format!(" {id}"));
+            }
+            if self.active.len() > 1 {
+                name.push_str(&format!(" +{}", self.active.len() - 1));
+            }
+            let age = now.saturating_duration_since(call.started).as_secs();
+            let report = call.proc_id.as_ref().and_then(|id| self.processes.get(id));
+            if let Some(out) = call.output.or_else(|| report.and_then(|r| r.output)) {
+                let since = now.saturating_duration_since(out.received).as_secs();
+                name.push_str(&format!(
+                    " · {} B · {since}s {}",
+                    out.bytes,
+                    tr("ago", "前")
+                ));
+            } else if age >= 3 {
+                name.push_str(&format!(" {age}s · {}", tr("waiting", "等待结果")));
+            }
+            name
+        } else if self.composing {
+            tr("preparing tool", "准备调用工具").into()
+        } else if self.thinking {
+            tr("thinking", "思考中").into()
+        } else {
+            self.waiting_for_model?;
+            tr("waiting for model", "等待模型回复").to_owned()
+        };
+        let quiet = self
+            .last_delta
+            .map_or(0, |t| now.saturating_duration_since(t).as_secs());
+        let phase = if self.active.is_empty() && (self.thinking || self.composing) && quiet >= 8 {
+            format!("{phase} · {quiet}s {}", tr("without data", "未收到数据"))
+        } else if self.thinking && self.thinking_chars > 0 && seconds >= 5 {
+            format!("{phase} {} {}", self.thinking_chars, tr("chars", "字"))
+        } else {
+            phase
+        };
+        let marker = ["◐", "◓", "◑", "◒"][(elapsed.as_millis() / 250 % 4) as usize];
+        let prefix = format!("  {marker} {total}  ");
+        let mut hints = tr("Esc stop", "Esc 停止").to_owned();
+        let room =
+            |suffix: &str| width.saturating_sub(display_width(&prefix) + display_width(suffix) + 3);
+        if room(&hints) < display_width(&phase) && width < 36 {
+            hints = "Esc".into();
+        }
+        let mut tail = String::new();
+        let counts = if self.failed > 0 {
+            format!("{}  ×{}", self.completed, self.failed)
+        } else {
+            self.completed.to_string()
+        };
+        let fits = |tail: &str, extra: &str| {
+            display_width(&phase) + display_width(tail) + display_width(extra) <= room(&hints)
+        };
+        let done = format!("  ·  {} {counts}", tr("tools", "已执行"));
+        if self.completed > 0 && fits(&tail, &done) {
+            tail.push_str(&done);
+        }
+        let steer = format!("   Ctrl+S {}", tr("steer", "补充"));
+        let allow_steer = fits(&tail, &steer);
+        let reserved = if allow_steer { steer.as_str() } else { "" };
+        let turn = format!("{} {}", tr("turn", "轮次"), self.turn);
+        for detail in [
+            self.recent.as_deref().filter(|_| self.active.is_empty()),
+            Some(&turn),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let extra = format!("  ·  {detail}");
+            if fits(&tail, &format!("{extra}{reserved}")) {
+                tail.push_str(&extra);
+            }
+        }
+        if allow_steer {
+            hints = format!("{}   {hints}", steer.trim_start());
+        }
+        let phase = clamp_banner_line(&phase, room(&hints).saturating_sub(display_width(&tail)));
+        Some(clamp_banner_line(
+            &format!("{prefix}{phase}{tail}   {hints}"),
+            width,
+        ))
     }
 
     pub(super) fn line(&self, now: Instant, plain: bool) -> Option<String> {
@@ -218,6 +379,47 @@ mod tests {
         progress.observe(&AgentEvent::TurnStarted { turn: 1 }, now);
         assert!(progress.line(now, false).unwrap().contains("0s"));
         assert!(progress.line(now, true).is_none());
+    }
+
+    #[test]
+    fn dashboard_tracks_real_time_across_turns_and_keeps_controls_on_screen() {
+        let mut state = Progress::default();
+        let base = Instant::now();
+        state.observe(&AgentEvent::TurnStarted { turn: 1 }, base);
+        state.observe(&start("a", "shell"), base);
+        state.observe(&finish("a", "shell", None), base);
+        let now = base + Duration::from_secs(71);
+        state.observe(&AgentEvent::TurnStarted { turn: 2 }, now);
+        let wide = state.dashboard(now, base, 100).unwrap();
+        assert!(
+            wide.contains("1m11s")
+                && wide.contains("tools 1")
+                && wide.contains("turn 2")
+                && wide.contains("Ctrl+S"),
+            "{wide}"
+        );
+        state.observe(&start("b", &"很长".repeat(60)), now);
+        for width in [24, 36, 47, 79, 120] {
+            let line = state.dashboard(now, base, width).unwrap();
+            assert!(
+                display_width(&line) <= width && line.contains("Esc"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_stream_is_distinguished_from_active_reasoning() {
+        let now = Instant::now();
+        let mut p = Progress::default();
+        p.observe(&AgentEvent::TurnStarted { turn: 1 }, now);
+        p.thinking = true;
+        p.thinking_chars = 128;
+        p.last_delta = Some(now);
+        let live = p.dashboard(now + Duration::from_secs(6), now, 80).unwrap();
+        assert!(live.contains("128 chars") && !live.contains("without data"));
+        let idle = p.dashboard(now + Duration::from_secs(9), now, 80).unwrap();
+        assert!(idle.contains("9s without data") && idle.contains("Esc"));
     }
 
     fn start(id: &str, name: &str) -> AgentEvent {

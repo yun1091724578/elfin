@@ -240,26 +240,55 @@ impl CliService {
             elfin_ir::now_ms(),
         );
         if entries.is_empty() {
-            return Err("no saved sessions found".to_string());
+            return Err(
+                crate::ui_text::tr("no saved sessions found", "还没有已保存的会话。").to_string(),
+            );
         }
-        let mut labels: Vec<String> = entries.iter().map(|e| e.label.clone()).collect();
-        labels.push("+ Start new session".to_string());
-        let selected = self
-            .io
-            .select_menu(
-                "Sessions (newest first, ↑/↓ + Enter, Esc to cancel)",
-                &labels,
-                self.lifecycle_cancel.clone(),
-            )
-            .await?;
-
-        Ok(match selected {
-            Some(idx) if idx < entries.len() => {
-                SessionPickOutcome::Existing(entries[idx].id.clone())
+        let choices =
+            crate::session_ux::choices(&resp, &entries, current_session, elfin_ir::now_ms());
+        use crate::session_ux::{SessionBrowser, SessionSelection};
+        let items: Arc<[crate::session_ux::SessionChoice]> = choices.into();
+        let mut preview = None;
+        loop {
+            let browser = SessionBrowser {
+                items: Arc::clone(&items),
+                preview,
+            };
+            match self
+                .io
+                .select_session(browser, self.lifecycle_cancel.clone())
+                .await?
+            {
+                Some(SessionSelection::Open(idx)) if idx == entries.len() => {
+                    return Ok(SessionPickOutcome::NewFresh)
+                }
+                Some(SessionSelection::Open(idx)) if idx < entries.len() => {
+                    return Ok(SessionPickOutcome::Existing(entries[idx].id.clone()))
+                }
+                Some(SessionSelection::Preview { index, query }) if index < entries.len() => {
+                    let snap = self
+                        .engine
+                        .get_session_with(
+                            elfin_ir::SessionRequest {
+                                session_id: entries[index].id.clone(),
+                            },
+                            self.engine_call_opts(),
+                        )
+                        .await;
+                    let text = match snap {
+                        Ok(session) => {
+                            crate::session_ux::format_recent_session_recap(&session.messages, 2)
+                                .unwrap_or_else(|| {
+                                    crate::ui_text::tr("No recent conversation", "暂无对话").into()
+                                })
+                        }
+                        Err(_) => crate::ui_text::tr("Preview unavailable", "无法加载预览").into(),
+                    };
+                    preview = Some((index, query, text));
+                }
+                _ => return Ok(SessionPickOutcome::Cancelled),
             }
-            Some(_) => SessionPickOutcome::NewFresh,
-            None => SessionPickOutcome::Cancelled,
-        })
+        }
     }
 
     /// Print a concise recap of the last 2 exchanges in `session_id` after switching/resuming.

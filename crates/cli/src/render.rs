@@ -13,6 +13,7 @@ use std::time::Instant;
 
 mod header;
 mod progress;
+mod review;
 pub use crate::help::render_logo;
 
 pub(crate) fn incomplete_reason(result: &elfin_ir::RunResult) -> Option<String> {
@@ -56,6 +57,7 @@ pub struct Renderer {
     sandbox_status: corin::core::sync::Mutex<Option<elfin_ir::SandboxStatusReport>>,
     sandbox_proxy_summary: Option<String>,
     folds: FoldStore,
+    last_review: corin::core::sync::Mutex<review::Review>,
     last_metrics: corin::core::sync::Mutex<Option<String>>,
     access_gate: Option<Arc<crate::access::AccessGate>>,
 }
@@ -77,6 +79,7 @@ impl Renderer {
             sandbox_status: Default::default(),
             sandbox_proxy_summary: None,
             folds: FoldStore::new(),
+            last_review: Default::default(),
             last_metrics: Default::default(),
             access_gate: None,
         }
@@ -174,6 +177,7 @@ impl Renderer {
 
     pub(crate) fn reset_session_display(&self) {
         self.folds.clear();
+        *self.last_review.lock() = Default::default();
         *self.last_metrics.lock() = None;
     }
 
@@ -183,11 +187,36 @@ impl Renderer {
         }
         let id = sanitize_terminal_text(&state.session_id);
         let ws = sanitize_terminal_text(state.workspace.as_deref().unwrap_or("none"));
-        self.io.write_out(&format!(
-            "  session {id}\n  {ws}\n  {} turns · {} in · {} out · {} cached\n",
-            state.total_turns, state.total_in, state.total_out, state.total_cache_read
-        ));
+        if self.mode == ResolvedUiMode::Tui {
+            let title = tr("Session", "会话");
+            let place = tr("Folder", "目录");
+            let counts = format!(
+                "{} {}  ·  {} {}  ·  {} {}",
+                tr("Turns", "轮次"),
+                state.total_turns,
+                tr("In", "输入"),
+                state.total_in,
+                tr("Out", "输出"),
+                state.total_out
+            );
+            self.io
+                .write_out(&self.style("1;36", &format!("  {title}  {id}\n")));
+            self.io.write_out(&format!(
+                "  {place}  {ws}\n  {counts}\n  {} {}\n",
+                tr("Cached", "缓存"),
+                state.total_cache_read
+            ));
+        } else {
+            self.io.write_out(&format!(
+                "  session {id}\n  {ws}\n  {} turns · {} in · {} out · {} cached\n",
+                state.total_turns, state.total_in, state.total_out, state.total_cache_read
+            ));
+        }
         if let Some(metrics) = self.last_metrics.lock().clone() {
+            if self.mode == ResolvedUiMode::Tui {
+                self.io
+                    .write_out(&self.style("1;36", tr("  Last task\n", "  上次任务\n")));
+            }
             self.io.write_out(&metrics);
         }
         self.io.flush();
@@ -276,7 +305,48 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn show_review(&self, index: Option<usize>) {
+        if self.mode != ResolvedUiMode::Tui {
+            self.render_info("Use /diff in interactive TUI mode.");
+            return;
+        }
+        let view = self
+            .last_review
+            .lock()
+            .display(index, &|code, text| self.style(code, text));
+        match view {
+            Ok(out) => {
+                self.io.write_out(&out);
+                self.io.flush();
+            }
+            Err(err) => self.render_error(err),
+        }
+    }
+
+    pub(crate) fn draft_undo(&self) {
+        if self.mode != ResolvedUiMode::Tui || !self.last_review.lock().has_edits() {
+            self.render_info(tr(
+                "No confirmed edits to undo in this view.",
+                "当前没有可撤销的已确认修改。",
+            ));
+            return;
+        }
+        // Do not interpolate untrusted path strings into instructions. Only the user
+        // can submit this draft through the regular engine and permission pipeline.
+        self.render_info(tr(
+            "Draft only. Review before sending. Ctrl+C clears it.",
+            "仅生成草稿，尚未修改文件。确认后按 Enter，Ctrl+C 清空。",
+        ));
+        self.io.set_prompt_prefill(Some(tr(
+            "Undo only your edits from the previous task. Check current files first. Preserve other changes. Stop and ask on conflicts or uncertainty. Do not reset the repository.",
+            "只撤销你上个任务所做的文件修改。先核对当前文件，保留其他改动。遇到冲突或不确定时停下询问，禁止重置仓库。"
+        ).into()));
+    }
     pub fn start_turn(&self) -> TurnRenderer<'_> {
+        if self.mode == ResolvedUiMode::Tui {
+            *self.last_metrics.lock() = None;
+            *self.last_review.lock() = Default::default();
+        }
         let md = (self.mode == ResolvedUiMode::Tui)
             .then(|| MarkdownStreamRenderer::new(self.color_enabled));
         TurnRenderer {
@@ -286,10 +356,11 @@ impl Renderer {
             stats: TurnStats::default(),
             evidence: Default::default(),
             current_thinking: String::new(),
-            current_thinking_chars: 0,
             last_thinking_status_at: None,
             in_thinking_inline: false,
             live_status_active: false,
+            exploration: Default::default(),
+            review: Default::default(),
             progress: Default::default(),
             printed_text: false,
             turn_saw_text_delta: false,
@@ -337,10 +408,11 @@ pub struct TurnRenderer<'a> {
     stats: TurnStats,
     pub(crate) evidence: crate::evidence::RunEvidence,
     current_thinking: String,
-    current_thinking_chars: usize,
     last_thinking_status_at: Option<Instant>,
     in_thinking_inline: bool,
     live_status_active: bool,
+    exploration: review::Exploration,
+    review: review::Review,
     progress: progress::Progress,
     printed_text: bool,
     turn_saw_text_delta: bool,
@@ -370,18 +442,20 @@ impl<'a> TurnRenderer<'a> {
             return;
         }
         let plain = self.renderer.mode != ResolvedUiMode::Tui;
-        let Some(line) = self.progress.line(now, plain) else {
-            return;
-        };
         if plain {
+            let Some(line) = self.progress.line(now, true) else {
+                return;
+            };
             io.write_err(&format!("[progress] {line}\n"));
             self.progress.last_print = Some(now);
         } else {
             let cols = crossterm::terminal::size().map_or(100, |(cols, _)| usize::from(cols));
-            let line = crate::tool_display::clamp_banner_line(
-                &format!("  … {line}   {}", tr("Esc stop", "Esc 停止")),
-                cols.saturating_sub(1),
-            );
+            let Some(line) = self
+                .progress
+                .dashboard(now, self.started, cols.saturating_sub(1))
+            else {
+                return;
+            };
             let styled = self.renderer.style("36", &line);
             io.write_out(&format!("\r\x1b[2K{styled}"));
             self.live_status_active = true;
@@ -402,7 +476,6 @@ impl<'a> TurnRenderer<'a> {
         }
         self.clear_live_status();
         let text = std::mem::take(&mut self.current_thinking);
-        self.current_thinking_chars = 0;
         self.last_thinking_status_at = None;
         if self.in_thinking_inline {
             self.renderer.io.write_out("\n");
@@ -415,6 +488,9 @@ impl<'a> TurnRenderer<'a> {
         }
         if !text.is_empty() {
             let item = self.renderer.folds.push_thinking(text);
+            if self.renderer.mode == ResolvedUiMode::Tui && !self.exploration.is_empty() {
+                return;
+            }
             if self.renderer.mode != ResolvedUiMode::Json {
                 let line = format_collapsed_line(&item, self.renderer.mode, |code, s| {
                     self.renderer.style(code, s)
@@ -456,7 +532,18 @@ impl<'a> TurnRenderer<'a> {
         }
     }
 
+    fn flush_exploration(&mut self) {
+        if let Some(line) = self.exploration.take_line() {
+            self.clear_live_status();
+            self.renderer
+                .io
+                .write_out(&self.renderer.style("90", &line));
+            self.renderer.io.flush();
+        }
+    }
+
     fn emit_text_chunk(&mut self, text: &str) {
+        self.flush_exploration();
         if self.renderer.mode == ResolvedUiMode::Json {
             return;
         }
@@ -516,9 +603,13 @@ impl<'a> TurnRenderer<'a> {
             }
         } else {
             self.progress.observe(&envelope.event, Instant::now());
+            if self.renderer.mode == ResolvedUiMode::Tui {
+                self.review.observe(&envelope.event);
+            }
         }
 
         if let Some(result) = envelope.terminal_result() {
+            self.flush_exploration();
             let total = self.started.elapsed();
             self.stats.ttft_ms = self.ttft.map(|d| d.as_millis() as u64).unwrap_or(0);
             self.stats.total_ms = total.as_millis() as u64;
@@ -563,7 +654,6 @@ impl<'a> TurnRenderer<'a> {
                 }
                 self.stats.thinking_deltas += 1;
                 self.current_thinking.push_str(delta);
-                self.current_thinking_chars += delta.chars().count();
                 if self.renderer.mode != ResolvedUiMode::Json {
                     if self.renderer.show_thinking {
                         self.clear_live_status();
@@ -581,20 +671,9 @@ impl<'a> TurnRenderer<'a> {
                     } else if self.renderer.mode == ResolvedUiMode::Tui {
                         let now = Instant::now();
                         if self.last_thinking_status_at.is_none_or(|t| {
-                            now.duration_since(t) >= std::time::Duration::from_millis(60)
+                            now.duration_since(t) >= std::time::Duration::from_millis(250)
                         }) {
-                            let chars = self.current_thinking_chars;
-                            let status = self.renderer.style(
-                                "2;3",
-                                &format!(
-                                    "  … {} · {chars}   {}",
-                                    tr("thinking", "思考中"),
-                                    tr("Esc stop", "Esc 停止")
-                                ),
-                            );
-                            self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
-                            self.renderer.io.flush();
-                            self.live_status_active = true;
+                            self.paint_progress(now);
                             self.last_thinking_status_at = Some(now);
                         }
                     }
@@ -632,11 +711,18 @@ impl<'a> TurnRenderer<'a> {
                 event: AssistantMessageEvent::ToolCallEnd { id, arguments, .. },
                 ..
             } => {
-                let preview = format_tool_arg_preview(arguments);
+                let preview = if self.renderer.mode == ResolvedUiMode::Tui {
+                    elfin_ir::redact_secrets_in_text(&format_tool_arg_preview(arguments))
+                } else {
+                    format_tool_arg_preview(arguments)
+                };
                 let pretty = format_pretty_args(arguments);
                 self.pending_tool_args.insert(id.clone(), (preview, pretty));
             }
-            AgentEvent::ToolCallStarted { .. } => {
+            AgentEvent::ToolCallStarted { name, .. } => {
+                if !review::is_exploration(name) {
+                    self.flush_exploration();
+                }
                 if self.progress_enabled() {
                     self.flush_output_before_block();
                     if self.renderer.mode == ResolvedUiMode::Tui {
@@ -650,6 +736,8 @@ impl<'a> TurnRenderer<'a> {
                 result, metadata, ..
             } => {
                 self.evidence.observe(result, metadata.as_ref());
+                let edited = self.renderer.mode == ResolvedUiMode::Tui
+                    && self.review.record(result, metadata.as_ref());
                 self.finish_thinking_block();
                 self.clear_live_status();
                 let (args_preview, args_pretty) = self
@@ -675,24 +763,30 @@ impl<'a> TurnRenderer<'a> {
                     result.is_error,
                     crate::fold::ToolCallDetails {
                         outcome_summary,
-                        diff_lines: diff_lines.clone(),
+                        diff_lines,
                     },
                 );
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
-                        self.renderer.style(code, text)
-                    });
-                    self.renderer.io.write_out(&msg);
                     if self.renderer.mode == ResolvedUiMode::Tui
                         && !result.is_error
-                        && !diff_lines.is_empty()
+                        && review::is_exploration(&result.tool_name)
                     {
-                        let preview = crate::tool_display::format_diff_preview(
+                        self.exploration.push(&result.tool_name, &args_preview);
+                        return;
+                    }
+                    self.flush_exploration();
+                    if !edited {
+                        self.renderer.io.write_out(&format_collapsed_line(
+                            &item,
                             self.renderer.mode,
-                            &diff_lines,
                             |code, text| self.renderer.style(code, text),
+                        ));
+                    } else {
+                        self.renderer.io.write_out(
+                            &self
+                                .review
+                                .inline(&|code, text| self.renderer.style(code, text)),
                         );
-                        self.renderer.io.write_out(&preview);
                     }
                     self.renderer.io.flush();
                 }
@@ -822,9 +916,14 @@ impl<'a> TurnRenderer<'a> {
                                 result.usage.input, result.usage.output, result.usage.cache_read, cache_hit
                             );
                             *self.renderer.last_metrics.lock() = Some(details);
+                            let secs = total.as_secs();
+                            let elapsed = if secs >= 60 {
+                                format!("{}m{:02}s", secs / 60, secs % 60)
+                            } else {
+                                format!("{:.1}s", total.as_secs_f64())
+                            };
                             let line = format!(
-                                "  {:.1}s  ·  {} {}  ·  /stats{cost_part}\n",
-                                total.as_secs_f64(),
+                                "  {elapsed}  ·  {} {}  ·  /stats\n",
                                 result.tool_calls,
                                 tr(
                                     if result.tool_calls == 1 {
@@ -864,7 +963,13 @@ impl<'a> TurnRenderer<'a> {
                     self.finish_thinking_block();
                     self.clear_live_status();
                     self.flush_markdown();
-                    self.renderer.io.write_out("\n  [cancelled]\n");
+                    self.renderer
+                        .io
+                        .write_out(if self.renderer.mode == ResolvedUiMode::Tui {
+                            tr("\n  [cancelled]\n", "\n  ■ 已停止\n")
+                        } else {
+                            "\n  [cancelled]\n"
+                        });
                     self.renderer.io.flush();
                 }
             }
@@ -886,12 +991,32 @@ impl<'a> TurnRenderer<'a> {
     }
 
     pub fn finish(mut self) -> (String, TurnStats, Option<String>) {
+        self.flush_exploration();
         if self.renderer.mode != ResolvedUiMode::Json {
             self.flush_output_before_block();
             self.renderer.io.flush();
         }
-        if let Some(summary) = self.evidence.summary() {
-            if self.renderer.mode == ResolvedUiMode::Json {
+        let summary = if self.renderer.mode == ResolvedUiMode::Tui {
+            self.evidence.localized_summary()
+        } else {
+            self.evidence.summary()
+        };
+        if self.renderer.mode == ResolvedUiMode::Tui {
+            if let Some(line) = self.review.finish(summary.clone()) {
+                self.renderer
+                    .io
+                    .write_out(&self.renderer.style("36", &line));
+                self.renderer.io.flush();
+            }
+            *self.renderer.last_review.lock() = self.review;
+        }
+        if let Some(summary) = summary {
+            if self.renderer.mode == ResolvedUiMode::Tui {
+                self.renderer
+                    .io
+                    .write_out(&self.renderer.style("90", &format!("  {summary}\n")));
+                self.renderer.io.flush();
+            } else if self.renderer.mode == ResolvedUiMode::Json {
                 self.renderer.io.write_err(&format!("[{summary}]\n"));
             } else {
                 self.renderer.render_info(&summary);
@@ -902,92 +1027,4 @@ impl<'a> TurnRenderer<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_width_counts_cjk_wide_chars_as_two_columns() {
-        assert_eq!(display_width("hello"), 5);
-        assert_eq!(display_width("E:\\code\\新架构\\elfin"), 20);
-    }
-
-    #[test]
-    fn cache_hit_display_distinguishes_unknown_and_zero_hits() {
-        assert_eq!(cache_hit_display(0, 0), "n/a");
-        assert_eq!(cache_hit_display(1, 0), "0.0%");
-        assert_eq!(cache_hit_display(34_505, 160_384), "82.3%");
-    }
-
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct CaptureIo(Mutex<String>);
-    impl TerminalIo for CaptureIo {
-        fn is_tty(&self) -> bool {
-            false
-        }
-        fn write_out(&self, text: &str) {
-            self.0.lock().expect("lock").push_str(text);
-        }
-        fn write_err(&self, _text: &str) {}
-        fn flush(&self) {}
-        fn read_line(
-            &self,
-            _cancel: corin::core::CancelToken,
-        ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
-            Box::pin(async { Ok(None) })
-        }
-    }
-
-    #[test]
-    fn cancelled_turn_keeps_usage_and_does_not_echo_queued_input() {
-        let mut result: elfin_ir::RunResult = serde_json::from_value(serde_json::json!({
-            "session_id":"s", "run_id":"r", "status":"cancelled",
-            "turns":2, "tool_calls":1, "usage":{"input":10,"output":4,"cache_read":7}
-        }))
-        .unwrap();
-        result
-            .unconsumed_steers
-            .push(vec![elfin_ir::UserContent::text("private")]);
-        let io = Arc::new(CaptureIo::default());
-        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
-        let mut turn = renderer.start_turn();
-        turn.on_event(&AgentEventEnvelope {
-            v: 1,
-            seq: 1,
-            ts_ms: 1,
-            session_id: "s".into(),
-            run_id: "r".into(),
-            event: AgentEvent::RunCancelled {
-                result,
-                partial: None,
-            },
-        });
-        let (_, stats, err) = turn.finish();
-        assert!(err.is_some());
-        assert_eq!(
-            (
-                stats.turns,
-                stats.input_tokens,
-                stats.output_tokens,
-                stats.cache_read_tokens
-            ),
-            (2, 10, 4, 7)
-        );
-        assert!(!io.0.lock().unwrap().contains("private"));
-    }
-
-    #[test]
-    fn queued_input_prevents_a_clean_cli_completion() {
-        let mut result: elfin_ir::RunResult = serde_json::from_value(serde_json::json!({
-            "session_id":"s", "run_id":"r", "status":"completed", "stop_reason":"stop",
-            "turns":1, "tool_calls":0, "usage":{}
-        }))
-        .unwrap();
-        assert!(incomplete_reason(&result).is_none());
-        result
-            .unconsumed_steers
-            .push(vec![elfin_ir::UserContent::text("pending")]);
-        assert!(incomplete_reason(&result).is_some());
-    }
-}
+mod tests;

@@ -257,13 +257,7 @@ where
                 ("32", "✓")
             };
             let clean = crate::tool_display::sanitize_line(name);
-            let label = match clean.as_str() {
-                "read_file" => crate::ui_text::tr("Read", "读取"),
-                "write_file" => crate::ui_text::tr("Write", "写入"),
-                "edit_file" => crate::ui_text::tr("Edit", "编辑"),
-                "list_dir" => crate::ui_text::tr("List", "列出"),
-                _ => &clean,
-            };
+            let label = crate::ui_text::action(&clean);
             let preview = crate::tool_display::sanitize_line(args_preview);
             let preview = preview.strip_prefix("path=").unwrap_or(&preview);
             let cols = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w));

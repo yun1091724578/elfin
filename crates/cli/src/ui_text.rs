@@ -36,11 +36,32 @@ pub(crate) fn initialize() {
     CHINESE.get_or_init(detect);
 }
 
+pub(crate) fn chinese() -> bool {
+    CHINESE.get().copied().unwrap_or(false)
+}
+
 pub(crate) fn tr<'a>(en: &'a str, zh: &'a str) -> &'a str {
-    if CHINESE.get().copied().unwrap_or(false) {
+    if chinese() {
         zh
     } else {
         en
+    }
+}
+
+pub(crate) fn action(name: &str) -> &str {
+    match name {
+        "read_file" => tr("Read", "读取"),
+        "write_file" => tr("Write", "写入"),
+        "edit_file" => tr("Edit", "编辑"),
+        "list_dir" => tr("List", "列出"),
+        "search_files" => tr("Search", "搜索"),
+        "apply_patch" => tr("Patch", "补丁"),
+        "delete_file" => tr("Delete", "删除"),
+        "shell" => tr("Shell", "命令"),
+        "proc_start" => tr("Start", "启动进程"),
+        "proc_poll" => tr("Check", "查询进程"),
+        "proc_kill" => tr("Stop", "停止进程"),
+        _ => name,
     }
 }
 
@@ -58,7 +79,7 @@ pub(crate) fn description<'a>(cmd: &str, fallback: &'a str) -> &'a str {
             "/settings model" => "设置默认模型",
             "/model" => "切换模型或配置",
             "/permissions" => "查看访问权限和审批规则",
-            "/resume" | "/sessions" | "/switch" => "继续已有会话",
+            "/resume" | "/sessions" | "/switch" => "搜索、预览或继续会话",
             "/new" => "开始新会话",
             "/copy" => "复制上次回答",
             "/expand" => "查看工具与推理详情",
@@ -72,6 +93,8 @@ pub(crate) fn description<'a>(cmd: &str, fallback: &'a str) -> &'a str {
             "/mode" => "切换界面模式",
             "/web" => "查看或调整联网工具",
             "/shell" => "切换工作区 Shell 工具",
+            "/diff" => "查看上次任务的文件变更",
+            "/undo" => "起草撤销请求，确认后发送",
             "/stats" => "查看本次会话和上轮统计",
             "/exit" => "退出 Elfin",
             _ => fallback,
@@ -92,6 +115,7 @@ pub(crate) fn quick_help() -> &'static str {
             "  ↑ ↓       Select    Tab   Insert\n",
             "  Enter     Send      Esc   Stop\n",
             "  Ctrl+N    New line  Ctrl+O   Details\n\n",
+            "  /diff     Inspect edits    /undo   Draft undo\n",
             "  /resume   /new   /stats   /exit   /help all\n\n",
         ),
         concat!(
@@ -104,6 +128,7 @@ pub(crate) fn quick_help() -> &'static str {
             "  / 命令   @ 文件   ↑↓ 选择   Tab 补全\n",
             "  Enter 发送        Ctrl+N 换行\n",
             "  Esc 停止          Ctrl+O 查看详情\n\n",
+            "  /diff 变更     /undo 起草撤销请求\n",
             "  /resume 继续   /new 新会话   /exit 退出\n",
             "  /stats 统计    /help all 完整命令表\n\n",
         ),
