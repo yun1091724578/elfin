@@ -312,7 +312,10 @@ async fn silent_background_poll_repaints_before_exit_and_preserves_the_final_ans
     let (live, after) = out
         .split_once(") exited(0)")
         .unwrap_or_else(|| panic!("{out:?}"));
-    assert!(live.contains("proc_1 running"), "{live:?}");
+    assert!(
+        live.contains(&format!("proc_1 (`{command}`) running")),
+        "{live:?}"
+    );
     assert!(
         live.matches("Check proc_1").count() >= 3 || live.matches("查询进程 proc_1").count() >= 3,
         "{live:?}"

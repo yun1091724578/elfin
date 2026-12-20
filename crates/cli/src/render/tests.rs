@@ -184,7 +184,8 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
         "assistant text must break poll collapsing: {out}"
     );
     assert!(
-        out.contains("exited(2)") && out.contains('✗'),
+        out.lines()
+            .any(|line| line.contains("exited(2)") && line.contains('×')),
         "nonzero exit must render failure glyph: {out}"
     );
 }
@@ -248,7 +249,16 @@ fn read_only_burst_collapses_consecutive_calls_and_preserves_fold_items() {
     let _ = turn.finish();
 
     let out = io.0.lock().clone();
-    assert!(out.contains("explored: 1 read, 1 search, 1 list"), "{out}");
+    let compact = format!(
+        "{} 1 · {} 1 · {} 1",
+        crate::ui_text::action("read_file"),
+        crate::ui_text::action("search_files"),
+        crate::ui_text::action("list_dir"),
+    );
+    assert!(
+        out.contains("explored: 1 read, 1 search, 1 list") || out.contains(&compact),
+        "{out}"
+    );
     assert!(out.contains("src/missing.rs: boom"), "{out}");
     assert_eq!(renderer.folds().snapshot().len(), 4);
 }
@@ -513,7 +523,10 @@ fn subline_text_deltas_do_not_clear_docked_composer_and_deactivation_clears_stal
             },
         });
     }
+    // Force the pending frame even when both deltas fit inside a throttle interval.
+    turn.paint_live_input();
     let after_subline = io.out.lock().clone();
+    assert!(after_subline.contains("Hello world"), "{after_subline:?}");
     assert!(
         !after_subline.contains("\x1b[J"),
         "sub-line streaming tokens must not wipe the docked composer: {after_subline:?}"

@@ -275,10 +275,21 @@ fn build_frame_diff(prev: &PrevRegion, next: &LiveFrame) -> String {
                 let cur_row = cursor_row_after_emit(&next.lines, first_changed, last_changed + 1);
                 push_move_vertical(&mut out, cur_row, next.cursor_row_from_top);
             } else {
-                // Fast path 3: append, height change, or multi-row wrapped edit at/after
-                // `first_changed` -> clear from `start_row` down before repainting.
+                // A pending answer inserted above the composer grows the frame.
+                // Each new single-row line clears its own row, so the old suffix
+                // is overwritten without first erasing the composer.
+                let grows_in_place = first_changed < prev.lines.len()
+                    && next.lines.len() > prev.lines.len()
+                    && prev.lines[first_changed..]
+                        .iter()
+                        .all(|line| line.rows == 1)
+                    && next.lines[first_changed..]
+                        .iter()
+                        .all(|line| line.rows == 1);
                 push_move_vertical(&mut out, prev.cursor_row_from_top, start_row);
-                out.push_str("\r\x1b[J");
+                if !grows_in_place {
+                    out.push_str("\r\x1b[J");
+                }
                 emit_lines(&mut out, &next.lines, first_changed, next.lines.len());
                 let cur_row = cursor_row_after_emit(&next.lines, first_changed, next.lines.len());
                 push_move_vertical(&mut out, cur_row, next.cursor_row_from_top);

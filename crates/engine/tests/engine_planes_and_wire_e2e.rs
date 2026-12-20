@@ -39,9 +39,10 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
             APPROVAL_SERVICE_KEY.to_string(),
             elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             elfin_ir::PERMISSION_SERVICE_KEY.to_string(),
+            elfin_ir::HOOKS_SERVICE_KEY.to_string(),
             elfin_engine::CONTEXT_SERVICE_KEY.to_string(),
         ],
-        "EnginePlugin must statically declare tools@1, session@1, approval@1, permission@1, and context@1 in Plugin::optional_inject()"
+        "EnginePlugin must declare its exact set of optional services before mounting"
     );
     assert_eq!(eng_plugin.version(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(
@@ -166,6 +167,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
 
     // Sealed inject check: declared `tools@1` is present; post-mount mutation is hard-rejected.
     assert!(engine_fiber.declares_optional_inject(TOOLS_SERVICE_KEY));
+    assert!(engine_fiber.declares_optional_inject(elfin_ir::HOOKS_SERVICE_KEY));
     assert!(
         engine_fiber.add_optional_inject("secret@1").is_err(),
         "post-mount add_optional_inject must be hard-rejected by sealed kernel"
