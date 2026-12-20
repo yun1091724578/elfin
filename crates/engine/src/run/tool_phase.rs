@@ -684,6 +684,12 @@ async fn handle_segment_selection(
                     exec.message.is_error,
                 );
             }
+            let _publish = crate::tools::timing::ShellStage::start(
+                &exec.message.tool_name,
+                env.cfg.run_id,
+                &exec.message.tool_call_id,
+                "publish",
+            );
             state
                 .sink
                 .emit(
@@ -770,6 +776,8 @@ fn spawn_tool_call(
     let tool_timeout = env.cfg.tool_timeout;
     let wall_deadline = budget.wall_deadline();
     let cancel_grace = env.cfg.cancel_grace;
+    let queue =
+        crate::tools::timing::ShellStage::start(&call.name, env.cfg.run_id, &call.id, "queue");
     let call_owned = call.clone();
     let scope = Arc::clone(&env.cfg.scope);
     let meta = ToolInvocationMeta {
@@ -795,6 +803,7 @@ fn spawn_tool_call(
     env.ctx.spawn_scoped(move |scoped_cancel| {
         let linked_tool_cancel = CancelToken::link_all([&task_tool_cancel, &scoped_cancel]);
         async move {
+            drop(queue);
             let tool_env = ToolExecEnv {
                 scope: &scope,
                 ctx: &ctx,

@@ -1,4 +1,6 @@
 mod output;
+pub(crate) mod timing;
+use timing::ShellStage;
 
 pub(crate) use output::{
     after_tool, enforce_turn_tool_output_budget, finalize_tool_output, sanitize_tool_output,
@@ -410,6 +412,7 @@ async fn authorize_tool_call(
         // not by per-tool execution timeout (`effective_timeout`), which starts after approval.
         let perm_client = PermissionContractClient::new(env.ctx)
             .with_options(CallOptions::new().with_cancel(tool_cancel.clone()));
+        let mut timing = ShellStage::start(&call.name, &tool_ctx.run_id, &call.id, "permission");
         let perm_fut = perm_client.evaluate(perm_req);
         let perm_res = match env.wall_deadline {
             Some(dl) => match tokio::time::timeout_at(dl, perm_fut).await {
@@ -425,6 +428,21 @@ async fn authorize_tool_call(
             },
             None => perm_fut.await,
         };
+        if let (
+            Some(timer),
+            Ok(PermissionDecision::Allow {
+                rule_id: Some(rule),
+                ..
+            }),
+        ) = (&mut timing, &perm_res)
+        {
+            match rule.as_str() {
+                "auto.classifier.safe" => timer.label("permission_classifier"),
+                "auto.classifier.cached" => timer.label("permission_cached"),
+                _ => {}
+            }
+        }
+        drop(timing);
         match perm_res {
             Ok(PermissionDecision::Allow { decision_token, .. }) => {
                 permission_token = decision_token;
@@ -484,11 +502,13 @@ pub(crate) async fn execute_single_tool_with_deltas(
     meta: ToolInvocationMeta,
     delta_tx: Option<ToolDeltaTx>,
 ) -> ExecutedToolResult {
+    let authorization = ShellStage::start(&call.name, &meta.run_id, &call.id, "authorization");
     let auth = match authorize_tool_call(env, call, meta).await {
         Ok(auth) => auth,
         Err(terminal) => return *terminal,
     };
 
+    drop(authorization);
     let scoped_ctx;
     let invoke_ctx = match auth.permission_token {
         Some(tok) => {
@@ -579,6 +599,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
     }
     let duration_ms = exec_started.elapsed().as_millis() as u64;
 
+    let _post = ShellStage::start(&call.name, &auth.tool_ctx.run_id, &call.id, "post");
     // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
     // so spill-to-disk and all downstream observers receive already-sanitized outputs.
     sanitize_tool_output(
@@ -682,6 +703,7 @@ async fn invoke_tools_service(
     delta_tx: Option<ToolDeltaTx>,
 ) -> std::result::Result<ToolExecutionOutput, (ToolResultMessage, bool)> {
     let clock = env.clock;
+    let _service = ShellStage::start(&call.name, &tool_ctx.run_id, &call.id, "service");
     let remaining = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
     if remaining.is_some_and(|d| d.is_zero()) {
         tool_cancel.cancel();
