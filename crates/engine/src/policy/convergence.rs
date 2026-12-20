@@ -13,7 +13,10 @@
 //!    streak of directly reported checks (recovering even
 //!    if an earlier transient error occurred before the trailing green streak).
 
-use super::doom_loop::{extract_target_path, is_policy_denial_result};
+use super::doom_loop::{
+    extract_target_path, is_policy_denial_result, normalize_command_target,
+    normalize_tool_error_signature,
+};
 use elfin_ir::{
     canonical_json_string, CheckObservation, ContentBlock, Message, ToolSpec, UserContent,
 };
@@ -73,6 +76,20 @@ impl From<&ToolSpec> for ConvergenceToolMeta {
 pub enum ConvergenceSignalKind {
     RepeatedTargetRead,
     AllGreenSpin,
+    RepeatedCommandFailure,
+}
+
+// A hint only. Never cache executions or change the permission / doom-loop decision.
+fn command_scope(args: &Value) -> Option<String> {
+    let cmd = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(Value::as_str);
+    let argv = args
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    normalize_command_target(cmd.unwrap_or_default(), argv)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +167,8 @@ where
         })
         .map_or(0, |idx| idx + 1);
 
-    struct ObservedCall {
+    struct ObservedCall<'a> {
+        failure: Option<(&'a str, &'a Value, &'a elfin_ir::ToolResultMessage)>,
         read_only: bool,
         is_workspace_mutation: bool,
         is_open_world_exec: bool,
@@ -229,6 +247,8 @@ where
                     !meta.read_only && !meta.open_world && tr.check.is_none();
                 let is_open_world_exec = meta.open_world && reported;
                 calls.push(ObservedCall {
+                    failure: (meta.open_world && tr.is_error && !is_policy_denied)
+                        .then_some((name, arguments, tr)),
                     read_only: meta.read_only,
                     is_workspace_mutation,
                     is_open_world_exec,
@@ -265,6 +285,26 @@ where
     let post_mutation_start = last_mutation_end.unwrap_or(window_start);
     let post_notice_start = post_mutation_start.max(calls_at_last_notice.unwrap_or(0));
     let post_notice = &calls[post_notice_start..];
+
+    // Compare only the trailing pair, never replay old results or echo command data.
+    if let [.., previous, current] = post_notice {
+        if let (Some((name, a, first)), Some((next, b, second))) =
+            (previous.failure, current.failure)
+        {
+            if name == next
+                && a.get("cwd") == b.get("cwd")
+                && command_scope(a).is_some_and(|key| command_scope(b).as_ref() == Some(&key))
+                && normalize_tool_error_signature(first).is_some_and(|sig| {
+                    normalize_tool_error_signature(second).as_ref() == Some(&sig)
+                })
+            {
+                return Some(ConvergenceSignal {
+                    kind: ConvergenceSignalKind::RepeatedCommandFailure,
+                    message: "<convergence_notice kind=\"repeated_command_failure\">Two consecutive attempts reported the same failure pattern. Use the existing diagnostic to identify a missing prerequisite or change the approach before retrying. Preserve all permission boundaries and report checks you could not run.</convergence_notice>".into(),
+                });
+            }
+        }
+    }
 
     // (1) Repeated read-only re-reads of the same target path with duplicate/overlapping query or
     //     slice signatures since the last workspace mutation (and strictly AFTER any prior notice

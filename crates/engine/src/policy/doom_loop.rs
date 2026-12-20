@@ -79,7 +79,7 @@ fn normalize_command_exe(raw: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
 }
 
-fn normalize_command_target(cmd: &str, argv: Option<&[Value]>) -> Option<String> {
+pub(super) fn normalize_command_target(cmd: &str, argv: Option<&[Value]>) -> Option<String> {
     let mut tokens: Vec<String> = Vec::new();
     for part in cmd.split_whitespace() {
         tokens.push(part.trim_matches(|c| matches!(c, '"' | '\'')).to_string());
@@ -190,7 +190,7 @@ fn extract_error_scope(args: &Value) -> Option<String> {
 /// extracts head (128B) + tail (384B) so identical test-runner boilerplate headers never collide
 /// across distinct tail failures, lowercases, collapses whitespace, and replaces hex addresses and
 /// digit runs (line numbers, PIDs, timestamps, byte counts) with `#`. Ignores policy denials.
-fn normalize_tool_error_signature(tr: &elfin_ir::ToolResultMessage) -> Option<String> {
+pub(super) fn normalize_tool_error_signature(tr: &elfin_ir::ToolResultMessage) -> Option<String> {
     if !tr.is_error || is_policy_denial_result(tr) {
         return None;
     }

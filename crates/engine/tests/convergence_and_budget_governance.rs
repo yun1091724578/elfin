@@ -66,6 +66,50 @@ fn sample_meta(name: &str) -> ConvergenceToolMeta {
 }
 
 #[test]
+fn command_failure_advice_is_scoped_bounded_and_never_echoes_arguments() {
+    let mut history = vec![Message::user_text("verify")];
+    let add = |h: &mut Vec<Message>, args, failed| {
+        let (a, r) = call_and_result("same-id", "executor", args, failed);
+        h.extend([a, r]);
+    };
+    let args = json!({"argv":["cargo","test","private-argument"]});
+    add(&mut history, args.clone(), true);
+    assert!(detect_convergence_signal(&history, sample_meta).is_none());
+    let baseline = history.clone();
+    add(&mut history, json!({"command":"cargo test -q"}), true);
+    let signal = detect_convergence_signal(&history, sample_meta).unwrap();
+    assert_eq!(signal.kind, ConvergenceSignalKind::RepeatedCommandFailure);
+    assert!(!signal.message.contains("private-argument"));
+    let Message::ToolResult(last) = history.last_mut().unwrap() else {
+        unreachable!()
+    };
+    last.context_blocks.push(signal.message);
+    add(&mut history, args.clone(), true);
+    assert!(detect_convergence_signal(&history, sample_meta).is_none());
+    for other in [
+        json!({"argv":["cargo","build"]}),
+        json!({"command":"cargo test", "cwd":"elsewhere"}),
+        json!({"path":"src"}),
+    ] {
+        let mut h = baseline.clone();
+        add(&mut h, other, true);
+        assert!(detect_convergence_signal(&h, sample_meta).is_none());
+    }
+    let mut h = baseline.clone();
+    add(&mut h, args.clone(), false);
+    add(&mut h, args.clone(), true);
+    assert!(detect_convergence_signal(&h, sample_meta).is_none());
+    for text in ["different failure", "[TOOL_DENIED] protected path"] {
+        let mut h = baseline.clone();
+        add(&mut h, args.clone(), true);
+        if let Some(Message::ToolResult(tr)) = h.last_mut() {
+            tr.content = vec![UserContent::text(text)];
+        }
+        assert!(detect_convergence_signal(&h, sample_meta).is_none());
+    }
+}
+
+#[test]
 fn convergence_distinguishes_queries_and_long_pagination_while_catching_overlapping_rereads() {
     // 1. Progressive distinct slice pagination across 8 pages (2,400+ lines) must NOT false-positive.
     let mut paginated = vec![Message::user_text("read large 2400-line file")];

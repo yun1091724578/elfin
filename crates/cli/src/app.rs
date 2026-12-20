@@ -611,15 +611,19 @@ async fn bootstrap_app_inner(
     let workspace = canonical_workspace_str.filter(|_| !args.system_explicit);
     let extras = args.extra_read_dirs.clone();
     let fixed = args.system_prompt.clone();
+    let offline_eval = args.require_offline_tools;
     let engine = EnginePlugin::new().with_run_prompt(Arc::new(move |tools, read_only| {
         let Some(ws) = workspace.as_deref() else {
             return fixed.clone();
         };
         let shell = tools.iter().any(|spec| spec.definition.name == "shell");
-        let hints: Vec<_> = tools
+        let mut hints: Vec<_> = tools
             .into_iter()
             .filter_map(|spec| spec.usage_hint)
             .collect();
+        if offline_eval && shell {
+            hints.push("Tools run offline in a workspace sandbox. Use the supplied source and local tests. Avoid probing remotes, hidden Git state or host caches. If a check lacks a dependency, use a feasible local check and disclose any remaining gap. Repeat a failed command only after relevant changes or new evidence.".into());
+        }
         build_dynamic_workspace_system_prompt_with_trust(
             ws,
             &extras,
