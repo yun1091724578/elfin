@@ -108,7 +108,7 @@ def probe(exe, width, language, root, server):
         p.write("\r")
         until("等待模型回复" if zh else "waiting for model", "Esc")
         server.ready.set()
-        until("Elfin › ok", "tool calls" if not zh else "次工具调用", absent=("ttft=",), prompt=width != 120)
+        until("Elfin › ok", "1 tool call" if not zh else "次工具调用", absent=("ttft=",), prompt=width != 120)
         assert len(server.requests) == 2
         p.write("/stats")
         until("› /stats")

@@ -816,12 +816,24 @@ impl<'a> TurnRenderer<'a> {
                             cache_hit
                         );
                         if self.renderer.mode == ResolvedUiMode::Tui {
-                            *self.renderer.last_metrics.lock() = Some(summary);
+                            let details = format!(
+                                "  ttft={}ms  total={}ms\n  turns={}  {:.1} tok/s\n  in={}  out={}\n  cache_read={}  cache_hit={}{cost_part}\n",
+                                self.stats.ttft_ms, self.stats.total_ms, result.turns, tps,
+                                result.usage.input, result.usage.output, result.usage.cache_read, cache_hit
+                            );
+                            *self.renderer.last_metrics.lock() = Some(details);
                             let line = format!(
                                 "  {:.1}s  ·  {} {}  ·  /stats{cost_part}\n",
                                 total.as_secs_f64(),
                                 result.tool_calls,
-                                tr("tool calls", "次工具调用")
+                                tr(
+                                    if result.tool_calls == 1 {
+                                        "tool call"
+                                    } else {
+                                        "tool calls"
+                                    },
+                                    "次工具调用"
+                                )
                             );
                             self.renderer
                                 .io
