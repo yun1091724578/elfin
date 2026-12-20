@@ -313,13 +313,22 @@ async fn silent_background_poll_repaints_before_exit_and_preserves_the_final_ans
         .split_once("proc_1 exited(0)")
         .unwrap_or_else(|| panic!("{out:?}"));
     assert!(live.contains("proc_1 running"), "{live:?}");
-    assert!(live.matches("… proc_poll proc_1").count() >= 3, "{live:?}");
     assert!(
-        live.contains("running 2s ago") || live.contains("running 3s ago"),
+        live.matches("Check proc_1").count() >= 3 || live.matches("查询进程 proc_1").count() >= 3,
+        "{live:?}"
+    );
+    assert!(
+        live.contains("running 2s ago")
+            || live.contains("running 3s ago")
+            || live.contains("2s 前仍运行")
+            || live.contains("3s 前仍运行"),
         "{live:?}"
     );
     assert!(after.contains("no new output"), "{after:?}");
-    assert!(!after.contains("… proc_poll"), "{after:?}");
+    assert!(
+        !after.contains("Check proc_1") && !after.contains("查询进程 proc_1"),
+        "{after:?}"
+    );
 }
 
 #[tokio::test]
@@ -419,7 +428,9 @@ async fn cli_service_interactive_repl_commands_and_approval_flow() {
     let out = io.out.lock().unwrap().clone();
     assert!(out.contains("/help all"));
     assert!(out.contains("Slash commands:"));
-    assert!(out.contains("0 turns · 0 in · 0 out"));
+    assert!(
+        out.contains("Turns 0  ·  In 0  ·  Out 0") || out.contains("轮次 0  ·  输入 0  ·  输出 0")
+    );
     assert!(out.contains("denied ok"));
     assert!(out.contains("approved ok"));
 
@@ -631,7 +642,7 @@ async fn cli_service_interrupt_watch_cancels_active_turn_and_keeps_repl_alive() 
 
     let out = io.out.lock().unwrap().clone();
     assert!(
-        out.contains("[cancelled]"),
+        out.contains("[cancelled]") || out.contains("■ 已停止"),
         "expected cancelled turn: {out}"
     );
     assert!(
@@ -1828,7 +1839,8 @@ async fn cli_tui_new_clears_screen_redraws_banner_and_isolates_context() {
     );
     assert!(
         out.matches("Elfin  v").count() >= 2
-            && out.contains("new session -> `fresh-2` (fresh context)"),
+            && (out.contains("new session -> `fresh-2` (fresh context)")
+                || out.contains("已新建会话 fresh-2")),
         "refreshed TUI banner and notice for fresh-2 expected: {out}"
     );
 

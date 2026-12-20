@@ -242,6 +242,11 @@ impl Progress {
             }
             let age = now.saturating_duration_since(call.started).as_secs();
             let report = call.proc_id.as_ref().and_then(|id| self.processes.get(id));
+            if let Some(last) = report {
+                let since = now.saturating_duration_since(last.checked).as_secs();
+                let label = format!("running {since}s ago");
+                name.push_str(&format!(" · {}", tr(&label, &format!("{since}s 前仍运行"))));
+            }
             if let Some(out) = call.output.or_else(|| report.and_then(|r| r.output)) {
                 let since = now.saturating_duration_since(out.received).as_secs();
                 name.push_str(&format!(

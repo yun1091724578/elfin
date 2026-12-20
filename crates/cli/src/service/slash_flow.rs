@@ -240,7 +240,7 @@ impl CliService {
                     Ok(list) if !list.session_ids.contains(&id) && id != state.session_id => {
                         let notice = crate::ui_text::tr(
                             &format!("new session -> `{id}` (fresh context)"),
-                            "已新建会话，输入 /stats 查看会话 ID。",
+                            &format!("已新建会话 {id}"),
                         )
                         .to_owned();
                         self.transition_session_view(state, id, &notice, false)
@@ -573,7 +573,7 @@ impl CliService {
                 let id = crate::session_ux::generate_fresh_session_id();
                 let notice = crate::ui_text::tr(
                     &format!("new session -> `{id}` (fresh context)"),
-                    "已新建会话，输入 /stats 查看会话 ID。",
+                    &format!("已新建会话 {id}"),
                 )
                 .to_owned();
                 self.transition_session_view(state, id, &notice, false)
