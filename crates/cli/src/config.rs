@@ -237,6 +237,7 @@ pub struct CliArgs {
     pub sandbox_root: Option<String>,
     pub sandbox_mode: elfin_ir::SandboxModeKind,
     pub sandbox_mode_explicit: bool,
+    pub require_offline_tools: bool,
     pub sandbox_network: elfin_ir::SandboxNetworkMode,
     pub sandbox_memory_bytes: usize,
     pub sandbox_max_procs: u32,
@@ -329,6 +330,7 @@ impl Default for CliArgs {
             sandbox_root: None,
             sandbox_mode: elfin_ir::SandboxModeKind::InPlaceWorkspace,
             sandbox_mode_explicit: false,
+            require_offline_tools: false,
             sandbox_network: elfin_ir::SandboxNetworkMode::Disabled,
             sandbox_memory_bytes: elfin_sandbox::DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
             sandbox_max_procs: elfin_sandbox::DEFAULT_INPLACE_MAX_PROCESSES,
@@ -653,6 +655,7 @@ impl CliArgs {
                 }
                 "--no-tools" | "--chat-only" => args.workspace = None,
                 "--no-web" => args.no_web = true,
+                "--require-offline-tools" => args.require_offline_tools = true,
                 "--isolate-tools" => args.isolate_tools = true,
                 "--enable-shell" | "--no-shell" => {
                     args.no_shell_explicit = arg == "--no-shell";

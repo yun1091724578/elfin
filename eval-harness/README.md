@@ -167,3 +167,29 @@ python eval-harness\run_eval.py --only live
 ### 行为对照实验
 
 用 `--swe-strategy eval-harness/behavior.json` 增加一段实验指导，要求依据公开接口和现有调用方推导预期，逐项改变条件，检查需要保留的行为及后续操作。对照组省略这个参数即可。两组使用同一个构建、相同模型和相同预算，分别记录功能、回归、交付和超时。只有明确要求提交的任务才启用 `--swe-require-commit`。策略不会替模型执行命令。
+## Isolated native benchmark attempts
+
+Use one fresh output path per task and attempt. Run from this directory with
+a trusted local fixture, its full pinned commit and the candidate CLI.
+
+```sh
+python offline_attempt.py --source "$FIXTURE" --base "$BASE" --out "$FRESH_OUTPUT" \
+  --instruction "$TASK" --elfin "$CLI" --base-url "$PROVIDER_URL" \
+  --model "$MODEL" --api-key-env MODEL_API_KEY
+```
+
+This sends the task to the configured host provider and can incur charges.
+The tool process runs in the workspace OS sandbox. The CLI checks the effective
+profile and mounted backend before running the agent. A proxy log alone cannot
+certify isolation. No network presets, MCP, extra roots or web tools are allowed.
+The runner checks the actual start event, run identity, terminal and Auto audit
+before exporting a patch. Grade only attempts with `eligible=true`, and use
+latencies only with `timing_eligible=true`. Retain failures and budget exhaustion
+in the denominator. A nonzero child exit takes precedence over timing exit 2.
+
+The input checkout is source-only. No ignored dependency caches, previous answers,
+other refs or submodule contents are imported. Git links remain uninitialized.
+Windows tracks symlink contents as inert text. Unix symlinks are rejected.
+Do not compare dependency availability to a preinstalled workspace without
+reporting the difference. Keep the native grader separate from the agent.
+Existing archived scripts with full host access are historical runs only.
