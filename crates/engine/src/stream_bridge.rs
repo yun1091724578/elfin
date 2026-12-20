@@ -4,7 +4,7 @@
 use crate::error::{EngineError, EngineErrorExt, EngineResult};
 use crate::event::TerminalEventBundle;
 use crate::session::Clock;
-use corin::core::{CancelToken, ErrorPayload, PushOutcome, StreamSink};
+use corin::core::{CancelToken, ErrorPayload, ManagedStreamSink, PushOutcome, StreamSink};
 use elfin_ir::{
     AgentEvent, AgentEventEnvelope, RunResult, RunStatus, Usage, AGENT_EVENT_SCHEMA_VERSION,
 };
@@ -112,45 +112,22 @@ impl Drop for EngineEventStream {
     }
 }
 
-pub(crate) struct EngineStreamDropGuard {
-    sink: StreamSink,
-    settled: bool,
-}
-
-impl EngineStreamDropGuard {
-    pub(crate) fn new(sink: StreamSink) -> Self {
-        Self {
-            sink,
-            settled: false,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.settled = true;
-    }
-}
-
-impl Drop for EngineStreamDropGuard {
-    fn drop(&mut self) {
-        if !self.settled && !self.sink.is_finished() {
-            let payload = if std::thread::panicking() {
-                ErrorPayload::new("engine run stream producer panicked")
-                    .with_code("host_panic")
-                    .with_category("internal")
-                    .with_certainty("unknown")
-                    .with_retry("never")
-            } else {
-                EngineError::cancelled("engine run stream task aborted").to_abi_error_payload()
-            };
-            self.sink.fail_after_drain_payload(payload);
-        }
-    }
+pub(crate) fn engine_producer(sink: StreamSink) -> ManagedStreamSink {
+    sink.into_managed(
+        EngineError::cancelled("engine run stream task aborted").to_abi_error_payload(),
+    )
+    .with_panic_payload(
+        ErrorPayload::new("engine run stream producer panicked")
+            .with_code("host_panic")
+            .with_category("internal")
+            .with_certainty("unknown")
+            .with_retry("never"),
+    )
 }
 
 pub(crate) async fn drive_engine_contract_stream(
     mut stream: EngineEventStream,
-    sink: StreamSink,
-    mut guard: EngineStreamDropGuard,
+    sink: ManagedStreamSink,
     fallback_session_id: String,
     fallback_client_run_id: Option<String>,
     fallback_parent_run_id: Option<String>,
@@ -166,12 +143,10 @@ pub(crate) async fn drive_engine_contract_stream(
                     EngineError::protocol(format!("failed to serialize agent event: {err}"))
                         .to_abi_error_payload();
                 sink.fail_after_drain_payload(payload);
-                guard.disarm();
                 return;
             }
         };
         if sink.send(value).await != PushOutcome::Sent {
-            guard.disarm();
             return;
         }
     }
@@ -214,22 +189,13 @@ pub(crate) async fn drive_engine_contract_stream(
                 ))
                 .to_abi_error_payload();
                 sink.fail_after_drain_payload(ser_payload);
-                guard.disarm();
                 return;
             }
         };
-        if sink.send(value).await != PushOutcome::Sent {
-            guard.disarm();
-            return;
-        }
-        // Protocol violation: settle the transport stream with structured `Err` after the
-        // fallback `RunFailed` event drains so `TraceSink` never records `Outcome::Ok`.
-        sink.fail_after_drain_payload(payload);
-        guard.disarm();
+        sink.fail_with_trailing_payload(value, payload);
         return;
     }
     sink.close();
-    guard.disarm();
 }
 
 #[cfg(test)]
@@ -247,19 +213,27 @@ mod tests {
         drop(res_tx);
 
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
-        let (sink, mut outbound) = StreamSink::new(2);
-        let guard = EngineStreamDropGuard::new(sink.clone());
-        drive_engine_contract_stream(
-            inner,
-            sink,
-            guard,
-            "s-proto".to_string(),
-            None,
-            None,
-            Arc::new(SystemClock),
+        let (sink, mut outbound) = StreamSink::new(1);
+        assert_eq!(sink.push(serde_json::json!("accepted")), PushOutcome::Sent);
+        let sink = engine_producer(sink);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_engine_contract_stream(
+                inner,
+                sink,
+                "s-proto".to_string(),
+                None,
+                None,
+                Arc::new(SystemClock),
+            ),
         )
-        .await;
+        .await
+        .expect("terminal fallback cannot wait for another credit");
 
+        assert_eq!(
+            outbound.next().await.unwrap(),
+            Some(serde_json::json!("accepted"))
+        );
         let fallback_val = outbound
             .next()
             .await
@@ -286,12 +260,11 @@ mod tests {
         let (_res_tx, res_rx) = oneshot::channel();
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
         let (sink, mut outbound) = StreamSink::new(2);
-        let guard = EngineStreamDropGuard::new(sink.clone());
+        let sink = engine_producer(sink);
         let handle = tokio::spawn(async move {
             drive_engine_contract_stream(
                 inner,
                 sink,
-                guard,
                 "s-abort".to_string(),
                 None,
                 None,
@@ -321,11 +294,10 @@ mod tests {
         let (_res_tx, res_rx) = oneshot::channel();
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
         let (sink, mut outbound) = StreamSink::new(2);
-        let guard = EngineStreamDropGuard::new(sink.clone());
+        let sink = engine_producer(sink);
         let unpolled = drive_engine_contract_stream(
             inner,
             sink,
-            guard,
             "s-unpolled".to_string(),
             None,
             None,
@@ -355,14 +327,13 @@ mod tests {
         let scoped_cancel = CancelToken::new();
         scoped_cancel.cancel();
 
-        // Mirror `EngineContractImpl::run_stream`: guard is constructed synchronously BEFORE
+        // Mirror `EngineContractImpl::run_stream`: the producer is constructed synchronously BEFORE
         // the `async move` future is created, and `scoped_cancel` is already ready on poll #1.
-        let guard = EngineStreamDropGuard::new(sink.clone());
+        let sink = engine_producer(sink);
         let task = async move {
             let driver = drive_engine_contract_stream(
                 inner,
                 sink,
-                guard,
                 "s-pre-cancel-select".to_string(),
                 None,
                 None,

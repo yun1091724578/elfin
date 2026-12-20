@@ -11,7 +11,7 @@ use crate::session::{
     SessionCoordinator, SessionStore, StoreCallCtx, SystemClock,
 };
 pub use crate::stream_bridge::EngineEventStream;
-use crate::stream_bridge::{drive_engine_contract_stream, EngineStreamDropGuard};
+use crate::stream_bridge::{drive_engine_contract_stream, engine_producer};
 use corin::core::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
     current_correlation_id, CallContext, CancelToken, Ctx, ErrorPayload, Fiber, SpawnScopedError,
@@ -945,15 +945,12 @@ impl EngineContract for EngineService {
         let clock = Arc::clone(&self.clock);
         let task_sink = sink.clone();
         if let Err(err) = owner_fiber.spawn_scoped(move |scoped_cancel| {
-            // Construct the drop guard synchronously before the spawned future is ever polled so
-            // cancellation/close racing ahead of the first poll still settles `task_sink` with
-            // structured `engine.cancelled` (instead of dropping an unpolled future silently).
-            let guard = EngineStreamDropGuard::new(task_sink.clone());
+            // Take ownership before polling so cancellation also settles an unpolled driver.
+            let task_sink = engine_producer(task_sink);
             async move {
                 let driver = drive_engine_contract_stream(
                     stream,
                     task_sink,
-                    guard,
                     fallback_session_id,
                     fallback_client_run_id,
                     fallback_parent_run_id,
@@ -961,11 +958,7 @@ impl EngineContract for EngineService {
                 );
                 tokio::select! {
                     biased;
-                    _ = scoped_cancel.cancelled() => {
-                        // Dropping `driver` drops the already-constructed `EngineStreamDropGuard`
-                        // (even if `driver` was never polled), settling the sink with structured
-                        // `engine.cancelled` and dropping `EngineEventStream` to cancel the run.
-                    }
+                    _ = scoped_cancel.cancelled() => {}
                     () = driver => {}
                 }
             }

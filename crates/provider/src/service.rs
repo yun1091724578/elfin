@@ -785,13 +785,13 @@ async fn drive_provider_stream(
         }
     }
     if !saw_terminal {
-        emit_missing_terminal_fallback(fallback_model.as_ref(), &sink).await?;
+        return emit_missing_terminal_fallback(fallback_model.as_ref(), &sink);
     }
     sink.close();
     Ok(())
 }
 
-async fn emit_missing_terminal_fallback(
+fn emit_missing_terminal_fallback(
     fallback_model: Option<&Model>,
     sink: &StreamSink,
 ) -> std::result::Result<(), Box<ErrorPayload>> {
@@ -823,12 +823,11 @@ async fn emit_missing_terminal_fallback(
     };
     match serde_json::to_value(&fallback) {
         Ok(v) => {
-            if sink.send(v).await != PushOutcome::Sent {
-                return Ok(());
-            }
             let payload =
                 ProviderError::new(ProviderErrorKind::Protocol, message).to_abi_error_payload();
-            sink.fail_after_drain_payload(payload.clone());
+            if sink.fail_with_trailing_payload(v, payload.clone()) == PushOutcome::Gone {
+                return Ok(());
+            }
             Err(Box::new(payload))
         }
         Err(err) => {
@@ -930,8 +929,8 @@ mod tests {
     #[tokio::test]
     async fn missing_terminal_fallback_delivers_error_then_structured_failure() {
         let (sink, mut outbound) = StreamSink::new(1);
+        assert_eq!(sink.push(serde_json::json!("queued")), PushOutcome::Sent);
         let returned = emit_missing_terminal_fallback(None, &sink)
-            .await
             .expect_err("missing terminal must fail the provider stream");
         assert_eq!(returned.code, "provider.protocol");
         assert_eq!(returned.category, "protocol");
@@ -939,6 +938,10 @@ mod tests {
         assert_eq!(returned.retry, "unknown");
         assert_eq!(returned.detail["kind"]["kind"], "protocol");
 
+        assert_eq!(
+            outbound.next().await.unwrap(),
+            Some(serde_json::json!("queued"))
+        );
         let event = outbound
             .next()
             .await
@@ -958,6 +961,6 @@ mod tests {
     async fn missing_terminal_fallback_consumer_abandon_is_not_provider_failure() {
         let (sink, outbound) = StreamSink::new(1);
         drop(outbound);
-        assert!(emit_missing_terminal_fallback(None, &sink).await.is_ok());
+        assert!(emit_missing_terminal_fallback(None, &sink).is_ok());
     }
 }

@@ -2,7 +2,7 @@
 
 ## Independent builds
 
-Elfin consumes Corin 1.4.0 from crates.io. No sibling checkout is required.
+Elfin consumes Corin 1.5.0 from crates.io. No sibling checkout is required.
 Use the committed lockfile with `--locked`. Keep local Corin overrides out of
 the manifest and lockfile. For upgrades, publish the Corin packages first, then
 update the workspace versions, regenerate the lockfile and rerun the T1 and T3 checks below.

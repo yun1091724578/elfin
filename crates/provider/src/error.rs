@@ -92,19 +92,55 @@ pub fn to_abi_error_payload(err: &ProviderError) -> corin::core::ErrorPayload {
         | ProviderErrorKind::Upstream { .. }
         | ProviderErrorKind::EmptyResponse { .. } => "unknown",
     };
-    let detail = serde_json::json!({
-        "kind": err.kind,
-        "message": err.message,
-        "status": err.status,
-        "provider_code": err.provider_code,
-        "retry_after_ms": err
+    #[derive(serde::Serialize)]
+    struct ProviderDetail<'a> {
+        kind: &'a ProviderErrorKind,
+        message: &'a str,
+        status: Option<u16>,
+        provider_code: Option<&'a str>,
+        retry_after_ms: Option<u64>,
+    }
+    let detail = ProviderDetail {
+        kind: &err.kind,
+        message: &err.message,
+        status: err.status,
+        provider_code: err.provider_code.as_deref(),
+        retry_after_ms: err
             .retry_after
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-    });
-    corin::core::ErrorPayload::new(err.message.clone())
-        .with_code(code)
-        .with_category(category)
-        .with_certainty(certainty)
-        .with_retry(retry)
-        .with_detail(detail)
+    };
+    let payload = || {
+        corin::core::ErrorPayload::new(err.message.clone())
+            .with_code(code)
+            .with_category(category)
+            .with_certainty(certainty)
+            .with_retry(retry)
+    };
+    payload()
+        .try_with_detail(detail)
+        .unwrap_or_else(|_| payload())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_rate_limit_matches_legacy_provider_envelope() {
+        let mut err = ProviderError::new(ProviderErrorKind::RateLimited, "busy");
+        err.status = Some(429);
+        err.provider_code = Some("overloaded".into());
+        err.retry_after = Some(std::time::Duration::from_millis(820));
+        let payload = err.to_abi_error_payload();
+        let legacy = corin::core::ErrorPayload::new("busy")
+            .with_code("provider.rate_limited")
+            .with_category("business")
+            .with_certainty("reported")
+            .with_retry("safe")
+            .with_detail(serde_json::json!({
+                "kind": {"kind":"rate_limited"}, "message":"busy", "status":429,
+                "provider_code":"overloaded", "retry_after_ms":820
+            }));
+        assert_eq!(payload.to_json(), legacy.to_json());
+    }
 }

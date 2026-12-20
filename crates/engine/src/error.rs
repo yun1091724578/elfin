@@ -133,16 +133,22 @@ pub(crate) fn classify_provider_call_error(
         .detail
         .get("retry_after_ms")
         .and_then(|v| v.as_u64());
-    if let Some(kind_val) = payload.detail.get("kind") {
-        if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
-            return ClassifiedProviderCallError {
-                kind: parsed,
-                message: payload.error,
-                status,
-                provider_code,
-                retry_after_ms,
-            };
-        }
+    #[derive(serde::Deserialize)]
+    struct ProviderDetail {
+        kind: ProviderErrorKind,
+    }
+    if let Some(ProviderDetail { kind }) = payload
+        .detail
+        .as_object()
+        .and_then(|_| payload.detail_as().ok())
+    {
+        return ClassifiedProviderCallError {
+            kind,
+            message: payload.error,
+            status,
+            provider_code,
+            retry_after_ms,
+        };
     }
     let kind = match payload.code.as_str() {
         "provider.auth" => ProviderErrorKind::Auth,
@@ -180,5 +186,40 @@ pub(crate) fn classify_provider_call_error(
         status,
         provider_code,
         retry_after_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corin::core::{Error, ErrorPayload};
+    use serde_json::json;
+
+    #[test]
+    fn old_or_unknown_provider_details_preserve_code_fallback_and_optional_fields() {
+        for detail in [
+            json!(null),
+            json!([{"kind":"cancelled"}]),
+            json!({"kind":7}),
+            json!({"kind":{"kind":"future"}}),
+        ] {
+            let err: Error = Box::new(
+                ErrorPayload::new("busy")
+                    .with_code("provider.rate_limited")
+                    .with_detail(detail),
+            );
+            assert!(matches!(
+                classify_provider_call_error(&err).kind,
+                ProviderErrorKind::RateLimited
+            ));
+        }
+        let err: Error = Box::new(ErrorPayload::new("busy").with_code("future").with_detail(json!({
+            "kind":{"kind":"rate_limited"}, "status":429, "provider_code":"busy", "retry_after_ms":820
+        })));
+        let parsed = classify_provider_call_error(&err);
+        assert!(matches!(parsed.kind, ProviderErrorKind::RateLimited));
+        assert_eq!(parsed.status, Some(429));
+        assert_eq!(parsed.provider_code.as_deref(), Some("busy"));
+        assert_eq!(parsed.retry_after_ms, Some(820));
     }
 }
