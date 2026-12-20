@@ -980,6 +980,18 @@ pub enum AgentEvent {
         turn: u32,
         rewrite_turns: Vec<u32>,
     },
+    /// Emitted after a user hook rule runs (read-only observation).
+    HookExecuted {
+        event: crate::hooks::HookEvent,
+        scope: crate::hooks::HookScope,
+        id: String,
+        status: String,
+        elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     RunCompleted {
         result: RunResult,
     },

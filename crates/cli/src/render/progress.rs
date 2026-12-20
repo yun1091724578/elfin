@@ -24,12 +24,15 @@ pub(super) struct Progress {
     pub(super) last_print: Option<Instant>,
 }
 
+const MAX_TAIL_BYTES: usize = 16 * 1024;
+
 struct ActiveCall {
     id: String,
     name: String,
     proc_id: Option<String>,
     started: Instant,
     output: Option<Output>,
+    tail_bytes: Vec<u8>,
 }
 
 struct ProcessReport {
@@ -56,6 +59,47 @@ impl Progress {
                 self.pending_ids.insert(id.to_owned(), pid.to_owned());
             }
         }
+    }
+
+    pub(super) fn waiting_for_model(&self) -> Option<Instant> {
+        self.active.is_empty().then_some(self.waiting_for_model)?
+    }
+
+    /// Return `(label, last_n_lines)` for the single primary active tool with live output,
+    /// preferring the most recently updated `shell` / `proc_start` call.
+    pub(super) fn primary_tail_lines(
+        &self,
+        max_lines: usize,
+        max_cols: usize,
+    ) -> Option<(String, Vec<String>)> {
+        if max_lines == 0 || max_cols == 0 {
+            return None;
+        }
+        let best = self
+            .active
+            .iter()
+            .filter(|c| !c.tail_bytes.is_empty())
+            .max_by_key(|c| {
+                let is_shell = matches!(c.name.as_str(), "shell" | "proc_start");
+                let ts = c.output.map(|o| o.received);
+                (is_shell, ts)
+            })?;
+        let text = String::from_utf8_lossy(&best.tail_bytes);
+        let clean = crate::markdown::sanitize_terminal_text(&text);
+        let mut lines: Vec<String> = clean
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| clamp_banner_line(l, max_cols))
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        if lines.len() > max_lines {
+            let start = lines.len() - max_lines;
+            lines.drain(..start);
+        }
+        Some((best.name.clone(), lines))
     }
 
     pub(super) fn observe(&mut self, event: &AgentEvent, now: Instant) {
@@ -133,6 +177,7 @@ impl Progress {
                     proc_id: self.pending_ids.remove(tool_call_id),
                     started: now,
                     output: None,
+                    tail_bytes: Vec::new(),
                 });
             }
             AgentEvent::ToolCallOutputDelta {
@@ -146,6 +191,16 @@ impl Progress {
                         bytes: prev.saturating_add(delta.len()),
                         received: now,
                     });
+                    call.tail_bytes.extend_from_slice(delta.as_bytes());
+                    if call.tail_bytes.len() > MAX_TAIL_BYTES {
+                        let excess = call.tail_bytes.len() - MAX_TAIL_BYTES;
+                        let drop_to = call.tail_bytes[excess..]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|rel| excess + rel + 1)
+                            .unwrap_or(excess);
+                        call.tail_bytes.drain(..drop_to);
+                    }
                 }
             }
             AgentEvent::ToolCallFinished {
@@ -598,6 +653,9 @@ mod tests {
         });
         turn.paint_progress(base + Duration::from_secs(10));
         let out = io.out.lock().unwrap();
-        assert!(out.ends_with("\r\x1b[2K\n  [cancelled]\n"), "{out:?}");
+        assert!(
+            out.ends_with("\r\x1b[J\x1b[?25h\n  [cancelled]\n"),
+            "{out:?}"
+        );
     }
 }

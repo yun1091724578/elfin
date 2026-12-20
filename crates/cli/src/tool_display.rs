@@ -11,6 +11,56 @@ use serde_json::Value;
 const MAX_DISPLAY_DIFF_LINES: usize = 12;
 const MAX_DISPLAY_PATCH_PATHS: usize = 4;
 
+/// Format millisecond durations compactly for human reading (`42ms`, `4.2s`, `1m35s`, `1h02m`).
+pub fn format_duration_human(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    if ms < 60_000 {
+        return format!("{:.1}s", ms as f64 / 1_000.0);
+    }
+    let total_secs = (ms + 500) / 1_000;
+    if total_secs < 3_600 {
+        return format!("{}m{:02}s", total_secs / 60, total_secs % 60);
+    }
+    format!("{}h{:02}m", total_secs / 3_600, (total_secs % 3_600) / 60)
+}
+
+/// Format byte counts compactly (`219 B`, `4.2 KiB`, `1.3 MiB`).
+pub fn format_bytes_human(bytes: usize) -> String {
+    if bytes < 1_024 {
+        format!("{bytes} B")
+    } else if bytes < 1_024 * 1_024 {
+        format!("{:.1} KiB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1_024.0 * 1_024.0))
+    }
+}
+
+/// Return `true` if `BackgroundProcess` metadata indicates a failed, killed, or disk-capped exit.
+pub fn is_nonzero_bg_outcome(metadata: Option<&Value>) -> bool {
+    matches!(
+        ToolResultDetails::from_metadata(metadata),
+        Some(ToolResultDetails::BackgroundProcess {
+            running: false,
+            killed,
+            disk_cap_exceeded,
+            exit_code,
+            ..
+        }) if disk_cap_exceeded || killed || exit_code.is_some_and(|c| c != 0)
+    )
+}
+
+/// Extract `(proc_id, running)` from typed `BackgroundProcess` metadata.
+pub fn background_proc_id(metadata: Option<&Value>) -> Option<(String, bool)> {
+    match ToolResultDetails::from_metadata(metadata) {
+        Some(ToolResultDetails::BackgroundProcess {
+            proc_id, running, ..
+        }) => Some((proc_id, running)),
+        _ => None,
+    }
+}
+
 /// Summarize typed `ToolResultDetails` metadata into a concise single-line string.
 pub fn summarize_tool_metadata(metadata: Option<&Value>) -> Option<String> {
     let details = ToolResultDetails::from_metadata(metadata)?;
@@ -37,6 +87,64 @@ where
 }
 
 pub use crate::editor::clamp_banner_line;
+
+/// Truncate a workspace path from the middle so the trailing filename (basename) stays visible
+/// within `max_cols` display cells (e.g. `observability/…/feature-history.test.ts`).
+pub fn middle_truncate_path(path: &str, max_cols: usize) -> String {
+    if crate::editor::display_width(path) <= max_cols {
+        return path.to_string();
+    }
+    if max_cols <= 3 {
+        return clamp_banner_line(path, max_cols);
+    }
+    let Some(sep_idx) = path.rfind(['/', '\\']) else {
+        return clamp_banner_line(path, max_cols);
+    };
+    let tail = &path[sep_idx + 1..];
+    if tail.is_empty() {
+        return clamp_banner_line(path, max_cols);
+    }
+    let sep = &path[sep_idx..=sep_idx];
+    let tail_w = crate::editor::display_width(tail);
+    // Need at least `…/` + tail to keep the basename intact.
+    if tail_w + 2 > max_cols {
+        // Keep the end of the filename if the basename itself exceeds `max_cols`.
+        let budget = max_cols.saturating_sub(1);
+        let mut kept: Vec<char> = Vec::new();
+        let mut cols = 0usize;
+        for ch in tail.chars().rev() {
+            let w = crate::editor::char_display_width(ch);
+            if cols + w > budget {
+                break;
+            }
+            kept.push(ch);
+            cols += w;
+        }
+        kept.reverse();
+        return format!("…{}", kept.into_iter().collect::<String>());
+    }
+    let prefix_budget = max_cols.saturating_sub(tail_w + 3); // `{prefix}{sep}…{sep}{tail}`
+    if prefix_budget == 0 {
+        return format!("…{sep}{tail}");
+    }
+    let head_src = &path[..sep_idx];
+    let mut head = String::new();
+    let mut cols = 0usize;
+    for ch in head_src.chars() {
+        let w = crate::editor::char_display_width(ch);
+        if cols + w > prefix_budget {
+            break;
+        }
+        head.push(ch);
+        cols += w;
+    }
+    let head = head.trim_end_matches(['/', '\\']);
+    if head.is_empty() {
+        format!("…{sep}{tail}")
+    } else {
+        format!("{head}{sep}…{sep}{tail}")
+    }
+}
 
 /// Format a finished tool call for Plain or TUI terminal output.
 ///
@@ -231,9 +339,10 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             ..
         } => {
             if *timed_out {
+                let dur = format_duration_human(*duration_ms);
                 match timeout_ms {
-                    Some(ms) => format!("timed out after {ms}ms ({duration_ms}ms)"),
-                    None => format!("timed out ({duration_ms}ms)"),
+                    Some(ms) => format!("timed out after {} ({dur})", format_duration_human(*ms)),
+                    None => format!("timed out ({dur})"),
                 }
             } else {
                 let scope = if shell_program.as_deref() == Some("direct") {
@@ -241,6 +350,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 } else {
                     "shell"
                 };
+                let dur = format_duration_human(*duration_ms);
                 match exit_code {
                     Some(code) => {
                         let note = match test_signal {
@@ -250,9 +360,9 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                             Some(elfin_ir::TestOutputSignal::NoTests) => " [no tests reported]",
                             Some(elfin_ir::TestOutputSignal::TestsReported) | None => "",
                         };
-                        format!("{scope} exit={code} ({duration_ms}ms){note}")
+                        format!("{scope} exit={code} ({dur}){note}")
                     }
-                    None => format!("{duration_ms}ms"),
+                    None => dur,
                 }
             }
         }
@@ -262,12 +372,19 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             killed,
             exit_code,
             duration_ms,
+            command_preview,
             stdout_bytes,
             stderr_bytes,
             disk_cap_exceeded,
             ..
         } => {
             let pid = sanitize_line(proc_id);
+            let label = command_preview
+                .as_deref()
+                .map(sanitize_line)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!("{pid} (`{c}`)"))
+                .unwrap_or(pid);
             let state = if *disk_cap_exceeded {
                 "killed (disk cap)".to_string()
             } else if *killed {
@@ -280,8 +397,8 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 "stopped".to_string()
             };
             let mut summary = match duration_ms {
-                Some(ms) => format!("{pid} {state} ({ms}ms)"),
-                None => format!("{pid} {state}"),
+                Some(ms) => format!("{label} {state} ({})", format_duration_human(*ms)),
+                None => format!("{label} {state}"),
             };
             if stdout_bytes.is_some() || stderr_bytes.is_some() {
                 let bytes = stdout_bytes
@@ -290,7 +407,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 if bytes == 0 {
                     summary.push_str(" · no new output");
                 } else {
-                    summary.push_str(&format!(" · +{bytes} B"));
+                    summary.push_str(&format!(" · +{}", format_bytes_human(bytes)));
                 }
             }
             summary
@@ -361,6 +478,37 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
     }
 }
 
+fn push_styled_diff_line<F>(out: &mut String, mode: ResolvedUiMode, raw: &str, style_fn: &F)
+where
+    F: Fn(&str, &str) -> String,
+{
+    let clean = sanitize_line(raw);
+    let line = format!("    {clean}\n");
+    if mode == ResolvedUiMode::Tui {
+        let styled = if clean.starts_with('+') {
+            style_fn("32", &line)
+        } else if clean.starts_with('-') {
+            style_fn("31", &line)
+        } else {
+            style_fn("2", &line)
+        };
+        out.push_str(&styled);
+    } else {
+        out.push_str(&line);
+    }
+}
+
+fn push_diff_note<F>(out: &mut String, mode: ResolvedUiMode, note: &str, style_fn: &F)
+where
+    F: Fn(&str, &str) -> String,
+{
+    if mode == ResolvedUiMode::Tui {
+        out.push_str(&style_fn("2", note));
+    } else {
+        out.push_str(note);
+    }
+}
+
 fn append_diff_preview<F>(
     out: &mut String,
     mode: ResolvedUiMode,
@@ -372,32 +520,71 @@ fn append_diff_preview<F>(
     if diff_lines.is_empty() {
         return;
     }
+    if diff_lines.len() <= MAX_DISPLAY_DIFF_LINES {
+        for raw in diff_lines {
+            push_styled_diff_line(out, mode, raw, style_fn);
+        }
+        return;
+    }
+
+    // When a large replacement starts with >= MAX_DISPLAY_DIFF_LINES removals, split the preview
+    // budget evenly between leading removals and the first additions so `+` lines remain visible.
+    let head_has_add = diff_lines[..MAX_DISPLAY_DIFF_LINES]
+        .iter()
+        .any(|l| l.starts_with('+'));
+    let first_add_idx = diff_lines.iter().position(|l| l.starts_with('+'));
+
+    if !head_has_add {
+        if let Some(add_start) = first_add_idx {
+            let del_budget = MAX_DISPLAY_DIFF_LINES / 2;
+            let del_shown = add_start.min(del_budget);
+            for raw in &diff_lines[..del_shown] {
+                push_styled_diff_line(out, mode, raw, style_fn);
+            }
+            let skipped_before_add = add_start.saturating_sub(del_shown);
+            if skipped_before_add > 0 {
+                push_diff_note(
+                    out,
+                    mode,
+                    &format!("    ... ({skipped_before_add} more removed/context line(s))\n"),
+                    style_fn,
+                );
+            }
+            let add_budget = MAX_DISPLAY_DIFF_LINES.saturating_sub(del_shown);
+            let add_end = (add_start + add_budget).min(diff_lines.len());
+            for raw in &diff_lines[add_start..add_end] {
+                push_styled_diff_line(out, mode, raw, style_fn);
+            }
+            let trailing_omitted = diff_lines.len().saturating_sub(add_end);
+            if trailing_omitted > 0 {
+                push_diff_note(
+                    out,
+                    mode,
+                    &format!("    ... ({trailing_omitted} more diff line(s))\n"),
+                    style_fn,
+                );
+            }
+            return;
+        }
+    }
+
     let shown = diff_lines.len().min(MAX_DISPLAY_DIFF_LINES);
     for raw in &diff_lines[..shown] {
-        let clean = sanitize_line(raw);
-        let line = format!("    {clean}\n");
-        if mode == ResolvedUiMode::Tui {
-            let styled = if clean.starts_with('+') {
-                style_fn("32", &line)
-            } else if clean.starts_with('-') {
-                style_fn("31", &line)
-            } else {
-                style_fn("2", &line)
-            };
-            out.push_str(&styled);
-        } else {
-            out.push_str(&line);
-        }
+        push_styled_diff_line(out, mode, raw, style_fn);
     }
     if diff_lines.len() > shown {
         let omitted = diff_lines.len() - shown;
-        let note = format!("    ... ({omitted} more diff line(s))\n");
-        if mode == ResolvedUiMode::Tui {
-            out.push_str(&style_fn("2", &note));
-        } else {
-            out.push_str(&note);
-        }
+        push_diff_note(
+            out,
+            mode,
+            &format!("    ... ({omitted} more diff line(s))\n"),
+            style_fn,
+        );
     }
+}
+
+pub(crate) fn format_error_preview_line(result: &ToolResultMessage) -> String {
+    format_error_preview(result)
 }
 
 fn format_error_preview(result: &ToolResultMessage) -> String {
@@ -568,5 +755,95 @@ mod tests {
         assert!(!safe_out.contains("evil"), "{safe_out}");
         assert!(safe_out.contains("ab.rs"), "{safe_out}");
         assert!(safe_out.contains("+ok"), "{safe_out}");
+    }
+
+    #[test]
+    fn formats_durations_bytes_and_detects_nonzero_bg_outcomes() {
+        assert_eq!(format_duration_human(42), "42ms");
+        assert_eq!(format_duration_human(4_200), "4.2s");
+        assert_eq!(format_duration_human(95_000), "1m35s");
+        assert_eq!(format_duration_human(3_720_000), "1h02m");
+
+        assert_eq!(format_bytes_human(219), "219 B");
+        assert_eq!(format_bytes_human(2_048), "2.0 KiB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024), "2.0 MiB");
+
+        let mk_bg = |running: bool, exit_code: Option<i32>, killed: bool, disk_cap: bool| {
+            ToolResultDetails::BackgroundProcess {
+                proc_id: "proc_9".into(),
+                running,
+                killed,
+                was_running: None,
+                exit_code,
+                duration_ms: Some(95_000),
+                cwd: None,
+                shell_program: None,
+                command_preview: Some("cargo test".into()),
+                stdout_bytes: Some(219),
+                stderr_bytes: Some(0),
+                has_more_output: false,
+                disk_cap_exceeded: disk_cap,
+            }
+            .to_value()
+        };
+        assert!(!is_nonzero_bg_outcome(Some(&mk_bg(
+            true, None, false, false
+        ))));
+        assert!(!is_nonzero_bg_outcome(Some(&mk_bg(
+            false,
+            Some(0),
+            false,
+            false
+        ))));
+        assert!(is_nonzero_bg_outcome(Some(&mk_bg(
+            false,
+            Some(2),
+            false,
+            false
+        ))));
+        assert!(is_nonzero_bg_outcome(Some(&mk_bg(
+            false, None, true, false
+        ))));
+        assert!(is_nonzero_bg_outcome(Some(&mk_bg(
+            false,
+            Some(0),
+            false,
+            true
+        ))));
+        assert_eq!(
+            summarize_tool_metadata(Some(&mk_bg(false, Some(2), false, false))).as_deref(),
+            Some("proc_9 (`cargo test`) exited(2) (1m35s) · +219 B")
+        );
+    }
+
+    #[test]
+    fn middle_truncate_path_preserves_basename_and_balanced_diff_shows_additions() {
+        let long = "observability/tests/unit/diagnostics/feature-history.test.ts";
+        let truncated = middle_truncate_path(long, 40);
+        assert!(
+            crate::editor::display_width(&truncated) <= 40,
+            "{truncated}"
+        );
+        assert!(
+            truncated.ends_with("feature-history.test.ts"),
+            "basename must stay visible: {truncated}"
+        );
+        assert!(truncated.contains('…'), "{truncated}");
+
+        let mut diff_lines: Vec<String> = (1..=20).map(|i| format!("-old line {i}")).collect();
+        diff_lines.extend((1..=15).map(|i| format!("+new line {i}")));
+        let preview = format_diff_preview(ResolvedUiMode::Tui, &diff_lines, |c, s| {
+            format!("<{c}>{s}</{c}>")
+        });
+        assert!(preview.contains("-old line 1"), "{preview}");
+        assert!(
+            preview.contains("+new line 1"),
+            "large deletion must not crowd out green additions: {preview}"
+        );
+        assert!(
+            preview.contains("more removed/context line(s)"),
+            "{preview}"
+        );
+        assert!(preview.contains("more diff line(s)"), "{preview}");
     }
 }

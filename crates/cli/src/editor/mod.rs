@@ -2,24 +2,40 @@ mod sessions;
 pub(crate) use sessions::choose_session;
 mod fold_inspector;
 mod guard;
+mod history_edit;
+mod live_control;
+mod live_region;
+mod live_steer;
 mod state;
 mod terminal;
+mod text_util;
 
 pub use fold_inspector::{inspect_folds_crossterm, FoldInspectEntry};
 pub(crate) use guard::{
-    flush_coordinated, steer_prompt_active, write_stderr_coordinated, write_stdout_coordinated,
+    clear_active_live_region_externally, flush_coordinated, steer_prompt_active,
+    write_stderr_coordinated, write_stdout_coordinated,
 };
 pub use guard::{is_raw_mode_active, restore_terminal_state};
-pub use state::{
-    append_history_sync, char_display_width, clamp_banner_line, default_history_path,
-    display_width, load_history_sync, mask_sensitive_input, sanitize_terminal_text,
-    scan_workspace_files_cancellable, scan_workspace_files_sync, should_record_history,
-    CompletionItem, EditorState, PromptOutcome,
+pub use live_control::{
+    read_secret_line_crossterm, watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm,
+    LiveControlSync, SteerInputOutcome,
 };
+pub(crate) use live_region::{FrameLine, LiveFrame, LiveRegion};
+pub(crate) use live_steer::merge_pending_steer_draft;
+pub use live_steer::{LiveSteerSnapshot, LiveSteerState};
+pub(crate) use state::MAX_HISTORY_ENTRIES;
+pub use state::{
+    default_history_path, load_history_sync, CompletionItem, EditorState, PromptOutcome,
+};
+pub(crate) use terminal::{measure_wrapped_line, read_prompt_crossterm_preserving_draft};
 pub use terminal::{
-    read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_secret_line_crossterm,
-    read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
-    watch_interrupt_or_steer_crossterm, LiveControlSync, PromptReadParams, SteerInputOutcome,
+    read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_single_approval_key_crossterm,
+    select_menu_crossterm, PromptReadParams,
+};
+pub use text_util::{
+    append_history_sync, char_display_width, clamp_banner_line, display_width,
+    mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_cancellable,
+    scan_workspace_files_sync, should_record_history,
 };
 
 #[cfg(test)]
@@ -89,7 +105,7 @@ mod tests {
 
     #[test]
     fn preserve_steer_draft_retains_partial_input_and_drops_whitespace_only() {
-        use super::terminal::preserve_steer_draft;
+        use super::live_control::preserve_steer_draft;
 
         assert_eq!(
             preserve_steer_draft("pivot to unit tests".to_string()),
@@ -292,5 +308,92 @@ mod tests {
         assert_eq!(s.completions()[0].insert, "/settings setup");
         assert!(s.accept_completion());
         assert_eq!(s.text(), "/settings setup");
+    }
+
+    #[test]
+    fn paste_marker_prunes_orphans_and_snaps_cursor_on_word_and_line_moves() {
+        let mut st = EditorState::new(vec![]);
+        st.insert_pasted("l1\nl2\nl3\nl4");
+        assert_eq!(st.text(), "[paste #1 +4 lines]");
+        st.clear_to_line_start();
+        assert_eq!(st.text(), "");
+        st.insert_str("[paste #1 +4 lines]");
+        assert_eq!(st.expand_pastes(), "[paste #1 +4 lines]");
+
+        let mut nav = EditorState::new(vec![]);
+        nav.insert_str("12345678\n");
+        nav.insert_pasted("a\nb\nc\nd");
+        nav.move_word_left();
+        assert_eq!(nav.cursor_byte(), "12345678\n".len());
+        nav.move_word_right();
+        assert_eq!(nav.cursor_byte(), nav.text().len());
+
+        // Moving down from a shorter/different line into the middle of a paste marker snaps out.
+        let mut vert = EditorState::new(vec![]);
+        vert.insert_str("0123456789\n");
+        vert.insert_pasted("a\nb\nc\nd");
+        vert.move_line_up();
+        vert.move_line_down();
+        assert_eq!(vert.cursor_byte(), "0123456789\n".len());
+    }
+
+    #[test]
+    fn undo_redo_kill_ring_and_reverse_search_preserve_drafts_and_pastes() {
+        let mut st = EditorState::new(vec![
+            "fix typo in README".to_string(),
+            "run cargo test --all".to_string(),
+            "check fmt and clippy".to_string(),
+        ]);
+        st.insert_char('a');
+        st.insert_char('b');
+        st.insert_char('c');
+        st.insert_pasted("p1\np2\np3\np4");
+        assert_eq!(st.text(), "abc[paste #1 +4 lines]");
+
+        // Layered Esc clear is undoable including paste payload.
+        st.clear_with_undo();
+        assert_eq!(st.text(), "");
+        assert!(st.undo());
+        assert_eq!(st.expand_pastes(), "abcp1\np2\np3\np4");
+        assert!(st.redo());
+        assert_eq!(st.text(), "");
+        assert!(st.undo());
+
+        // KillRing coalesces consecutive kills and expands pastes losslessly.
+        st.clear_to_line_start();
+        assert_eq!(st.text(), "");
+        assert!(st.yank());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
+
+        // Second kill entry enables Alt+Y yank-pop rotation.
+        st.clear_with_undo();
+        st.insert_str("second kill");
+        st.clear_to_line_start();
+        assert!(st.yank());
+        assert_eq!(st.text(), "second kill");
+        assert!(st.yank_pop());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
+
+        // Ctrl+R inline reverse search prioritizes literal substring over fuzzy and restores draft on Esc.
+        st.start_or_next_reverse_search();
+        assert!(st.in_reverse_search());
+        for ch in "cargo".chars() {
+            st.reverse_search_push_char(ch);
+        }
+        assert_eq!(st.text(), "run cargo test --all");
+        assert!(st.reverse_search_line().unwrap().contains("cargo"));
+        assert!(st.cancel_reverse_search());
+        assert!(!st.in_reverse_search());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
+
+        // Accepting a reverse-search hit leaves it editable and undoable.
+        st.start_or_next_reverse_search();
+        for ch in "fmt".chars() {
+            st.reverse_search_push_char(ch);
+        }
+        st.accept_reverse_search();
+        assert_eq!(st.text(), "check fmt and clippy");
+        assert!(st.undo());
+        assert_eq!(st.text(), "abcp1\np2\np3\np4");
     }
 }

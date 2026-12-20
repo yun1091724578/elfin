@@ -13,6 +13,7 @@ elfin-fs.workspace = true
 elfin-contracts.workspace = true
 elfin-context.workspace = true
 elfin-permission.workspace = true
+elfin-hooks.workspace = true
 elfin-tools.workspace = true
 elfin-web.workspace = true
 elfin-session.workspace = true

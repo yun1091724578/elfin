@@ -19,11 +19,28 @@ pub(super) fn session_key(session_id: Option<&str>) -> String {
     session_id.unwrap_or("").to_string()
 }
 
+pub(super) fn format_command_preview(raw: &str) -> String {
+    let redacted = elfin_ir::redact_secrets_in_text(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_chars = 64;
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
+}
+
 pub(super) struct BgProcessEntry {
     pub(super) seq: u64,
     pub(super) session_key: String,
     pub(super) cwd_display: String,
     pub(super) shell_program: &'static str,
+    pub(super) command_preview: String,
     pub(super) started_at: Instant,
     pub(super) exited_at: Option<Instant>,
     pub(super) exit_code: Option<i32>,
@@ -324,5 +341,28 @@ pub(super) fn split_dual_stream_budget(
         (total.saturating_sub(err_need), err_need)
     } else {
         (half, total.saturating_sub(half))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_command_preview;
+
+    #[test]
+    fn format_command_preview_redacts_collapses_and_truncates() {
+        let preview = format_command_preview("  cargo\ttest\n  --all  ");
+        assert_eq!(preview, "cargo test --all");
+
+        let secret =
+            format_command_preview("curl -H 'Authorization: Bearer sk-1234567890abcdef1234567890'");
+        assert!(
+            !secret.contains("sk-1234567890abcdef1234567890"),
+            "{secret}"
+        );
+
+        let long = "x".repeat(100);
+        let trunc = format_command_preview(&long);
+        assert_eq!(trunc.chars().count(), 64);
+        assert!(trunc.ends_with('…'), "{trunc}");
     }
 }

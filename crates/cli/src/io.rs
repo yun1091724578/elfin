@@ -1,10 +1,11 @@
 use crate::access::{SandboxEscalationApplier, SandboxEscalationChoice};
 mod review;
 use crate::editor::{
-    display_width, flush_coordinated, inspect_folds_crossterm, read_prompt_crossterm_with_prefill,
-    read_secret_line_crossterm, read_single_approval_key_crossterm, select_menu_crossterm,
-    watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm, write_stderr_coordinated,
-    write_stdout_coordinated, FoldInspectEntry, LiveControlSync, PromptOutcome, PromptReadParams,
+    clear_active_live_region_externally, display_width, flush_coordinated, inspect_folds_crossterm,
+    merge_pending_steer_draft, read_prompt_crossterm_preserving_draft, read_secret_line_crossterm,
+    read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
+    watch_interrupt_or_steer_crossterm, write_stderr_coordinated, write_stdout_coordinated,
+    FoldInspectEntry, LiveControlSync, LiveSteerState, PromptOutcome, PromptReadParams,
 };
 use crate::markdown::sanitize_terminal_text;
 use corin::core::sync::{Condvar, Mutex};
@@ -135,7 +136,15 @@ pub trait TerminalIo: Send + Sync {
         None
     }
 
+    /// Persist an unapplied steer message/draft for automatic pre-fill into the next idle prompt.
+    fn save_pending_steer_draft(&self, _draft: String) {}
+
     fn set_prompt_prefill(&self, _draft: Option<String>) {}
+
+    /// Shared docked live steer composer state (available on interactive TTY terminals).
+    fn live_steer(&self) -> Option<Arc<LiveSteerState>> {
+        None
+    }
 }
 
 struct InterruptWatchPauseGuard {
@@ -151,6 +160,7 @@ impl InterruptWatchPauseGuard {
         };
         let _ = run_blocking_io(cancel, move |_| {
             io.wait_interrupt_watch_not_in_raw();
+            clear_active_live_region_externally();
         })
         .await;
         guard
@@ -160,6 +170,9 @@ impl InterruptWatchPauseGuard {
 impl Drop for InterruptWatchPauseGuard {
     fn drop(&mut self) {
         self.io.set_interrupt_watch_paused(false);
+        if let Some(live) = self.io.live_steer() {
+            live.trigger_repaint();
+        }
     }
 }
 
@@ -170,6 +183,7 @@ pub struct StdTerminalIo {
     stdin_lock: Arc<Mutex<()>>,
     pending_steer_draft: Arc<Mutex<Option<String>>>,
     prompt_prefill: Arc<Mutex<Option<String>>>,
+    live_steer: Arc<LiveSteerState>,
 }
 
 impl StdTerminalIo {
@@ -261,11 +275,12 @@ impl TerminalIo for StdTerminalIo {
         let cmds = slash_cmds.to_vec();
         let files = workspace_files.to_vec();
         let initial_draft = self.prompt_prefill.lock().take();
+        let prompt_prefill = Arc::clone(&self.prompt_prefill);
         let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
                 let _stdin_guard = stdin_lock.lock();
-                read_prompt_crossterm_with_prefill(
+                read_prompt_crossterm_preserving_draft(
                     &PromptReadParams {
                         prompt_prefix: &prefix,
                         prompt_cols,
@@ -280,7 +295,13 @@ impl TerminalIo for StdTerminalIo {
             })
             .await
             {
-                Ok(res) => res,
+                Ok(Ok((outcome, preserved_draft))) => {
+                    if let Some(draft) = preserved_draft {
+                        *prompt_prefill.lock() = Some(draft);
+                    }
+                    Ok(outcome)
+                }
+                Ok(Err(err)) => Err(err),
                 Err(
                     BlockingError::CancelledBeforeStart(msg)
                     | BlockingError::CancelledInFlight(msg),
@@ -440,8 +461,16 @@ impl TerminalIo for StdTerminalIo {
         self.pending_steer_draft.lock().take()
     }
 
+    fn save_pending_steer_draft(&self, draft: String) {
+        merge_pending_steer_draft(&self.pending_steer_draft, draft);
+    }
+
     fn set_prompt_prefill(&self, draft: Option<String>) {
         *self.prompt_prefill.lock() = draft.filter(|s| !s.is_empty());
+    }
+
+    fn live_steer(&self) -> Option<Arc<LiveSteerState>> {
+        self.is_tty().then(|| Arc::clone(&self.live_steer))
     }
 
     fn watch_interrupt(&self, cancel: CancelToken, stop: Arc<AtomicBool>) -> BoxFuture<()> {
@@ -466,6 +495,7 @@ impl TerminalIo for StdTerminalIo {
         let watcher_in_raw = Arc::clone(&self.watcher_in_raw);
         let stdin_lock = Arc::clone(&self.stdin_lock);
         let pending_draft = Arc::clone(&self.pending_steer_draft);
+        let live_steer = Arc::clone(&self.live_steer);
         Box::pin(async move {
             let _ = run_blocking_io(CancelToken::new(), move |_| {
                 watch_interrupt_or_steer_crossterm(
@@ -477,6 +507,7 @@ impl TerminalIo for StdTerminalIo {
                         stdin_lock: &stdin_lock,
                         steer_tx: Some(&steer_tx),
                         pending_draft: Some(&pending_draft),
+                        live_steer: Some(&live_steer),
                     },
                 );
             })
@@ -485,91 +516,8 @@ impl TerminalIo for StdTerminalIo {
     }
 }
 
-pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Option<String> {
-    fn preview_line(prefix: &str, line: &str) -> String {
-        let clean = sanitize_terminal_text(line);
-        if clean.chars().count() <= 120 {
-            format!("    {prefix} {clean}")
-        } else {
-            let head: String = clean.chars().take(117).collect();
-            format!("    {prefix} {head}...")
-        }
-    }
-
-    let mut out = Vec::new();
-    match tool_name {
-        "edit_file" => {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                out.push(format!("  [diff] {}", sanitize_terminal_text(path)));
-            }
-            if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
-                for edit in edits.iter().take(3) {
-                    if let Some(old) = edit.get("old_text").and_then(|v| v.as_str()) {
-                        for line in old.lines().take(4) {
-                            out.push(preview_line("-", line));
-                        }
-                    }
-                    if let Some(new_t) = edit.get("new_text").and_then(|v| v.as_str()) {
-                        for line in new_t.lines().take(4) {
-                            out.push(preview_line("+", line));
-                        }
-                    }
-                }
-            } else {
-                if let Some(old) = args.get("old_text").and_then(|v| v.as_str()) {
-                    for line in old.lines().take(6) {
-                        out.push(preview_line("-", line));
-                    }
-                }
-                if let Some(new_t) = args.get("new_text").and_then(|v| v.as_str()) {
-                    for line in new_t.lines().take(6) {
-                        out.push(preview_line("+", line));
-                    }
-                }
-            }
-        }
-        "write_file" => {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                out.push(format!("  [write] {}", sanitize_terminal_text(path)));
-            }
-            if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
-                let total = content.lines().count();
-                for line in content.lines().take(10) {
-                    out.push(preview_line("+", line));
-                }
-                if total > 10 {
-                    out.push(format!("    ... (+{} more lines)", total - 10));
-                }
-            }
-        }
-        "delete_file" => {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                out.push(format!("  [delete] - {}", sanitize_terminal_text(path)));
-            }
-        }
-        "shell" => {
-            if let Some(hash) = args.get("compare_commit") {
-                out.push(format!(
-                    "  [runs twice] disposable Git checkout {} then live workspace",
-                    sanitize_terminal_text(&hash.to_string())
-                ));
-            }
-            if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                if let Some(argv) = args.get("argv") {
-                    out.push(format!(
-                        "  [direct] {} {}",
-                        sanitize_terminal_text(&serde_json::json!(cmd).to_string()),
-                        sanitize_terminal_text(&argv.to_string())
-                    ));
-                } else {
-                    out.push(preview_line("$", cmd));
-                }
-            }
-        }
-        _ => {}
-    }
-    (!out.is_empty()).then(|| out.join("\n"))
-}
+mod approval_preview;
+pub use approval_preview::format_approval_preview;
 
 /// Stateless terminal adapter for `approval@1`. The CLI asks its access
 /// controller to commit a mode switch before approving the current call.
@@ -777,15 +725,29 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 return Err(approval_cancelled_error("approval prompt cancelled"));
             }
             io.write_out(&context);
-            if let Some(preview) = format_approval_preview(&req.tool_name, &args) {
+            let clean_name = sanitize_terminal_text(&req.tool_name);
+            let preview = format_approval_preview(&req.tool_name, &args);
+            let has_preview = preview.is_some();
+            if let Some(preview) = preview {
                 io.write_out(&format!("\n{preview}"));
             }
             if let Some(reason) = req.risk_reason.as_deref().filter(|s| !s.trim().is_empty()) {
                 let clean_reason = clean(reason);
                 io.write_out(&format!("\n  [reason] {clean_reason}"));
             }
-            let clean_name = sanitize_terminal_text(&req.tool_name);
-            let clean_args = sanitize_terminal_text(&args.to_string());
+            let args_suffix = if has_preview {
+                String::new()
+            } else {
+                let redacted = elfin_ir::redact_secrets_in_text(&args.to_string());
+                let clean_args = sanitize_terminal_text(&redacted);
+                let short = if clean_args.chars().count() > 240 {
+                    let prefix: String = clean_args.chars().take(239).collect();
+                    format!("{prefix}…")
+                } else {
+                    clean_args
+                };
+                format!(" args={short}")
+            };
             let primary_suggestion = req.suggested_rules.first().cloned();
             let allow_blanket_session = !scoped_prompt
                 && allows_blanket_session_tool_grant(&req.tool_name, &req.annotations);
@@ -826,7 +788,7 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 .map(|m| format!(" (mode={})", m.label()))
                 .unwrap_or_default();
             io.write_out(&format!(
-                "\n  [approve?{mode_tag}] tool=`{clean_name}` args={clean_args} {prompt_choices}: "
+                "\n  [approve?{mode_tag}] tool=`{clean_name}`{args_suffix} {prompt_choices}: "
             ));
             io.flush();
             let answer = io.read_approval_key(cancel.clone()).await;

@@ -2,7 +2,7 @@
 //! its permissions) remains the service's responsibility after explicit selection.
 use super::{
     guard::{InspectorScreenGuard, SyncOutputGuard},
-    state::{clamp_banner_line, display_width},
+    text_util::{clamp_banner_line, display_width},
 };
 use crate::{
     session_ux::{SessionBrowser, SessionChoice, SessionSelection},
@@ -148,7 +148,7 @@ impl Picker {
                 .filter(|(idx, _)| Some(*idx) == selected);
             let lines = if let Some((_, text)) = recap {
                 text.lines()
-                    .map(super::state::sanitize_terminal_text)
+                    .map(super::text_util::sanitize_terminal_text)
                     .collect::<Vec<_>>()
             } else {
                 vec![format!(

@@ -7,8 +7,9 @@ use corin::core::{
     InterceptDecision, MethodAllowList,
 };
 use elfin_ir::{
-    APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY,
-    PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY, WEB_SERVICE_KEY,
+    APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, HOOKS_SERVICE_KEY,
+    PERMISSION_SERVICE_KEY, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
+    WEB_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -34,10 +35,16 @@ pub fn build_core_method_allow_list() -> MethodAllowList {
         .allow_plugin_service("elfin-engine", SESSION_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", CONTEXT_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", PERMISSION_SERVICE_KEY)
+        .allow_plugin_method("elfin-engine", HOOKS_SERVICE_KEY, "run")
         .allow_plugin_method("elfin-engine", APPROVAL_SERVICE_KEY, "decide")
         .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
         .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
         .allow_plugin_method("elfin-cli", WEB_SERVICE_KEY, "capabilities")
+        .allow_plugin_methods(
+            "elfin-cli",
+            HOOKS_SERVICE_KEY,
+            ["status", "trust_project", "revoke_project"],
+        )
         .allow_plugin_methods(
             "elfin-cli",
             PERMISSION_SERVICE_KEY,

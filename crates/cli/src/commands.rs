@@ -44,6 +44,7 @@ pub enum SlashCommand {
     Compact,
     Shell,
     Web(Option<String>),
+    Hooks(Option<String>),
     Copy,
     LocalShell { cmd: String, inject_context: bool },
     Reasoning(Option<String>),
@@ -106,6 +107,7 @@ slash_commands! {
     ("/compact", "/compact", "Compact current session history"),
     ("/shell", "/shell", "Toggle workspace shell tool"),
     ("/web", "/web [status|on|off|search|fetch]", "Inspect web status or toggle web search/fetch"),
+    ("/hooks", "/hooks [status|trust|revoke]", "Inspect loaded hooks or trust/revoke project .elfin/hooks.json"),
     ("/reasoning ", "/reasoning [default|off|minimal|low|med|high|xhigh|max]", "Inspect or set reasoning effort"),
     ("/exit", "/exit, /quit", "Exit elfin"),
 }
@@ -196,6 +198,15 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     if let Some(arg) = trimmed.strip_prefix("/web ") {
         let arg = arg.trim();
         return Some(SlashCommand::Web(
+            (!arg.is_empty()).then(|| arg.to_ascii_lowercase()),
+        ));
+    }
+    if trimmed == "/hooks" {
+        return Some(SlashCommand::Hooks(None));
+    }
+    if let Some(arg) = trimmed.strip_prefix("/hooks ") {
+        let arg = arg.trim();
+        return Some(SlashCommand::Hooks(
             (!arg.is_empty()).then(|| arg.to_ascii_lowercase()),
         ));
     }
@@ -540,6 +551,18 @@ mod tests {
         );
         assert_eq!(parse_slash_command("/compact"), Some(SlashCommand::Compact));
         assert_eq!(parse_slash_command("/shell"), Some(SlashCommand::Shell));
+        assert_eq!(
+            parse_slash_command("/hooks"),
+            Some(SlashCommand::Hooks(None))
+        );
+        assert_eq!(
+            parse_slash_command("/hooks trust"),
+            Some(SlashCommand::Hooks(Some("trust".to_string())))
+        );
+        assert_eq!(
+            parse_slash_command("/hooks REVOKE"),
+            Some(SlashCommand::Hooks(Some("revoke".to_string())))
+        );
         assert_eq!(
             parse_slash_command("/reasoning low"),
             Some(SlashCommand::Reasoning(Some("low".to_string())))

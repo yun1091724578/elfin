@@ -88,9 +88,9 @@ impl CliService {
                     .io
                     .select_menu(
                         if tui {
-                            tr("Permissions & Access   ● current", "访问权限   ● 当前档位")
+                            tr("Permissions & Access   ● current   Shift+Tab cycles perm", "访问权限   ● 当前档位   Shift+Tab 切换")
                         } else {
-                            "Permissions & Access (↑/↓ + Enter, Esc to cancel)"
+                            "Permissions & Access (↑/↓ + Enter, Esc to cancel; Shift+Tab cycles perm)"
                         },
                         &items,
                         self.lifecycle_cancel.clone(),

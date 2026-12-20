@@ -5,7 +5,7 @@
 //! main terminal (leaving native scrollback and drag-to-copy intact) via an RAII guard on exit.
 
 use super::guard::{InspectorScreenGuard, SyncOutputGuard};
-use super::state::sanitize_terminal_text;
+use super::text_util::{char_display_width, sanitize_terminal_text};
 use corin::core::CancelToken;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -58,7 +58,7 @@ fn truncate_to_cols(s: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut cols = 0usize;
     for ch in s.chars() {
-        let w = super::state::char_display_width(ch);
+        let w = char_display_width(ch);
         if cols + w > max_cols {
             if max_cols >= 1 && cols < max_cols {
                 out.push('…');
@@ -145,6 +145,7 @@ pub fn inspect_folds_crossterm(
     let mut selected_entry = entries.len().saturating_sub(1);
     let mut scroll_top = 0usize;
     let mut dirty = true;
+    let mut snap_to_selection = true;
 
     loop {
         if cancel.is_cancelled() {
@@ -155,16 +156,19 @@ pub fn inspect_folds_crossterm(
         let rows = build_visual_rows(entries, &expanded);
 
         if dirty {
-            if let Some(sel_row) = rows
-                .iter()
-                .position(|r| r.is_header && r.entry_idx == selected_entry)
-            {
-                if sel_row < scroll_top {
-                    scroll_top = sel_row;
-                } else if sel_row >= scroll_top + body_h {
-                    scroll_top = sel_row + 1 - body_h;
+            if snap_to_selection {
+                if let Some(sel_row) = rows
+                    .iter()
+                    .position(|r| r.is_header && r.entry_idx == selected_entry)
+                {
+                    if sel_row < scroll_top {
+                        scroll_top = sel_row;
+                    } else if sel_row >= scroll_top + body_h {
+                        scroll_top = sel_row + 1 - body_h;
+                    }
                 }
             }
+            snap_to_selection = false;
             let max_scroll = rows.len().saturating_sub(body_h);
             if scroll_top > max_scroll {
                 scroll_top = max_scroll;
@@ -202,11 +206,13 @@ pub fn inspect_folds_crossterm(
                     KeyCode::Char('c') | KeyCode::Char('o') if ctrl => return Ok(()),
                     KeyCode::Up | KeyCode::Char('k') => {
                         selected_entry = selected_entry.saturating_sub(1);
+                        snap_to_selection = true;
                         dirty = true;
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if selected_entry + 1 < entries.len() {
                             selected_entry += 1;
+                            snap_to_selection = true;
                             dirty = true;
                         }
                     }

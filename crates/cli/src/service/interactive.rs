@@ -383,31 +383,25 @@ impl CliService {
             state.header.permission_mode.unwrap_or_default(),
         )
         .label();
-        let prefix = state.renderer.prompt_prefix(&state.session_id);
-        let perm = state
+        let perm_label = state
             .header
             .permission_mode
             .map_or("unknown", |mode| mode.label());
-        let mut mode_hint = format!(
-            "{access_label} · {perm}   {}",
-            crate::ui_text::tr(
-                "/ cmds  @ files  Ctrl+N newline",
-                "/命令  @文件  Ctrl+N 换行"
-            )
+        state.renderer.update_status_posture(
+            &state.current_model,
+            state.active_settings.reasoning,
+            access_label,
+            perm_label,
         );
-        let width = crossterm::terminal::size()
-            .map_or(80, |(w, _)| usize::from(w))
-            .saturating_sub(3);
-        for hint in [
-            crate::ui_text::tr("   /diff", "   /diff 变更"),
-            crate::ui_text::tr("   Ctrl+O details", "   Ctrl+O 详情"),
-        ] {
-            if crate::editor::display_width(&mode_hint) + crate::editor::display_width(hint) > width
-            {
-                break;
-            }
-            mode_hint.push_str(hint);
-        }
+        let prefix = state.renderer.prompt_prefix(&state.session_id);
+        let term_cols = crossterm::terminal::size()
+            .map(|(w, _)| usize::from(w).saturating_sub(3).max(20))
+            .unwrap_or(96);
+        let status_line = state.renderer.format_status_line(term_cols);
+        let mode_hint = match crate::status_line::format_idle_shortcut_hint(term_cols) {
+            Some(hints) => format!("{status_line}\n{hints}"),
+            None => status_line,
+        };
         let (prompt_res, prompt_interrupted) = run_cancellable_by_sigint(
             &state.interactive_cancel,
             &mut state.sigint_rx,
@@ -471,9 +465,14 @@ impl CliService {
 
     async fn record_prompt_history(&self, state: &mut InteractiveState, trimmed: &str) {
         if should_record_history(trimmed) {
-            state
-                .history
-                .push(elfin_ir::redact_secrets_in_text(trimmed));
+            let redacted = elfin_ir::redact_secrets_in_text(trimmed);
+            if state.history.last().map(String::as_str) != Some(redacted.as_str()) {
+                state.history.push(redacted);
+                if state.history.len() > crate::editor::MAX_HISTORY_ENTRIES {
+                    let drop_n = state.history.len() - crate::editor::MAX_HISTORY_ENTRIES;
+                    state.history.drain(..drop_n);
+                }
+            }
         }
         if let Some(hp) = state.history_path.clone() {
             let entry = trimmed.to_string();
@@ -519,6 +518,22 @@ impl CliService {
         };
         let mut req = RunRequest::user_text(&state.session_id, user_prompt);
         req.read_only_mode = state.header.read_only;
+        let access_label = elfin_ir::AccessProfile::from_posture(
+            state.header.read_only,
+            state.header.sandbox_status.mode,
+            state.header.permission_mode.unwrap_or_default(),
+        )
+        .label();
+        let perm_label = state
+            .header
+            .permission_mode
+            .map_or("unknown", |mode| mode.label());
+        state.renderer.update_status_posture(
+            &state.current_model,
+            state.active_settings.reasoning,
+            access_label,
+            perm_label,
+        );
         elfin_ir::ReasoningSetting::apply_to(
             state.active_settings.reasoning,
             &mut req.provider_options,

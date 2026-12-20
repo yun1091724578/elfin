@@ -176,6 +176,50 @@ impl RunExecution {
                 }
             }
         }
+        // SessionStart hook runs once BEFORE staging the first user prompt so normal first runs
+        // fire SessionStart and any injected context precedes the user's request as synthetic text.
+        if self.state.journal.messages().is_empty()
+            && self.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some()
+        {
+            let hook_req = elfin_ir::HookRunRequest {
+                event: elfin_ir::HookEvent::SessionStart,
+                session_id: self.plan.session_id.clone(),
+                run_id: self.plan.run_id.clone(),
+                turn: Some(0),
+                tool_call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                is_error: false,
+                stop_reason: None,
+                stop_hook_active: false,
+            };
+            if let Ok(outcome) = crate::policy::hooks::run_hooks_if_mounted(
+                &self.ctx,
+                hook_req,
+                self.state.budget.cancel_token(),
+            )
+            .await
+            {
+                self.state
+                    .sink
+                    .emit_hook_records(outcome.records, &self.state.budget)
+                    .await;
+                if !outcome.additional_context.is_empty() {
+                    let joined = outcome
+                        .additional_context
+                        .iter()
+                        .map(|s| crate::policy::hooks::sanitize_hook_context_block(s))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    self.state.journal.stage_synthetic_user_text(
+                        format!("[SessionStart hook]\n{joined}"),
+                        self.clock.now_ms(),
+                    );
+                }
+            }
+        }
+
         if !self.plan.initial_input.is_empty() {
             self.state
                 .journal
@@ -190,6 +234,7 @@ impl RunExecution {
             policies: &self.policies,
             cfg: ToolPhaseConfig::from_plan(&self.plan),
         };
+        let mut consecutive_stop_blocks: u32 = 0;
         loop {
             if let Some(abort) = self.state.budget.check_abort() {
                 self.state
@@ -223,6 +268,57 @@ impl RunExecution {
 
             let directive =
                 run_one_turn(&self.plan, &mut env, &mut self.guard, &mut self.state).await;
+            if let crate::run::settle::TurnDirective::Complete { stop_reason, .. } = &directive {
+                if self.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some()
+                    && consecutive_stop_blocks < crate::policy::MAX_STOP_HOOK_BLOCKS
+                    && self.state.budget.has_remaining_turn_budget()
+                    && self.state.budget.has_remaining_cost_budget()
+                {
+                    let hook_req = elfin_ir::HookRunRequest {
+                        event: elfin_ir::HookEvent::Stop,
+                        session_id: self.plan.session_id.clone(),
+                        run_id: self.plan.run_id.clone(),
+                        turn: Some(self.state.budget.turns()),
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: false,
+                        stop_reason: Some(format!("{stop_reason:?}")),
+                        stop_hook_active: consecutive_stop_blocks > 0,
+                    };
+                    if let Ok(outcome) = crate::policy::hooks::run_hooks_if_mounted(
+                        &self.ctx,
+                        hook_req,
+                        self.state.budget.cancel_token(),
+                    )
+                    .await
+                    {
+                        self.state
+                            .sink
+                            .emit_hook_records(outcome.records, &self.state.budget)
+                            .await;
+                        if outcome.decision != elfin_ir::HookDecision::Allow {
+                            consecutive_stop_blocks += 1;
+                            let reason = outcome
+                                .reason
+                                .map(|r| crate::policy::hooks::sanitize_hook_context_block(&r))
+                                .unwrap_or_else(|| {
+                                    "Stop hook prevented finishing; address the checks and continue."
+                                        .to_string()
+                                });
+                            self.state.journal.stage_synthetic_user_text(
+                                format!(
+                                    "[Stop hook blocked completion ({consecutive_stop_blocks}/{})]: {reason}",
+                                    crate::policy::MAX_STOP_HOOK_BLOCKS
+                                ),
+                                self.clock.now_ms(),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             let last = self.state.journal.last_committed_assistant();
             if let Some(settlement) = Settlement::from_directive(directive, last) {
                 return self.finish(settlement).await;

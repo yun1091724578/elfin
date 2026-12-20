@@ -20,6 +20,7 @@ use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{run_blocking_io, App, CancelToken, Disposable, Fiber, Plugin};
 use elfin_context::ContextPlugin;
 use elfin_contracts::ApprovalProvider;
+use elfin_hooks::{HooksPlugin, HooksPluginConfig};
 use elfin_ir::{PermissionMode, SandboxStatusReport, APPROVAL_SERVICE_KEY};
 use elfin_permission::{
     ApprovalPlugin, PermissionCallInterceptor, PermissionPlugin, PermissionPluginConfig,
@@ -121,6 +122,9 @@ pub struct HostStackConfig {
     pub mount_context: bool,
     /// Configuration JSON passed to [`ContextPlugin`] when `mount_context` is `true`.
     pub context_config: Value,
+    /// Optional Tier-1 `hooks@1` configuration (`HooksPlugin`). Defaults to `None` so embedded
+    /// hosts and offline evals do not implicitly execute user/project hooks unless opted in.
+    pub hooks_config: Option<HooksPluginConfig>,
     /// Optional directory for persistent or ephemeral `session@1` ([`SessionPlugin`]).
     pub session_dir: Option<PathBuf>,
     /// When `true`, `session_dir` is treated as ephemeral and removed off the Tokio executor via
@@ -145,6 +149,7 @@ impl Default for HostStackConfig {
             web_config: None,
             mount_context: true,
             context_config: json!({}),
+            hooks_config: None,
             session_dir: None,
             ephemeral_session_dir: false,
         }
@@ -372,6 +377,16 @@ pub async fn mount_host_stack(
         app.plugin(Arc::new(ContextPlugin::new()), cfg.context_config)
             .await
             .map_err(|e| HostStackError::Runtime(format!("mount context@1: {e}")))?;
+    }
+
+    // 7.5. Mount hooks@1 when requested (default enabled by CLI unless `--no-hooks`).
+    if let Some(mut hooks_cfg) = cfg.hooks_config.take() {
+        if hooks_cfg.workspace_root.is_none() {
+            hooks_cfg.workspace_root = canonical_workspace_str.clone();
+        }
+        app.plugin(Arc::new(HooksPlugin::new(hooks_cfg)), Value::Null)
+            .await
+            .map_err(|e| HostStackError::Runtime(format!("mount hooks@1: {e}")))?;
     }
 
     Ok(HostStackHandle {

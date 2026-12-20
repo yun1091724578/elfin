@@ -399,7 +399,7 @@ pub(super) fn is_exploration(name: &str) -> bool {
 }
 
 /// Consecutive lookups occupy one scrollback row. Individual entries remain in Ctrl+O.
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Exploration {
     reads: usize,
     searches: usize,

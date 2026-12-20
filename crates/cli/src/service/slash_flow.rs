@@ -470,6 +470,9 @@ impl CliService {
             SlashCommand::Web(action) => {
                 self.handle_web_slash_command(action, state).await;
             }
+            SlashCommand::Hooks(action) => {
+                self.handle_hooks_slash_command(action, state).await;
+            }
             SlashCommand::SwitchMode(mode) => {
                 let resolved =
                     resolve_ui_mode(mode, self.io.is_tty(), false, self.config.json_output);
@@ -494,6 +497,102 @@ impl CliService {
             }
         }
         SlashOutcome::Continue
+    }
+
+    async fn handle_hooks_slash_command(
+        &self,
+        action: Option<String>,
+        state: &mut InteractiveState,
+    ) {
+        let Some(ref client) = self.hooks_client else {
+            state
+                .renderer
+                .render_info("hooks@1 is not mounted (started with --no-hooks)");
+            return;
+        };
+        let opts = self.engine_call_opts();
+        match action.as_deref() {
+            None | Some("status") => match client.clone().with_options(opts).status().await {
+                Ok(status) => {
+                    let mut lines = Vec::new();
+                    lines.push(format!(
+                        "hooks: {} ({} rule(s))",
+                        if status.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        status.rules.len()
+                    ));
+                    if let Some(f) = status.user_file {
+                        lines.push(format!("  user: {f}"));
+                    }
+                    if let Some(f) = status.project_file {
+                        let trust = if status.project_trusted {
+                            "trusted"
+                        } else {
+                            "untrusted — run `/hooks trust`"
+                        };
+                        let short = status
+                            .project_sha256
+                            .as_deref()
+                            .map(|s| &s[..12.min(s.len())])
+                            .unwrap_or("-");
+                        lines.push(format!("  project: {f} [{trust}, sha256={short}]"));
+                    }
+                    for r in status.rules {
+                        let scope = match r.scope {
+                            elfin_ir::HookScope::User => "user",
+                            elfin_ir::HookScope::Project => "project",
+                        };
+                        let trust_tag = if r.trusted { "" } else { " [untrusted]" };
+                        let mut env_notes = Vec::new();
+                        if r.inherit_all_env {
+                            env_notes.push("inherit_all_env=true".to_string());
+                        }
+                        if !r.env_keys.is_empty() {
+                            env_notes.push(format!("env=[{}]", r.env_keys.join(",")));
+                        }
+                        let env_suffix = if env_notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {}", env_notes.join(", "))
+                        };
+                        let matcher = r.matcher.as_deref().unwrap_or("*");
+                        lines.push(format!(
+                            "  - [{} / {scope}] {} (matcher={matcher}, {:?}, {}ms{env_suffix}){trust_tag}: {}",
+                            r.event.display_name(),
+                            r.id,
+                            r.failure_policy,
+                            r.timeout_ms,
+                            r.command_preview
+                        ));
+                    }
+                    for w in status.warnings {
+                        lines.push(format!("  warning: {w}"));
+                    }
+                    state.renderer.render_info(&lines.join("\n"));
+                }
+                Err(err) => state
+                    .renderer
+                    .render_error(&format!("hooks@1::status failed: {err}")),
+            },
+            Some("trust") => match client.clone().with_options(opts).trust_project().await {
+                Ok(res) => state.renderer.render_info(&res.message),
+                Err(err) => state
+                    .renderer
+                    .render_error(&format!("hooks@1::trust_project failed: {err}")),
+            },
+            Some("revoke") => match client.clone().with_options(opts).revoke_project().await {
+                Ok(res) => state.renderer.render_info(&res.message),
+                Err(err) => state
+                    .renderer
+                    .render_error(&format!("hooks@1::revoke_project failed: {err}")),
+            },
+            Some(other) => state.renderer.render_error(&format!(
+                "usage: /hooks [status|trust|revoke] (got `{other}`)"
+            )),
+        }
     }
 
     async fn handle_web_slash_command(&self, action: Option<String>, state: &mut InteractiveState) {

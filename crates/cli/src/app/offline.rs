@@ -1,5 +1,10 @@
 use crate::config::CliArgs;
 
+// A verified offline evaluation must never run host-side lifecycle commands.
+pub(super) fn hook_config(args: &CliArgs) -> Option<elfin_hooks::HooksPluginConfig> {
+    (!args.no_hooks && !args.require_offline_tools).then(elfin_hooks::HooksPluginConfig::default)
+}
+
 pub(super) fn validate_offline_request(args: &CliArgs) -> Result<(), String> {
     if args.json_output
         && args.no_web
@@ -47,6 +52,12 @@ fn offline_eval_requires_auto_and_full_runtime_isolation() {
         access_profile: Some(elfin_ir::AccessProfile::Standard),
         ..Default::default()
     };
+    assert!(hook_config(&args).is_some());
+    args.no_hooks = true;
+    assert!(hook_config(&args).is_none());
+    args.no_hooks = false;
+    args.require_offline_tools = true;
+    assert!(hook_config(&args).is_none());
     validate_offline_request(&args).unwrap();
     args.sandbox_allow_domains.push("example.org".into());
     assert!(validate_offline_request(&args).is_err());

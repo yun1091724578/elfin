@@ -6,6 +6,7 @@ members = [
     "crates/contracts",
     "crates/context",
     "crates/permission",
+    "crates/hooks",
     "crates/provider",
     "crates/tools",
     "crates/web",
@@ -19,13 +20,14 @@ members = [
     "xtask",
 ]
 # Default bare `cargo check` / `cargo build` targets core product crates;
-# `--workspace` (and `xtask ci`) continues to build and test all 16 members.
+# `--workspace` (and `xtask ci`) continues to build and test all 17 members.
 default-members = [
     "crates/fs-util",
     "crates/agent-ir",
     "crates/contracts",
     "crates/context",
     "crates/permission",
+    "crates/hooks",
     "crates/provider",
     "crates/tools",
     "crates/web",
@@ -48,6 +50,7 @@ elfin-ir = { path = "crates/agent-ir" }
 elfin-contracts = { path = "crates/contracts" }
 elfin-context = { path = "crates/context" }
 elfin-permission = { path = "crates/permission" }
+elfin-hooks = { path = "crates/hooks" }
 elfin-provider = { path = "crates/provider" }
 elfin-tools = { path = "crates/tools" }
 elfin-web = { path = "crates/web" }

@@ -151,8 +151,12 @@ pub(super) fn render_banner(
                 field(
                     "Session",
                     &format!(
-                        "{} turns · {} in · {} out",
-                        state.total_turns, state.total_in, state.total_out
+                        "{} turns · {} in · {} out · {} cached ({})",
+                        state.total_turns,
+                        state.total_in,
+                        state.total_out,
+                        state.total_cache_read,
+                        super::format::cache_hit_display(state.total_in, state.total_cache_read)
                     ),
                 );
             }

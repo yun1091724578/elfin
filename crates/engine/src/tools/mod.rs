@@ -1,7 +1,11 @@
+mod barrier;
+mod catalog;
 mod output;
 pub(crate) mod timing;
 use timing::ShellStage;
 
+pub(crate) use barrier::{partition_barrier_segments, BarrierSegment, PendingCall};
+pub(crate) use catalog::FrozenToolCatalog;
 pub(crate) use output::{
     after_tool, enforce_turn_tool_output_budget, finalize_tool_output, sanitize_tool_output,
     StreamingDeltaRedactor,
@@ -19,8 +23,8 @@ use corin::core::{CallOptions, CancelToken, Ctx};
 use elfin_contracts::{PermissionContractClient, ToolsContractClient};
 use elfin_ir::{
     PermissionCheckRequest, PermissionDecision, ToolDefinition, ToolExecutionOutput,
-    ToolExecutionRequest, ToolOutputStreamKind, ToolResultMessage, ToolSpec, ToolStreamFrame,
-    UserContent, PERMISSION_SERVICE_KEY,
+    ToolExecutionRequest, ToolOutputStreamKind, ToolResultMessage, ToolStreamFrame, UserContent,
+    PERMISSION_SERVICE_KEY,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,39 +39,6 @@ pub const TOOL_ARGS_REWRITTEN_NOTICE: &str = "[policy: tool arguments rewritten 
 /// that finishes right before its per-tool execution timeout is never misclassified as
 /// `[TOOL_OUTCOME_UNKNOWN]` due to an already-expired execution deadline.
 const AFTER_TOOL_GRACE_WINDOW: Duration = Duration::from_secs(5);
-
-/// Per-run immutable snapshot of registered tools sorted canonically by tool name
-/// to preserve KV-cache prefix stability across every turn of a run.
-#[derive(Debug, Clone)]
-pub(crate) struct FrozenToolCatalog {
-    pub(crate) service_available: bool,
-    pub(crate) read_only_mode: bool,
-    pub(crate) definitions: Vec<ToolDefinition>,
-    by_name: BTreeMap<String, ToolSpec>,
-    filtered_write_tools: BTreeSet<String>,
-}
-
-impl FrozenToolCatalog {
-    pub(crate) fn empty(service_available: bool) -> Self {
-        Self {
-            service_available,
-            read_only_mode: false,
-            definitions: Vec::new(),
-            by_name: BTreeMap::new(),
-            filtered_write_tools: BTreeSet::new(),
-        }
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.by_name.get(name)
-    }
-
-    pub(crate) fn is_parallel_safe(&self, name: &str) -> bool {
-        self.by_name
-            .get(name)
-            .is_some_and(|spec| spec.parallel_safe)
-    }
-}
 
 /// Snapshot `tools@1::list` once at the start of a run, sort deterministically by `name`,
 /// optionally hide all non-`read_only` tools when `read_only_mode` is enabled, and fail closed
@@ -122,51 +93,6 @@ pub(crate) async fn snapshot_tool_catalog(
         by_name,
         filtered_write_tools,
     })
-}
-
-/// Extracted executable tool call from a completed assistant message.
-#[derive(Debug, Clone)]
-pub(crate) struct PendingCall {
-    pub(crate) index: usize,
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) arguments: Value,
-    pub(crate) parse_error: Option<String>,
-}
-
-/// Contiguous segment of tool calls for barrier-partitioned execution:
-/// either a parallel batch of `parallel_safe == true` calls or a single serial barrier call.
-#[derive(Debug)]
-pub(crate) struct BarrierSegment {
-    pub(crate) parallel: bool,
-    pub(crate) calls: Vec<PendingCall>,
-}
-
-/// Partition calls into contiguous parallel-safe batches separated by serial barriers.
-pub(crate) fn partition_barrier_segments(
-    calls: &[PendingCall],
-    catalog: &FrozenToolCatalog,
-) -> Vec<BarrierSegment> {
-    let mut segments: Vec<BarrierSegment> = Vec::new();
-    for call in calls {
-        // Calls that fail pre-validation (parse_error / unknown tool / missing service) are pure
-        // synthetic rejections with zero side effects; treating unknown/invalid calls as serial
-        // keeps ordering trivial while valid parallel tools group together cleanly.
-        let parallel = call.parse_error.is_none()
-            && catalog.service_available
-            && catalog.is_parallel_safe(&call.name);
-        if parallel {
-            if let Some(last) = segments.last_mut().filter(|s| s.parallel) {
-                last.calls.push(call.clone());
-                continue;
-            }
-        }
-        segments.push(BarrierSegment {
-            parallel,
-            calls: vec![call.clone()],
-        });
-    }
-    segments
 }
 
 /// Synchronous pre-dispatch validation seam: validates call arguments, tool existence,
@@ -255,6 +181,7 @@ pub(crate) struct ExecutedToolResult {
     pub metadata: Option<serde_json::Value>,
     pub dispatched: bool,
     pub duration_ms: u64,
+    pub hook_records: Vec<elfin_ir::HookExecutionRecord>,
 }
 
 impl ExecutedToolResult {
@@ -264,6 +191,7 @@ impl ExecutedToolResult {
             metadata: None,
             dispatched: false,
             duration_ms: 0,
+            hook_records: Vec::new(),
         }
     }
 
@@ -276,6 +204,7 @@ impl ExecutedToolResult {
             metadata: None,
             dispatched: true,
             duration_ms,
+            hook_records: Vec::new(),
         }
     }
 }
@@ -290,6 +219,8 @@ struct AuthorizedToolCall {
     deadline: Option<tokio::time::Instant>,
     tool_cancel: CancelToken,
     args_rewritten: bool,
+    pre_hook_context: Vec<String>,
+    pre_hook_records: Vec<elfin_ir::HookExecutionRecord>,
 }
 
 fn not_started_err(call: &PendingCall, reason: &str, clock: &dyn Clock) -> Box<ExecutedToolResult> {
@@ -396,6 +327,87 @@ async fn authorize_tool_call(
         }
     }
 
+    let mut pre_hook_context = Vec::new();
+    let mut pre_hook_records = Vec::new();
+    if env.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some() {
+        let hook_req = elfin_ir::HookRunRequest {
+            event: elfin_ir::HookEvent::PreToolUse,
+            session_id: tool_ctx.session_id.clone(),
+            run_id: tool_ctx.run_id.clone(),
+            turn: Some(tool_ctx.turn),
+            tool_call_id: Some(tool_ctx.tool_call_id.clone()),
+            tool_name: Some(tool_ctx.tool_name.clone()),
+            tool_input: Some(tool_ctx.arguments.clone()),
+            tool_output: None,
+            is_error: false,
+            stop_reason: None,
+            stop_hook_active: false,
+        };
+        match crate::policy::hooks::run_hooks_if_mounted(env.ctx, hook_req, &tool_cancel).await {
+            Ok(outcome) => {
+                pre_hook_records = outcome.records;
+                if let Some(updated) = outcome.updated_input {
+                    if !updated.is_object() {
+                        let mut denied = deny_before_execution(
+                            env,
+                            call,
+                            format!(
+                                "PreToolUse hook returned non-object `updated_input` for `{}`",
+                                call.name
+                            ),
+                        );
+                        denied.message.context_blocks.extend(pre_hook_context);
+                        denied.hook_records = pre_hook_records;
+                        return Err(denied);
+                    }
+                    args_rewritten |= updated != tool_ctx.arguments;
+                    tool_ctx.arguments = updated;
+                }
+                pre_hook_context.extend(
+                    outcome
+                        .additional_context
+                        .into_iter()
+                        .map(|s| crate::policy::hooks::sanitize_hook_context_block(&s)),
+                );
+                if outcome.decision != elfin_ir::HookDecision::Allow {
+                    let reason = outcome
+                        .reason
+                        .map(|r| crate::policy::hooks::sanitize_hook_context_block(&r))
+                        .unwrap_or_else(|| format!("PreToolUse hook blocked `{}`", call.name));
+                    let mut denied = deny_before_execution(env, call, reason);
+                    denied.message.context_blocks.extend(pre_hook_context);
+                    denied.hook_records = pre_hook_records;
+                    return Err(denied);
+                }
+            }
+            Err(crate::policy::hooks::HookCallError::TimedOut(msg)) => {
+                tool_cancel.cancel();
+                let mut err = not_started_err(
+                    call,
+                    &format!("tool `{}` PreToolUse hook timed out: {msg}", call.name),
+                    env.clock,
+                );
+                err.hook_records = pre_hook_records;
+                return Err(err);
+            }
+            Err(crate::policy::hooks::HookCallError::Cancelled(msg)) => {
+                let mut err = not_started_err(
+                    call,
+                    &format!(
+                        "tool `{}` PreToolUse hook cancelled before execution: {msg}",
+                        call.name
+                    ),
+                    env.clock,
+                );
+                err.hook_records = pre_hook_records;
+                return Err(err);
+            }
+            Err(crate::policy::hooks::HookCallError::Failed(reason)) => {
+                return Err(deny_before_execution(env, call, reason));
+            }
+        }
+    }
+
     let mut permission_token: Option<String> = None;
     if env.ctx.get(PERMISSION_SERVICE_KEY).is_some() {
         let perm_req = PermissionCheckRequest {
@@ -461,7 +473,10 @@ async fn authorize_tool_call(
                 permission_token = decision_token;
             }
             Ok(PermissionDecision::Deny { reason, .. }) => {
-                return Err(deny_before_execution(env, call, reason));
+                let mut denied = deny_before_execution(env, call, reason);
+                denied.message.context_blocks.extend(pre_hook_context);
+                denied.hook_records = pre_hook_records;
+                return Err(denied);
             }
             Err(err) => {
                 let payload = corin::core::to_error_payload(err.as_ref());
@@ -483,11 +498,14 @@ async fn authorize_tool_call(
                     );
                     return Err(not_started_err(call, &msg, env.clock));
                 }
-                return Err(deny_before_execution(
+                let mut denied = deny_before_execution(
                     env,
                     call,
                     format!("permission@1 error (fail-closed): {}", payload.error),
-                ));
+                );
+                denied.message.context_blocks.extend(pre_hook_context);
+                denied.hook_records = pre_hook_records;
+                return Err(denied);
             }
         }
     }
@@ -500,6 +518,8 @@ async fn authorize_tool_call(
         deadline: exec_deadline,
         tool_cancel,
         args_rewritten,
+        pre_hook_context,
+        pre_hook_records,
     })
 }
 
@@ -621,6 +641,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
     // is never downgraded to `[TOOL_OUTCOME_UNKNOWN]`. `auth.tool_cancel` is still passed into
     // `after_tool` and externally bounded by `spawn_tool_call`'s `cancel_grace`.
     let after_deadline = tokio::time::Instant::now() + AFTER_TOOL_GRACE_WINDOW;
+    let after_tool_ctx = auth.tool_ctx.clone();
     let after_fut = env
         .tool_policy
         .after_tool(auth.tool_ctx, output, auth.tool_cancel.clone());
@@ -647,8 +668,57 @@ pub(crate) async fn execute_single_tool_with_deltas(
             UserContent::text(format!("{TOOL_ARGS_REWRITTEN_NOTICE}\n")),
         );
     }
+    output.context_blocks.extend(auth.pre_hook_context);
+    let mut hook_records = auth.pre_hook_records;
+    if env.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some() {
+        let out_text = output
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                UserContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let post_req = elfin_ir::HookRunRequest {
+            event: elfin_ir::HookEvent::PostToolUse,
+            session_id: after_tool_ctx.session_id.clone(),
+            run_id: after_tool_ctx.run_id.clone(),
+            turn: Some(after_tool_ctx.turn),
+            tool_call_id: Some(after_tool_ctx.tool_call_id.clone()),
+            tool_name: Some(after_tool_ctx.tool_name.clone()),
+            tool_input: Some(after_tool_ctx.arguments.clone()),
+            tool_output: Some(out_text),
+            is_error: output.is_error,
+            stop_reason: None,
+            stop_hook_active: false,
+        };
+        if let Ok(outcome) =
+            crate::policy::hooks::run_hooks_if_mounted(env.ctx, post_req, &auth.tool_cancel).await
+        {
+            hook_records.extend(outcome.records);
+            output.context_blocks.extend(
+                outcome
+                    .additional_context
+                    .into_iter()
+                    .map(|s| crate::policy::hooks::sanitize_hook_context_block(&s)),
+            );
+            if outcome.decision != elfin_ir::HookDecision::Allow {
+                output.is_error = true;
+                let reason = outcome
+                    .reason
+                    .map(|r| crate::policy::hooks::sanitize_hook_context_block(&r))
+                    .unwrap_or_else(|| format!("PostToolUse hook blocked `{}`", call.name));
+                output
+                    .content
+                    .push(UserContent::text(format!("\n[PostToolUse hook]: {reason}")));
+            }
+        }
+    }
     let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
-    build_tool_result(call, output, env.clock, true, duration_ms)
+    let mut result = build_tool_result(call, output, env.clock, true, duration_ms);
+    result.hook_records = hook_records;
+    result
 }
 
 /// Ask `permission@1::evaluate` (which enforces Hard Deny and delegates to `approval@1::decide`)
@@ -891,6 +961,7 @@ fn build_tool_result(
         metadata: output.metadata,
         dispatched,
         duration_ms,
+        hook_records: Vec::new(),
     }
 }
 

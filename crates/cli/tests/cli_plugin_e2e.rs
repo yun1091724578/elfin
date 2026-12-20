@@ -310,7 +310,7 @@ async fn silent_background_poll_repaints_before_exit_and_preserves_the_final_ans
     let out = io.out.lock().unwrap().clone();
     assert_eq!(summary.assistant_text, "poll completed", "{out:?}");
     let (live, after) = out
-        .split_once("proc_1 exited(0)")
+        .split_once(") exited(0)")
         .unwrap_or_else(|| panic!("{out:?}"));
     assert!(live.contains("proc_1 running"), "{live:?}");
     assert!(
