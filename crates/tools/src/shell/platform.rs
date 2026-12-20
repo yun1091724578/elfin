@@ -367,7 +367,7 @@ fn default_unix_shell_program() -> &'static str {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::OnceLock;
     static DEFAULT: OnceLock<&'static str> = OnceLock::new();
-    *DEFAULT.get_or_init(|| {
+    DEFAULT.get_or_init(|| {
         let ok = |p: &str| {
             std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
         };
