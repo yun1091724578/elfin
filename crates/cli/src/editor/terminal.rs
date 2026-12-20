@@ -1,7 +1,7 @@
 use super::guard::{RawModeGuard, SteerPromptGuard, SyncOutputGuard};
 use super::state::{
-    char_display_width, display_width, mask_sensitive_input, sanitize_terminal_text, EditorState,
-    PromptOutcome,
+    char_display_width, clamp_banner_line, mask_sensitive_input, sanitize_terminal_text,
+    EditorState, PromptOutcome,
 };
 use corin::core::sync::{Condvar, Mutex};
 use corin::core::CancelToken;
@@ -134,21 +134,40 @@ fn redraw_editor(
     }
 
     let mut comp_rows = 0u16;
-    for (idx, item) in state.completions().iter().enumerate() {
-        let marker = if idx == state.completion_idx() {
-            "▸"
+    let slots = size()
+        .map(|(_, h)| h.saturating_sub(total_text_rows.saturating_add(2)) as usize)
+        .unwrap_or(6);
+    let offset = (state.completion_idx() + 1).saturating_sub(slots);
+    for (idx, item) in state
+        .completions()
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(slots)
+    {
+        let selected = idx == state.completion_idx();
+        let label = clamp_banner_line(
+            &sanitize_terminal_text(&item.label),
+            term_w.saturating_sub(5),
+        );
+        comp_rows += 1;
+        if selected {
+            let _ = write!(out, "  \x1b[1;36m› {label}\x1b[0m\r\n");
         } else {
-            " "
-        };
-        let clean_label = sanitize_terminal_text(&item.label);
-        let (wrapped, _) = measure_wrapped_line(4, &clean_label, term_w);
-        comp_rows = comp_rows.saturating_add(wrapped);
-        let _ = write!(out, "  \x1b[36m{marker} {clean_label}\x1b[0m\r\n");
+            let _ = write!(out, "    {label}\r\n");
+        }
     }
-
-    let clean_hint = sanitize_terminal_text(mode_hint);
-    let (hint_rows, _) = measure_wrapped_line(2, &clean_hint, term_w);
-    let _ = write!(out, "  \x1b[2m{clean_hint}\x1b[0m");
+    let hint = if comp_rows > 0 {
+        crate::ui_text::tr(
+            "↑↓ select   Tab insert   Esc close",
+            "↑↓ 选择   Tab 补全   Esc 收起",
+        )
+    } else {
+        mode_hint
+    };
+    let clean_hint = clamp_banner_line(&sanitize_terminal_text(hint), term_w.saturating_sub(3));
+    let hint_rows = 1;
+    let _ = write!(out, "  \x1b[90m{clean_hint}\x1b[0m");
     let total_rows = total_text_rows
         .saturating_add(comp_rows)
         .saturating_add(hint_rows);
@@ -240,10 +259,15 @@ pub fn read_prompt_crossterm_with_prefill(
         }
         let mut dirty = false;
         let mut burst_buf = String::new();
+        let mut pending = None;
+        let mut refresh_completions = false;
         // Coalesce rapid pasted events (Windows ConPTY delivers pastes as bursts of Key events)
         // into a single paste insertion & single redraw.
         loop {
-            let ev = read().map_err(|e| format!("read event: {e}"))?;
+            let ev = match pending.take() {
+                Some(event) => event,
+                None => read().map_err(|e| format!("read event: {e}"))?,
+            };
             let now = Instant::now();
             match ev {
                 Event::Resize(_, _) => {
@@ -254,6 +278,7 @@ pub fn read_prompt_crossterm_with_prefill(
                         state.insert_pasted(&burst_buf);
                         burst_buf.clear();
                     }
+                    refresh_completions = true;
                     let clean = sanitize_terminal_text(&pasted);
                     state.insert_pasted(&clean);
                     last_char_at = Some(now);
@@ -270,6 +295,11 @@ pub fn read_prompt_crossterm_with_prefill(
                     let shift = modifiers.contains(KeyModifiers::SHIFT);
                     let alt = modifiers.contains(KeyModifiers::ALT);
 
+                    refresh_completions = match code {
+                        KeyCode::Up | KeyCode::Down => state.completions().is_empty(),
+                        KeyCode::Esc | KeyCode::Tab => false,
+                        _ => true,
+                    };
                     let is_burst_text_key = matches!(code, KeyCode::Char(_) if !ctrl && !alt)
                         || (matches!(code, KeyCode::Enter) && !shift && !alt && !ctrl);
                     if !is_burst_text_key && !burst_buf.is_empty() {
@@ -287,13 +317,31 @@ pub fn read_prompt_crossterm_with_prefill(
                             state.insert_newline();
                             dirty = true;
                         }
-                        KeyCode::Char('j') if ctrl => {
+                        KeyCode::Char('j' | 'n') if ctrl => {
                             state.insert_newline();
                             dirty = true;
                         }
                         KeyCode::Enter => {
                             let since_last = last_char_at.map(|t| now.saturating_duration_since(t));
-                            let has_queued = poll(Duration::from_millis(10)).unwrap_or(false);
+                            // Windows queues a release even for a single Enter. Only
+                            // look past releases and preserve the next input for the burst.
+                            let deadline = now + Duration::from_millis(10);
+                            while poll(deadline.saturating_duration_since(Instant::now()))
+                                .map_err(|e| format!("poll after Enter: {e}"))?
+                            {
+                                let next = read().map_err(|e| format!("read after Enter: {e}"))?;
+                                if !matches!(
+                                    next,
+                                    Event::Key(KeyEvent {
+                                        kind: KeyEventKind::Release,
+                                        ..
+                                    })
+                                ) {
+                                    pending = Some(next);
+                                    break;
+                                }
+                            }
+                            let has_queued = pending.is_some();
                             if should_treat_enter_as_paste_newline(
                                 has_queued,
                                 burst_chars,
@@ -472,7 +520,7 @@ pub fn read_prompt_crossterm_with_prefill(
                 _ => {}
             }
 
-            if !poll(Duration::ZERO).unwrap_or(false) {
+            if pending.is_none() && !poll(Duration::ZERO).unwrap_or(false) {
                 break;
             }
         }
@@ -481,7 +529,9 @@ pub fn read_prompt_crossterm_with_prefill(
             burst_buf.clear();
         }
         if dirty {
-            state.update_completions(slash_cmds, workspace_files);
+            if refresh_completions {
+                state.update_completions(slash_cmds, workspace_files);
+            }
             rendered = redraw_editor(
                 &mut out,
                 &rendered,
@@ -543,14 +593,9 @@ pub fn select_menu_crossterm(
     let clean_items: Vec<String> = items.iter().map(|s| sanitize_terminal_text(s)).collect();
     let compute_rows = || -> u16 {
         let term_w = size().map(|(w, _)| usize::from(w).max(20)).unwrap_or(80);
-        let mut rows = display_width(&clean_title).max(1).div_ceil(term_w) as u16;
+        let mut rows = measure_wrapped_line(0, &clean_title, term_w).0;
         for item in &clean_items {
-            rows = rows.saturating_add(
-                4usize
-                    .saturating_add(display_width(item))
-                    .max(1)
-                    .div_ceil(term_w) as u16,
-            );
+            rows = rows.saturating_add(measure_wrapped_line(4, item, term_w).0);
         }
         rows.saturating_add(1)
     };
@@ -573,7 +618,11 @@ pub fn select_menu_crossterm(
                 let _ = write!(out, "    {item}\r\n");
             }
         }
-        let _ = write!(out, "  \x1b[2m↑/↓: move | Enter: select | Esc: back\x1b[0m");
+        let hint = crate::ui_text::tr(
+            "↑↓ move   Enter select   Esc back",
+            "↑↓ 移动   Enter 选择   Esc 返回",
+        );
+        let _ = write!(out, "  \x1b[90m{hint}\x1b[0m");
         let _ = out.flush();
     };
 
@@ -737,7 +786,13 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
             }
         }
         match poll(Duration::from_millis(40)) {
-            Ok(true) if !sync.paused.load(Ordering::Acquire) => {
+            // A completed turn can stop the watcher while poll is blocked.
+            // Leave the first key for the next prompt in that case.
+            Ok(true)
+                if !sync.paused.load(Ordering::Acquire)
+                    && !sync.stop.load(Ordering::Acquire)
+                    && !cancel.is_cancelled() =>
+            {
                 if let Ok(Event::Key(KeyEvent {
                     code,
                     modifiers,

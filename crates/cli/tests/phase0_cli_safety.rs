@@ -160,7 +160,7 @@ async fn e2e_sanitizes_prompt_prefix_scripted_echo_and_approval_bidi_osc52() {
         false,
     );
 
-    // 1. prompt_prefix strips OSC 52, CSI, Bidi overrides, and Unicode Tags from session_id.
+    // 1. No session data belongs on the input line, including terminal control sequences.
     let prefix = renderer.prompt_prefix("sess\x1b]52;c;YWJj\x07\x1b[2J\u{202E}evil\u{E0041}");
     assert!(
         !prefix.contains("\x1b]52;")
@@ -169,7 +169,7 @@ async fn e2e_sanitizes_prompt_prefix_scripted_echo_and_approval_bidi_osc52() {
             && !prefix.contains('\u{E0041}'),
         "prompt_prefix must sanitize session_id: {prefix:?}"
     );
-    assert!(prefix.contains("[sessevil]"), "{prefix:?}");
+    assert_eq!(prefix, "  › ");
 
     // 2. Approval prompt strips Bidi Trojan-Source overrides/isolates & Tags.
     let approval_provider = TerminalApprovalProvider::new(Arc::clone(&io) as Arc<dyn TerminalIo>);

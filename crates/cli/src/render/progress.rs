@@ -164,7 +164,12 @@ impl Progress {
         }
         let Some(call) = self.active.first() else {
             let elapsed = age(self.waiting_for_model?);
-            return (elapsed >= 5).then(|| format!("waiting for model · {elapsed}s"));
+            let label = if plain {
+                "waiting for model"
+            } else {
+                crate::ui_text::tr("waiting for model", "等待模型回复")
+            };
+            return (!plain || elapsed >= 5).then(|| format!("{label} · {elapsed}s"));
         };
         let elapsed = age(call.started);
         if plain && elapsed < 3 {
@@ -205,6 +210,15 @@ mod tests {
         Arc, Mutex,
     };
     use std::time::Duration;
+
+    #[test]
+    fn tui_reports_wait_immediately_and_plain_output_stays_quiet() {
+        let mut progress = Progress::default();
+        let now = Instant::now();
+        progress.observe(&AgentEvent::TurnStarted { turn: 1 }, now);
+        assert!(progress.line(now, false).unwrap().contains("0s"));
+        assert!(progress.line(now, true).is_none());
+    }
 
     fn start(id: &str, name: &str) -> AgentEvent {
         AgentEvent::ToolCallStarted {
@@ -351,12 +365,14 @@ mod tests {
         turn.progress
             .observe(&AgentEvent::TurnStarted { turn: 1 }, base);
         turn.paint_progress(base + Duration::from_secs(4));
+        let shown = io.out.lock().unwrap().clone();
+        assert!(shown.contains("4s") && shown.contains("Esc"));
         io.prompt.store(true, Ordering::Release);
         turn.paint_progress(base + Duration::from_secs(6));
-        assert!(io.out.lock().unwrap().is_empty());
+        assert_eq!(*io.out.lock().unwrap(), shown);
         io.prompt.store(false, Ordering::Release);
         turn.paint_progress(base + Duration::from_secs(7));
-        assert!(io.out.lock().unwrap().contains("waiting for model"));
+        assert!(io.out.lock().unwrap().contains("7s"));
         let result = serde_json::from_value(serde_json::json!({
             "session_id":"s", "run_id":"r", "status":"cancelled", "turns":1,
             "tool_calls":0, "usage":{}

@@ -9,8 +9,8 @@ pub(crate) use guard::{
 };
 pub use guard::{is_raw_mode_active, restore_terminal_state};
 pub use state::{
-    append_history_sync, char_display_width, default_history_path, display_width,
-    load_history_sync, mask_sensitive_input, sanitize_terminal_text,
+    append_history_sync, char_display_width, clamp_banner_line, default_history_path,
+    display_width, load_history_sync, mask_sensitive_input, sanitize_terminal_text,
     scan_workspace_files_cancellable, scan_workspace_files_sync, should_record_history,
     CompletionItem, EditorState, PromptOutcome,
 };
@@ -24,6 +24,40 @@ pub use terminal::{
 mod tests {
     use super::state::active_at_token;
     use super::*;
+
+    #[test]
+    fn slash_opens_with_getting_started_actions_and_tab_inserts_without_submitting() {
+        let mut state = EditorState::new(vec![]);
+        state.insert_str("/");
+        state.update_completions(crate::commands::SLASH_COMMAND_CATALOG, &[]);
+        assert_eq!(
+            state
+                .completions()
+                .iter()
+                .map(|x| x.insert.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/help",
+                "/settings setup",
+                "/model",
+                "/permissions",
+                "/resume",
+                "/new"
+            ]
+        );
+        state.next_completion();
+        assert!(state.accept_completion());
+        assert_eq!(state.text(), "/settings setup");
+        assert!(state.completions().is_empty());
+    }
+
+    #[test]
+    fn clipped_hints_fit_wide_character_boundaries() {
+        for width in 0..40 {
+            let clipped = clamp_banner_line("↑↓ 选择   Tab 补全   Esc 收起", width);
+            assert!(display_width(&clipped) <= width, "{clipped}");
+        }
+    }
 
     #[test]
     fn sanitize_terminal_text_strips_ansi_csi_and_osc_sequences() {

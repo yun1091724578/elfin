@@ -47,6 +47,7 @@ pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
 async fn consume_engine_stream(
     stream: &mut AsyncStream,
     renderer: &mut TurnRenderer<'_>,
+    watch_stop: Option<&AtomicBool>,
 ) -> Result<RunResult, String> {
     let mut terminal = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -71,6 +72,11 @@ async fn consume_engine_stream(
         if let Some(result) = envelope.terminal_result() {
             if terminal.is_some() {
                 return Err("Protocol: engine run stream emitted multiple terminal results".into());
+            }
+            // The user can type as soon as completion is visible. Yield stdin
+            // before rendering that final event, even if stream close is delayed.
+            if let Some(stop) = watch_stop {
+                stop.store(true, Ordering::Release);
             }
             terminal = Some(result.clone());
         }
@@ -470,7 +476,8 @@ impl CliService {
             let stop_after = Arc::clone(&watch_stop);
             let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let stream_fut = async {
-                let result = consume_engine_stream(&mut stream, &mut turn_renderer).await;
+                let result =
+                    consume_engine_stream(&mut stream, &mut turn_renderer, Some(&stop_after)).await;
                 stop_after.store(true, Ordering::Release);
                 result
             };
@@ -491,7 +498,7 @@ impl CliService {
             let (result, _, _) = tokio::join!(stream_fut, watch_fut, steer_fut);
             result
         } else {
-            consume_engine_stream(&mut stream, &mut turn_renderer).await
+            consume_engine_stream(&mut stream, &mut turn_renderer, None).await
         };
         let (assistant_text, stats, last_error) = turn_renderer.finish();
 

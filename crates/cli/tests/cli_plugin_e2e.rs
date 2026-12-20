@@ -355,6 +355,8 @@ async fn cli_service_interactive_repl_commands_and_approval_flow() {
         true,
         &[
             "/help",
+            "/help all",
+            "/stats",
             "/model mock-chat",
             "/thinking",
             "/mode cli",
@@ -415,7 +417,9 @@ async fn cli_service_interactive_repl_commands_and_approval_flow() {
     assert_eq!(code, 0);
 
     let out = io.out.lock().unwrap().clone();
+    assert!(out.contains("/help all"));
     assert!(out.contains("Slash commands:"));
+    assert!(out.contains("0 turns · 0 in · 0 out"));
     assert!(out.contains("denied ok"));
     assert!(out.contains("approved ok"));
 
@@ -760,7 +764,10 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
     assert_eq!(perm_plugin.mode(), Some(PermissionMode::BypassPermissions));
 
     let out = io.out.lock().unwrap().clone();
-    assert!(out.contains("perm: auto"), "{out}");
+    assert!(
+        out.contains("approval auto") || out.contains("审批 auto"),
+        "{out}"
+    );
     assert!(out.contains("permission mode -> accept-edits"), "{out}");
     assert!(
         out.contains("permission mode -> bypass-permissions"),
@@ -1820,7 +1827,7 @@ async fn cli_tui_new_clears_screen_redraws_banner_and_isolates_context() {
         "/new in TUI mode must clear the viewport and redraw banner: {out}"
     );
     assert!(
-        out.contains("session: fresh-2")
+        out.matches("Elfin  v").count() >= 2
             && out.contains("new session -> `fresh-2` (fresh context)"),
         "refreshed TUI banner and notice for fresh-2 expected: {out}"
     );

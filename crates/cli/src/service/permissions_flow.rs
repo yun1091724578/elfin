@@ -5,6 +5,7 @@ use super::core::{CliService, PermissionMode};
 use super::slash_flow::InteractiveState;
 use crate::render::{HeaderState, Renderer};
 use crate::settings::{save_settings_sync, CliSettings};
+use crate::ui_text::tr;
 use corin::core::run_blocking_io;
 use corin::core::CancelToken;
 use std::path::Path;
@@ -51,21 +52,46 @@ impl CliService {
                 }
             }
             None => {
+                let tui = state.renderer.mode() == crate::config::ResolvedUiMode::Tui;
                 let mut items: Vec<String> = elfin_ir::AccessProfile::ALL
                     .into_iter()
                     .map(|p| {
                         let mark = if p == current_profile { " ●" } else { " ○" };
-                        format!("{mark} {} — {}", p.display_title(), p.description())
+                        if !tui {
+                            return format!("{mark} {} — {}", p.display_title(), p.description());
+                        }
+                        use elfin_ir::AccessProfile::*;
+                        let scope = match p {
+                            ReadOnly => tr("Sandbox, no edits or shell", "沙箱只读，禁写及 Shell"),
+                            Standard => tr("Sandbox, auto review", "工作区沙箱，智能审批"),
+                            FullAccess => tr("No sandbox, auto review", "关闭沙箱，保留智能审批"),
+                            FullAccessBypass => {
+                                tr("No sandbox or normal review", "关闭沙箱，跳过常规审批")
+                            }
+                        };
+                        format!("{mark} {:<12} {scope}", p.label())
                     })
                     .collect();
-                items.push("记住此项目的访问选择 (/permissions save)".to_string());
-                items.push("Inspect active rules & audit status (/permissions rules)".to_string());
-                items.push("Clear current session rules (/permissions clear)".to_string());
+                if tui {
+                    items.push(tr("Save access for project", "记住此项目的访问选择").to_string());
+                    items.push(tr("Inspect rules and audit", "查看规则和审计状态").to_string());
+                    items.push(tr("Clear session rules", "清除本次会话规则").to_string());
+                } else {
+                    items.push("记住此项目的访问选择 (/permissions save)".to_string());
+                    items.push(
+                        "Inspect active rules & audit status (/permissions rules)".to_string(),
+                    );
+                    items.push("Clear current session rules (/permissions clear)".to_string());
+                }
                 let tier_len = elfin_ir::AccessProfile::ALL.len();
                 match self
                     .io
                     .select_menu(
-                        "Permissions & Access (↑/↓ + Enter, Esc to cancel)",
+                        if tui {
+                            tr("Permissions & Access   ● current", "访问权限   ● 当前档位")
+                        } else {
+                            "Permissions & Access (↑/↓ + Enter, Esc to cancel)"
+                        },
                         &items,
                         self.lifecycle_cancel.clone(),
                     )

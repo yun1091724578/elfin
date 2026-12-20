@@ -30,6 +30,8 @@ pub enum SettingsCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
+    HelpAll,
+    Stats,
     Exit,
     New(Option<String>),
     Sessions,
@@ -70,10 +72,14 @@ macro_rules! slash_commands {
 }
 
 slash_commands! {
-    ("/help", "/help", "Show this help"),
+    ("/help", "/help [all]", "Getting started and shortcuts"),
+    ("/settings setup", "/settings setup", "Connect a model provider"),
+    ("/model", "/model [id|profile]", "Choose a model or profile"),
+    ("/permissions", "/permissions [tier|mode|save|rules|clear]", "Review access and approval rules"),
+    ("/resume", "/resume [id]", "Continue a saved session"),
+    ("/new", "/new [name]", "Start a fresh session"),
     ("/settings", "/settings", "Interactive settings menu"),
     ("/settings show", "/settings show", "Print current settings"),
-    ("/settings setup", "/settings setup", "Interactive wizard (base_url, api_key, model)"),
     ("/settings profile", "/settings profile [name]", "Manage or switch saved model profiles"),
     ("/settings base_url ", "/settings base_url [url]", "Set and persist base_url"),
     ("/settings api_key ", "/settings api_key [key]", "Set and persist api_key (or ${ENV_VAR})"),
@@ -82,9 +88,7 @@ slash_commands! {
     ("/settings api ", "/settings api [wire]", "Pick or set wire api (openai-completions|openai-responses|anthropic-messages)"),
     ("/settings permission_mode ", "/settings permission_mode [mode]", "Pick or set default permission mode (auto|accept-edits|bypass)"),
     ("/settings clear_key", "/settings clear_key", "Clear saved api_key"),
-    ("/permissions", "/permissions [tier|mode|save|rules|clear]", "Switch access tier (read-only|standard|full|full-bypass), save for project, or inspect rules"),
-    ("/model", "/model [id|profile]", "Open model/profile selector or switch immediately"),
-    ("/resume", "/resume [id]", "Open interactive session picker or resume <id>"),
+    ("/stats", "/stats", "Session and last turn metrics"),
     ("/copy", "/copy", "Copy last assistant reply to clipboard"),
     ("/expand", "/expand [id|all]", "Open clickable thinking/tool inspector (or Ctrl+O) or print item"),
     ("/thinking", "/thinking", "Toggle inline thinking expansion (collapsed by default)"),
@@ -92,14 +96,13 @@ slash_commands! {
     ("/clear", "/clear", "Clear screen only (use /new for a fresh session)"),
     ("/image ", "/image <path> [text]", "Attach a local image with optional prompt"),
     ("/sessions", "/sessions", "Browse and switch saved sessions"),
-    ("/switch", "/switch [id]", "Open session picker or switch to <id>"),
+    ("/switch", "/switch [id]", "Switch sessions"),
     ("/fork", "/fork [new_id]", "Fork current session (auto-named if omitted)"),
     ("/delete ", "/delete <id>", "Delete a session"),
     ("/compact", "/compact", "Compact current session history"),
     ("/shell", "/shell", "Toggle workspace shell tool"),
     ("/web", "/web [status|on|off|search|fetch]", "Inspect web status or toggle web search/fetch"),
     ("/reasoning ", "/reasoning [default|off|minimal|low|med|high|xhigh|max]", "Inspect or set reasoning effort"),
-    ("/new", "/new [name]", "Start a fresh session (clears screen & resets context)"),
     ("/exit", "/exit, /quit", "Exit elfin"),
 }
 
@@ -127,6 +130,12 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if !trimmed.starts_with('/') {
         return None;
+    }
+    if trimmed == "/stats" {
+        return Some(SlashCommand::Stats);
+    }
+    if trimmed == "/help all" {
+        return Some(SlashCommand::HelpAll);
     }
     if trimmed == "/help" || trimmed == "/?" {
         return Some(SlashCommand::Help);

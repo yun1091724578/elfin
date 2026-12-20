@@ -235,11 +235,8 @@ where
 {
     match (&item.kind, mode) {
         (FoldKind::Thinking, ResolvedUiMode::Tui) => {
-            let summary = item.header_summary();
-            style(
-                "2;3",
-                &format!("  ▸ {summary}  [Ctrl+O / /expand {}]\n", item.id),
-            )
+            let label = crate::ui_text::tr("Thought process", "推理过程");
+            style("90", &format!("  · {label}  #{}   Ctrl+O\n", item.id))
         }
         (FoldKind::Thinking, _) => {
             let summary = item.header_summary();
@@ -254,10 +251,31 @@ where
             },
             ResolvedUiMode::Tui,
         ) => {
-            let summary = item.header_summary();
-            let color = if *is_error { "31" } else { "2;33" };
-            let _ = (name, args_preview);
-            style(color, &format!("  ▸ {summary}\n"))
+            let (color, mark) = if *is_error {
+                ("31", "×")
+            } else {
+                ("32", "✓")
+            };
+            let clean = crate::tool_display::sanitize_line(name);
+            let label = match clean.as_str() {
+                "read_file" => crate::ui_text::tr("Read", "读取"),
+                "write_file" => crate::ui_text::tr("Write", "写入"),
+                "edit_file" => crate::ui_text::tr("Edit", "编辑"),
+                "list_dir" => crate::ui_text::tr("List", "列出"),
+                _ => &clean,
+            };
+            let preview = crate::tool_display::sanitize_line(args_preview);
+            let preview = preview.strip_prefix("path=").unwrap_or(&preview);
+            let cols = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w));
+            let body = crate::editor::clamp_banner_line(
+                &format!("{label}  #{id}  {preview}", id = item.id),
+                cols.saturating_sub(5),
+            );
+            format!(
+                "  {} {}\n",
+                style(color, mark),
+                style(if *is_error { "31" } else { "90" }, &body)
+            )
         }
         (
             FoldKind::ToolCall {
@@ -340,7 +358,8 @@ mod tests {
         );
         assert_eq!(tc.id, 2);
         let collapsed = format_collapsed_line(&tc, ResolvedUiMode::Tui, |_, s| s.to_string());
-        assert!(collapsed.contains("▸ [#2] tool: read_file path=src/lib.rs ✓"));
+        let label = crate::ui_text::tr("Read", "读取");
+        assert_eq!(collapsed, format!("  ✓ {label}  #2  src/lib.rs\n"));
 
         let expanded = format_expanded_block(&tc, ResolvedUiMode::Cli, |_, s| s.to_string());
         assert!(expanded.contains("tool: read_file (call_1) [ok]"));

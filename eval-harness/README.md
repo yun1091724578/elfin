@@ -195,3 +195,7 @@ Windows tracks symlink contents as inert text. Unix symlinks are rejected.
 Do not compare dependency availability to a preinstalled workspace without
 reporting the difference. Keep the native grader separate from the agent.
 Existing archived scripts with full host access are historical runs only.
+
+## Windows 交互终端回归
+
+安装测试依赖 `pywinpty` 和 `pyte` 后，运行 `python -B -X utf8 eval-harness/probe_terminal.py <elfin.exe 路径>`。探针在临时工作区中启动真实 ConPTY 进程，使用回环服务模拟模型。48、80、120 列覆盖中英文首屏、方向键选择、补全、Esc 收起、中文多行粘贴、换行、回车提交、等待反馈、文件读取和统计信息。探针不会加载个人配置或请求线上服务。

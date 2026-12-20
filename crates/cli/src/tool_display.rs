@@ -36,25 +36,7 @@ where
     out
 }
 
-/// Clamp a banner text line to at most `max_cols` display cells, appending `…` if truncated.
-pub fn clamp_banner_line(s: &str, max_cols: usize) -> String {
-    if crate::editor::display_width(s) <= max_cols {
-        return s.to_string();
-    }
-    let budget = max_cols.saturating_sub(1);
-    let mut out = String::new();
-    let mut cols = 0usize;
-    for ch in s.chars() {
-        let w = crate::editor::char_display_width(ch);
-        if cols + w > budget {
-            break;
-        }
-        out.push(ch);
-        cols += w;
-    }
-    out.push('…');
-    out
-}
+pub use crate::editor::clamp_banner_line;
 
 /// Format a finished tool call for Plain or TUI terminal output.
 ///

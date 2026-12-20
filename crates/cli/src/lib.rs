@@ -25,6 +25,7 @@ pub mod session_ux;
 pub mod settings;
 pub mod tool_display;
 pub mod trust;
+mod ui_text;
 pub mod web;
 
 pub use app::{bootstrap_app, bootstrap_app_with_cancel};

@@ -1,14 +1,17 @@
 use crate::config::ResolvedUiMode;
+#[cfg(test)]
 use crate::editor::display_width;
 use crate::fold::{
     format_collapsed_line, format_expanded_block, format_pretty_args, FoldItem, FoldStore,
 };
 use crate::io::TerminalIo;
 use crate::markdown::{sanitize_terminal_text, MarkdownStreamRenderer};
+use crate::ui_text::tr;
 use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, CompactionStage};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod header;
 mod progress;
 pub use crate::help::render_logo;
 
@@ -30,23 +33,7 @@ fn cache_hit_display(input_tokens: u64, cache_read_tokens: u64) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct HeaderState {
-    pub model: String,
-    pub session_id: String,
-    pub mode: ResolvedUiMode,
-    pub workspace: Option<String>,
-    pub isolated_tools: bool,
-    pub read_only: bool,
-    pub permission_mode: Option<elfin_ir::PermissionMode>,
-    pub sandbox_status: elfin_ir::SandboxStatusReport,
-    pub sandbox_proxy_summary: Option<String>,
-    pub ca_cert: Option<(String, elfin_provider::CaCertSource)>,
-    pub total_turns: u32,
-    pub total_in: u64,
-    pub total_out: u64,
-    pub total_cache_read: u64,
-}
+pub use header::HeaderState;
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnStats {
@@ -69,6 +56,7 @@ pub struct Renderer {
     sandbox_status: corin::core::sync::Mutex<Option<elfin_ir::SandboxStatusReport>>,
     sandbox_proxy_summary: Option<String>,
     folds: FoldStore,
+    last_metrics: corin::core::sync::Mutex<Option<String>>,
     access_gate: Option<Arc<crate::access::AccessGate>>,
 }
 
@@ -89,6 +77,7 @@ impl Renderer {
             sandbox_status: Default::default(),
             sandbox_proxy_summary: None,
             folds: FoldStore::new(),
+            last_metrics: Default::default(),
             access_gate: None,
         }
     }
@@ -183,132 +172,38 @@ impl Renderer {
         }
     }
 
-    pub fn render_banner(&self, state: &HeaderState) {
+    pub(crate) fn reset_session_display(&self) {
+        self.folds.clear();
+        *self.last_metrics.lock() = None;
+    }
+
+    pub(crate) fn render_stats(&self, state: &HeaderState) {
         if self.mode == ResolvedUiMode::Json {
             return;
         }
-        let model = sanitize_terminal_text(&state.model);
-        let session_id = sanitize_terminal_text(&state.session_id);
+        let id = sanitize_terminal_text(&state.session_id);
         let ws = sanitize_terminal_text(state.workspace.as_deref().unwrap_or("none"));
-        let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
-        let access = elfin_ir::AccessProfile::from_posture(
-            state.read_only,
-            state.sandbox_status.mode,
-            state.permission_mode.unwrap_or_default(),
-        )
-        .label();
-        let sandbox_badge = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
-            &state.sandbox_status,
-            state.sandbox_proxy_summary.as_deref(),
+        self.io.write_out(&format!(
+            "  session {id}\n  {ws}\n  {} turns · {} in · {} out · {} cached\n",
+            state.total_turns, state.total_in, state.total_out, state.total_cache_read
         ));
-        match self.mode {
-            ResolvedUiMode::Json => {}
-            ResolvedUiMode::Cli => {
-                let iso = if state.isolated_tools {
-                    " | tools=isolated"
-                } else {
-                    ""
-                };
-                let ro = if state.read_only { " | read-only" } else { "" };
-                self.io.write_out(&format!(
-                    "elfin cli | model={model} | session={session_id} | access={access} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
-                ));
-                if let Some((path, src)) = &state.ca_cert {
-                    let clean_ca = sanitize_terminal_text(path);
-                    self.io.write_out(&format!(
-                        "  [tls] custom CA: {clean_ca} (source: {})\n",
-                        src.label()
-                    ));
-                }
-                self.io.write_out(
-                    "Commands: /help | /resume | /new | /model | /settings | /permissions | /expand | /web | /fork | /compact | /clear | /exit\n\n",
-                );
-                self.io.flush();
-            }
-            ResolvedUiMode::Tui => {
-                let tools_tag = if state.isolated_tools {
-                    "isolated"
-                } else {
-                    "in-process"
-                };
-                let ro_tag = if state.read_only {
-                    "  |  read-only"
-                } else {
-                    ""
-                };
-                let title = " elfin ";
-                let line1 = format!(
-                    "model: {model}  |  session: {session_id}  |  access: {access}  |  perm: {perm}  |  tools: {tools_tag} ({ws}){ro_tag}"
-                );
-                let hit = cache_hit_display(state.total_in, state.total_cache_read);
-                let line2 = format!(
-                    "tokens: in={} out={} cache={} (hit {})  |  turns={}",
-                    state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
-                );
-                let line3 =
-                    "cmds: /help  /resume  /new  /model  /settings  /permissions  /expand  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
-                let max_inner = crossterm::terminal::size()
-                    .map(|(w, _)| usize::from(w).saturating_sub(4).max(36))
-                    .unwrap_or(usize::MAX);
-                let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
-                let sandbox_line =
-                    crate::tool_display::clamp_banner_line(&sandbox_badge, max_inner);
-                let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);
-                let line3 = crate::tool_display::clamp_banner_line(line3, max_inner);
-                let ca_line = state.ca_cert.as_ref().map(|(path, src)| {
-                    let clean_ca = sanitize_terminal_text(path);
-                    crate::tool_display::clamp_banner_line(
-                        &format!("custom CA: {clean_ca} (source: {})", src.label()),
-                        max_inner,
-                    )
-                });
-                let width = display_width(&line1)
-                    .max(display_width(&sandbox_line))
-                    .max(display_width(&line2))
-                    .max(display_width(&line3))
-                    .max(ca_line.as_deref().map(display_width).unwrap_or(0))
-                    .max(display_width(title))
-                    + 2;
-                let top_fill = width.saturating_sub(display_width(title));
-                let top = format!("╭─{}{}╮\n", title, "─".repeat(top_fill));
-                let bot = format!("╰{}╯\n", "─".repeat(width + 1));
-                let pad = |s: &str| {
-                    let len = display_width(s);
-                    format!("│ {s}{}│\n", " ".repeat(width.saturating_sub(len)))
-                };
-                let sandbox_color = match state.sandbox_status.enforcement {
-                    elfin_ir::SandboxEnforcementLevel::Full => "32",
-                    elfin_ir::SandboxEnforcementLevel::Partial
-                    | elfin_ir::SandboxEnforcementLevel::Unconfined => "33",
-                };
-                self.io.write_out(&render_logo(self.color_enabled));
-                self.io.write_out("\n");
-                self.io.write_out(&self.style("1;36", &top));
-                self.io.write_out(&pad(&line1));
-                self.io
-                    .write_out(&self.style(sandbox_color, &pad(&sandbox_line)));
-                if let Some(ca) = &ca_line {
-                    self.io.write_out(&self.style("33", &pad(ca)));
-                }
-                self.io.write_out(&self.style("2", &pad(&line2)));
-                self.io.write_out(&self.style("2", &pad(&line3)));
-                self.io.write_out(&self.style("1;36", &bot));
-                self.io.write_out("\n");
-                self.io.flush();
-            }
+        if let Some(metrics) = self.last_metrics.lock().clone() {
+            self.io.write_out(&metrics);
         }
+        self.io.flush();
     }
 
-    pub fn prompt_prefix(&self, session_id: &str) -> String {
+    pub fn render_banner(&self, state: &HeaderState) {
+        header::render_banner(self.io.as_ref(), self.mode, state, |code, text| {
+            self.style(code, text)
+        });
+    }
+
+    pub fn prompt_prefix(&self, _session_id: &str) -> String {
         match self.mode {
             ResolvedUiMode::Json => String::new(),
             ResolvedUiMode::Cli => "you> ".to_string(),
-            ResolvedUiMode::Tui => {
-                let prefix = self.style("1;36", "elfin");
-                let clean_sid = sanitize_terminal_text(session_id);
-                let sess = self.style("2", &format!("[{clean_sid}]"));
-                format!("{prefix} {sess} › ")
-            }
+            ResolvedUiMode::Tui => self.style("1;36", "  › "),
         }
     }
 
@@ -484,10 +379,10 @@ impl<'a> TurnRenderer<'a> {
         } else {
             let cols = crossterm::terminal::size().map_or(100, |(cols, _)| usize::from(cols));
             let line = crate::tool_display::clamp_banner_line(
-                &format!("  … {line}"),
+                &format!("  … {line}   {}", tr("Esc stop", "Esc 停止")),
                 cols.saturating_sub(1),
             );
-            let styled = self.renderer.style("2;33", &line);
+            let styled = self.renderer.style("36", &line);
             io.write_out(&format!("\r\x1b[2K{styled}"));
             self.live_status_active = true;
         }
@@ -536,7 +431,7 @@ impl<'a> TurnRenderer<'a> {
         }
         if !self.printed_text {
             let prefix = match self.renderer.mode {
-                ResolvedUiMode::Tui => self.renderer.style("1;32", "assistant › "),
+                ResolvedUiMode::Tui => self.renderer.style("1;32", "  Elfin › "),
                 _ => "assistant> ".to_string(),
             };
             self.renderer.io.write_out(&prefix);
@@ -651,6 +546,11 @@ impl<'a> TurnRenderer<'a> {
                 event: AssistantMessageEvent::Start { .. },
                 ..
             } => {
+                if self.renderer.mode == ResolvedUiMode::Tui
+                    && matches!(envelope.event, AgentEvent::TurnStarted { .. })
+                {
+                    self.tick_progress();
+                }
                 self.turn_saw_text_delta = false;
                 self.turn_text_start = self.assistant_text.len();
             }
@@ -684,9 +584,14 @@ impl<'a> TurnRenderer<'a> {
                             now.duration_since(t) >= std::time::Duration::from_millis(60)
                         }) {
                             let chars = self.current_thinking_chars;
-                            let status = self
-                                .renderer
-                                .style("2;3", &format!("  ▸ thinking... ({chars} chars)"));
+                            let status = self.renderer.style(
+                                "2;3",
+                                &format!(
+                                    "  … {} · {chars}   {}",
+                                    tr("thinking", "思考中"),
+                                    tr("Esc stop", "Esc 停止")
+                                ),
+                            );
                             self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
                             self.renderer.io.flush();
                             self.live_status_active = true;
@@ -910,9 +815,20 @@ impl<'a> TurnRenderer<'a> {
                             result.usage.cache_read,
                             cache_hit
                         );
-                        self.renderer
-                            .io
-                            .write_out(&self.renderer.style_tui("2", &summary));
+                        if self.renderer.mode == ResolvedUiMode::Tui {
+                            *self.renderer.last_metrics.lock() = Some(summary);
+                            let line = format!(
+                                "  {:.1}s  ·  {} {}  ·  /stats{cost_part}\n",
+                                total.as_secs_f64(),
+                                result.tool_calls,
+                                tr("tool calls", "次工具调用")
+                            );
+                            self.renderer
+                                .io
+                                .write_out(&self.renderer.style("90", &line));
+                        } else {
+                            self.renderer.io.write_out(&summary);
+                        }
                     }
                     self.renderer.io.flush();
                 }

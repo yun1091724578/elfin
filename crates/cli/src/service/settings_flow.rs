@@ -865,19 +865,43 @@ impl CliService {
 
                     let mut next = active_settings.clone();
                     let mut clears_runtime_key = false;
-                    self.io
-                        .write_out("Configure settings (press Enter to keep current value):\n");
+                    let tui = renderer.mode() == ResolvedUiMode::Tui;
+                    let label = |name, zh| {
+                        if tui {
+                            crate::ui_text::tr(name, zh)
+                        } else {
+                            name
+                        }
+                    };
+                    self.io.write_out(label(
+                        "Configure settings (press Enter to keep current value):\n",
+                        "\n  连接模型服务   Enter 保留原值   Ctrl+C 取消\n",
+                    ));
+                    if tui {
+                        self.io.write_out(crate::ui_text::tr(
+                            "  Values are saved to settings.json.\n  Use \x24{ENV_VAR} to reference a key instead.\n\n",
+                            "  配置会写入 settings.json。\n  密钥可填 \x24{环境变量名}，避免保存明文。\n\n",
+                        ));
+                    }
                     self.io.flush();
                     let url_res = self
-                        .prompt_setting_field("base_url", &cur_url, cancel.clone())
+                        .prompt_setting_field(
+                            label("base_url", "1/3 服务地址"),
+                            &cur_url,
+                            cancel.clone(),
+                        )
                         .await;
                     let key_res = match url_res {
                         Ok(v) => {
                             if let Some(u) = v {
                                 next.base_url = Some(u);
                             }
-                            self.prompt_secret_field("api_key", &cur_key, cancel.clone())
-                                .await
+                            self.prompt_secret_field(
+                                label("api_key", "2/3 密钥"),
+                                &cur_key,
+                                cancel.clone(),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
@@ -888,8 +912,12 @@ impl CliService {
                                 next.api_key_env = None;
                                 clears_runtime_key = true;
                             }
-                            self.prompt_setting_field("model", cur_model, cancel.clone())
-                                .await
+                            self.prompt_setting_field(
+                                label("model", "3/3 模型"),
+                                cur_model,
+                                cancel.clone(),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
@@ -927,6 +955,11 @@ impl CliService {
                                 Err(e) => renderer.render_error(&e),
                             }
                         }
+                        Err(e) if tui && (e == "input closed" || e == "cancelled") => renderer
+                            .render_info(crate::ui_text::tr(
+                                "Setup cancelled. Nothing saved.",
+                                "已取消配置，未保存更改。",
+                            )),
                         Err(e) => renderer.render_error(&e),
                     }
                 }

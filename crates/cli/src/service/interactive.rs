@@ -3,6 +3,7 @@ use super::slash_flow::{
     run_cancellable_by_sigint, ConversationView, InteractiveState, SlashOutcome,
 };
 use crate::commands::{parse_slash_command, SLASH_COMMAND_CATALOG};
+use crate::config::ResolvedUiMode;
 use crate::editor::{
     append_history_sync, default_history_path, load_history_sync, scan_workspace_files_cancellable,
     should_record_history, PromptOutcome,
@@ -104,6 +105,12 @@ impl CliService {
                 .as_ref()
                 .map(|ctrl| ctrl.gate.clone()),
         );
+        if renderer.mode() == ResolvedUiMode::Tui {
+            let _ = run_blocking_io(interactive_cancel.clone(), |_| {
+                crate::ui_text::initialize();
+            })
+            .await;
+        }
         let mut session_id = match self.initial_session_id().await {
             Ok(id) => id,
             Err(err) => {
@@ -244,9 +251,22 @@ impl CliService {
                 runtime_api_key.as_deref(),
             ))
         {
-            renderer.render_info(
-                "No API key configured. Run `/settings setup` or `/settings api_key <key>` (persisted to settings.json).",
-            );
+            if renderer.mode() == ResolvedUiMode::Tui {
+                renderer.render_info(crate::ui_text::tr(
+                    "No API key. Run /settings setup to connect.",
+                    "还没配置密钥，输入 /settings setup 开始。",
+                ));
+            } else {
+                renderer.render_info("No API key configured. Run `/settings setup` or `/settings api_key <key>` (persisted to settings.json).");
+            }
+        } else if renderer.mode() == ResolvedUiMode::Tui
+            && !picked_existing
+            && header.total_turns == 0
+        {
+            renderer.render_info(crate::ui_text::tr(
+                "Try asking what this project does.",
+                "试试问我「这个项目怎么运行？」",
+            ));
         }
 
         Ok(InteractiveState {
@@ -355,12 +375,16 @@ impl CliService {
         )
         .label();
         let prefix = state.renderer.prompt_prefix(&state.session_id);
+        let perm = state
+            .header
+            .permission_mode
+            .map_or("unknown", |mode| mode.label());
         let mode_hint = format!(
-            "access: {access_label}  |  perm: {}  |  Shift+Tab: perm  |  /permissions  |  Shift+Enter: newline",
-            state
-                .header
-                .permission_mode
-                .map_or("unknown", |mode| mode.label())
+            "{access_label} · {perm}   {}",
+            crate::ui_text::tr(
+                "/ cmds  @ files  Ctrl+N newline",
+                "/命令  @文件  Ctrl+N 换行"
+            )
         );
         let (prompt_res, prompt_interrupted) = run_cancellable_by_sigint(
             &state.interactive_cancel,
@@ -439,6 +463,32 @@ impl CliService {
     }
 
     async fn submit_user_prompt(&self, trimmed: &str, state: &mut InteractiveState) -> u8 {
+        if state.renderer.mode() == ResolvedUiMode::Tui && self.provider_client.is_some() {
+            let settings = &state.active_settings;
+            let preset = settings
+                .provider
+                .as_deref()
+                .and_then(|name| crate::config::ProviderPreset::parse(name).ok())
+                .unwrap_or_default();
+            // Local compatible endpoints may intentionally run without a key.
+            if state.current_model == preset.default_model()
+                && matches!(preset, crate::config::ProviderPreset::DeepSeek)
+                && settings
+                    .base_url
+                    .as_deref()
+                    .is_none_or(|url| url == preset.default_base_url())
+                && !self.settings_have_key(&Self::effective_settings(
+                    settings,
+                    state.runtime_api_key.as_deref(),
+                ))
+            {
+                state.renderer.render_info(crate::ui_text::tr(
+                    "No DeepSeek key. Run /settings setup before sending.",
+                    "尚未发送。请先用 /settings setup 配置 DeepSeek 密钥。",
+                ));
+                return 1;
+            }
+        }
         let user_prompt = if state.view.pending.is_empty() {
             trimmed.to_string()
         } else {

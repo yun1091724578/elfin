@@ -457,13 +457,18 @@ impl EditorState {
                             score,
                             CompletionItem {
                                 insert: cmd.to_string(),
-                                label: format!("{cmd:<20} {desc}"),
+                                label: format!(
+                                    "{cmd:<16}  {}",
+                                    crate::ui_text::description(cmd, desc)
+                                ),
                             },
                         )
                     })
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.insert.cmp(&b.1.insert)));
+            if !query.is_empty() {
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.insert.cmp(&b.1.insert)));
+            }
             self.completions = scored
                 .into_iter()
                 .take(MAX_COMPLETIONS)
@@ -868,5 +873,28 @@ pub fn sanitize_terminal_text(input: &str) -> String {
         }
         out.push(c);
     }
+    out
+}
+
+/// Clamp a banner text line to at most `max_cols` display cells, appending `…` if truncated.
+pub fn clamp_banner_line(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if cols + w > budget {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
     out
 }

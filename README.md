@@ -44,6 +44,20 @@ cargo run --locked -p elfin-cli -- --json -p "总结当前仓库结构"
 
 ## 使用说明
 
+在项目目录启动 `elfin`，直接描述任务，例如“根据 @README.md 说明如何运行测试”。首次连接可输入 `/settings setup`。向导中按 Enter 保留当前值，按 Ctrl+C 取消。输入密钥会保存到 `settings.json`，也可以输入 `${DEEPSEEK_API_KEY}` 让配置只保存环境变量引用。
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 找命令或文件 | 输入 `/` 或 `@`，用 ↑↓ 选择、Tab 补全、Esc 收起 |
+| 换行或提交 | Ctrl+N 换行，Enter 提交 |
+| 中断执行或补充要求 | Esc 停止，Ctrl+S 输入补充要求 |
+| 查看工具参数和推理详情 | Ctrl+O 或 `/expand` |
+| 查看会话 ID、完整目录和上轮耗时 | `/stats` |
+| 继续上次工作或开始新会话 | `/resume` 或 `/new` |
+| 找到其他命令 | `/help` 快速入门，`/help all` 查看完整列表 |
+
+交互界面的常用提示跟随终端语言。在 PowerShell 中可运行 `$env:ELFIN_LANG = "zh"` 或 `$env:ELFIN_LANG = "en"` 后重新启动。此设置不改变模型、审批策略或 `--json` 事件。
+
 默认使用 `--access standard`。只读检查可用 `--access read-only`。需要访问宿主工具链并保留审批时可用 `--access full`，选择 `full-bypass` 还会跳过常规审批。
 
 在交互终端输入 `/permissions` 选择档位，输入 `/permissions save` 保存当前项目选择。`Shift+Tab` 用于切换审批模式。模型与供应商设置可通过 `/settings` 保存到 `~/.elfin/settings.json`。

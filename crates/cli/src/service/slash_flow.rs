@@ -91,7 +91,7 @@ impl ConversationView {
         header.total_in = 0;
         header.total_out = 0;
         header.total_cache_read = 0;
-        renderer.folds().clear();
+        renderer.reset_session_display();
     }
 }
 
@@ -189,7 +189,14 @@ impl CliService {
         state: &mut InteractiveState,
     ) -> SlashOutcome {
         match cmd {
-            SlashCommand::Help => {
+            SlashCommand::Help if state.renderer.mode() == ResolvedUiMode::Tui => {
+                self.io.write_out(crate::ui_text::quick_help());
+                self.io.flush();
+            }
+            SlashCommand::Stats => {
+                state.renderer.render_stats(&state.header);
+            }
+            SlashCommand::Help | SlashCommand::HelpAll => {
                 if state.renderer.mode() != ResolvedUiMode::Json {
                     self.io.write_out(&format!("{}\n", help_text()));
                     self.io.flush();
