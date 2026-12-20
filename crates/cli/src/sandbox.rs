@@ -203,7 +203,9 @@ pub(crate) fn build_host_sandbox_spec(args: &CliArgs) -> Result<HostSandboxSpec,
         if args.sandbox_mode == SandboxModeKind::InPlaceWorkspace {
             let cfg = build_in_place_sandbox_config(args, Path::new(ws));
             let policy = build_proxy_policy(args)?;
-            if !args.isolate_tools && args.mcp_servers.is_empty() {
+            // A preflight report alone cannot certify that the OS lease and
+            // filesystem protections can actually be applied for this attempt.
+            if !args.require_offline_tools && !args.isolate_tools && args.mcp_servers.is_empty() {
                 return Ok(HostSandboxSpec::in_place_deferred(cfg, policy));
             }
             return Ok(HostSandboxSpec::in_place(cfg, policy));
@@ -249,6 +251,23 @@ fn format_sandbox_error(err: &SandboxError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_eval_opens_the_boundary_before_the_first_model_request() {
+        let mut args = CliArgs {
+            workspace: Some(".".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_host_sandbox_spec(&args).unwrap(),
+            HostSandboxSpec::InPlaceDeferred { .. }
+        ));
+        args.require_offline_tools = true;
+        assert!(matches!(
+            build_host_sandbox_spec(&args).unwrap(),
+            HostSandboxSpec::InPlace { .. }
+        ));
+    }
 
     #[test]
     fn structured_sandbox_error_formatting_avoids_string_matching() {

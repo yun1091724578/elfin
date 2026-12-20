@@ -180,7 +180,9 @@ python offline_attempt.py --source "$FIXTURE" --base "$BASE" --out "$FRESH_OUTPU
 
 This sends the task to the configured host provider and can incur charges.
 The tool process runs in the workspace OS sandbox. The CLI checks the effective
-profile and mounted backend before running the agent. A proxy log alone cannot
+profile and eagerly opens the OS boundary before running the agent. A deferred
+preflight can report isolation even if ACL setup later fails. Reject such traces
+even when the model reports completion. A proxy log alone cannot
 certify isolation. No network presets, MCP, extra roots or web tools are allowed.
 The runner checks the actual start event, run identity, terminal and Auto audit
 before exporting a patch. Grade only attempts with `eligible=true`, and use

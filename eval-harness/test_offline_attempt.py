@@ -24,7 +24,11 @@ class TraceTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 validate_trace(iter(self.lines(**changes)))
         start, end = self.lines()
-        for stream in ([], [start], [start, start, end], [start, end, end],
+        failure = json.dumps(dict(session_id="s", run_id="r", event=dict(
+            type="tool_call_finished", result=dict(is_error=True, content=[
+                dict(text="failed to spawn: in-place OS sandbox initialization failed (fail-closed)")
+            ]))))
+        for stream in ([], [start], [start, failure, end], [start, start, end], [start, end, end],
                        [start, end.replace('"s"', '"other"')]):
             with self.assertRaises(ValueError):
                 validate_trace(iter(stream))

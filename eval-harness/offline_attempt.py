@@ -30,6 +30,13 @@ def validate_trace(stream):
         if (row["session_id"] != first["session_id"] or row["run_id"] != first["run_id"]
                 or kind == "run_started" or terminal):
             raise ValueError("mixed or duplicate run")
+        if kind == "tool_call_finished":
+            result = row["event"]["result"]
+            if result.get("is_error") and any(
+                "in-place OS sandbox initialization failed (fail-closed)" in item.get("text", "")
+                for item in result.get("content", [])
+            ):
+                raise ValueError("sandbox initialization failure during tool execution")
         if kind in ("run_completed", "run_failed", "run_budget_exceeded", "run_cancelled"):
             terminal = kind
     if not terminal:
