@@ -135,6 +135,7 @@ pub(super) fn format_run_completed_metrics(
     total_ms: u64,
     total_secs: f64,
     result: &elfin_ir::RunResult,
+    tui: bool,
 ) -> String {
     let tps = if total_secs > 0.0 {
         result.usage.output as f64 / total_secs
@@ -148,6 +149,12 @@ pub(super) fn format_run_completed_metrics(
         .filter(|c| c.total.is_finite() && c.total > 0.0)
         .map(|c| format!(" cost=${:.4}", c.total))
         .unwrap_or_default();
+    if tui {
+        return format!(
+            "  ttft={ttft_ms}ms  total={total_ms}ms\n  turns={}  {tps:.1} tok/s\n  in={}  out={}\n  cache_read={}  cache_hit={cache_hit}{cost_part}\n",
+            result.turns, result.usage.input, result.usage.output, result.usage.cache_read
+        );
+    }
     format!(
         "  [ok | ttft={ttft_ms}ms total={total_ms}ms tps={tps:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={cache_hit}{cost_part}]\n",
         result.turns, result.usage.input, result.usage.output, result.usage.cache_read

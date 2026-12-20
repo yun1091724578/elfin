@@ -888,6 +888,7 @@ impl<'a> TurnRenderer<'a> {
                             self.stats.total_ms,
                             total.as_secs_f64(),
                             result,
+                            self.renderer.mode == ResolvedUiMode::Tui,
                         );
                         if self.renderer.mode == ResolvedUiMode::Tui {
                             *self.renderer.last_metrics.lock() = Some(summary);
