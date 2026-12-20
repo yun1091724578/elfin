@@ -483,7 +483,17 @@ async fn corin_event_observer_is_opt_in_by_default_and_works_when_enabled() {
 // ============================================================================
 #[tokio::test]
 async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
+    replay_idle(false).await;
+}
+
+#[tokio::test]
+async fn mid_stream_retry_does_not_repeat_an_already_committed_tool() {
+    replay_idle(true).await;
+}
+
+async fn replay_idle(after_tool: bool) {
     struct MidStreamIdleThenOkTransport {
+        after_tool: bool,
         attempts: Arc<AtomicUsize>,
         request_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     }
@@ -495,7 +505,21 @@ async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
             let idx = self.attempts.fetch_add(1, Ordering::SeqCst);
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_string(), "text/event-stream".to_string());
-            if idx == 0 {
+            if self.after_tool && idx == 0 {
+                let payload = concat!(
+                    "data: {\"id\":\"first\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"write_once\",\"type\":\"function\",\"function\":{\"name\":\"commit_once\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                    "data: {\"id\":\"first\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers,
+                    body: Box::pin(futures_util::stream::once(async {
+                        Ok(Bytes::from_static(payload.as_bytes()))
+                    })),
+                });
+            }
+            if idx == usize::from(self.after_tool) {
                 // Attempt 1 emits a reasoning_content delta and then stalls past idle timeout.
                 let body = Box::pin(futures_util::stream::unfold(0u8, |step| async move {
                     match step {
@@ -537,11 +561,28 @@ async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let request_bodies = Arc::new(Mutex::new(Vec::new()));
     let transport = Arc::new(MidStreamIdleThenOkTransport {
+        after_tool,
         attempts: Arc::clone(&attempts),
         request_bodies: Arc::clone(&request_bodies),
     });
 
     let app = App::new();
+    let writes = Arc::new(AtomicUsize::new(0));
+    if after_tool {
+        let count = Arc::clone(&writes);
+        let svc = Arc::new(common::MockToolsService {
+            specs: vec![elfin_ir::ToolSpec::serial(common::tool_def("commit_once"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                assert_eq!(req.tool_call_id, "write_once");
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(elfin_ir::ToolExecutionOutput::ok_text("committed")) })
+            }),
+        });
+        app.plugin(Arc::new(common::MockToolsPlugin { svc }), json!({}))
+            .await
+            .unwrap();
+    }
     let mut cfg = provider_cfg_oai();
     cfg["default_timeouts"] = json!({
         "first_chunk": { "secs": 5, "nanos": 0 },
@@ -563,15 +604,17 @@ async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
         .await
         .unwrap();
     let mut withdrawn = None;
+    let mut terminal_count = 0;
     let res = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(ev) = st.next().await {
+            terminal_count += usize::from(ev.event.is_terminal());
             if let AgentEvent::TurnWithdrawn {
                 turn,
                 reason,
                 withdrawn_chars,
             } = ev.event
             {
-                withdrawn = Some((turn, reason, withdrawn_chars));
+                assert!(withdrawn.replace((turn, reason, withdrawn_chars)).is_none());
             }
         }
         st.result().await.unwrap()
@@ -579,16 +622,19 @@ async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
     .await
     .expect("mid-stream idle retry must finish well within 10s");
 
+    assert_eq!(terminal_count, 1);
     assert_eq!(res.status, RunStatus::Completed, "result: {res:?}");
     assert_eq!(
         res.final_message.as_ref().map(|m| m.text()),
         Some("recovered cleanly".to_string())
     );
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let offset = usize::from(after_tool);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2 + offset);
+    assert_eq!(writes.load(Ordering::SeqCst), offset);
     assert_eq!(
         withdrawn,
         Some((
-            1,
+            1 + u32::from(after_tool),
             "transient_stream_retry".to_string(),
             "deep reasoning...".len()
         ))
@@ -596,12 +642,13 @@ async fn mid_stream_idle_timeout_withdraws_and_retries_turn_cleanly() {
     // Both attempts sent byte-identical request payloads (KV-cache prefix preserved!).
     {
         let bodies = request_bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2);
-        assert_eq!(bodies[0], bodies[1]);
+        assert_eq!(bodies.len(), 2 + offset);
+        assert_eq!(bodies[offset], bodies[offset + 1]);
     }
 
-    // Session history contains ONLY [User("solve it"), Assistant("recovered cleanly")], zero leaked partial.
+    // No leaked partial or duplicate tool pair.
     let snap = engine.get_session("idle-retry-sess").await.unwrap();
-    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages.len(), 2 + 2 * offset);
+    common::assert_authoritative_history_invariants(&snap.messages);
     app.close().await;
 }

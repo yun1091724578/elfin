@@ -223,6 +223,88 @@ mod tests {
         Message, StopReason, Usage, UserContent,
     };
 
+    fn replay_budget(ms: u64) -> BudgetGuard {
+        BudgetGuard::new(
+            elfin_ir::TurnBudget {
+                max_wall_time_ms: Some(ms),
+                ..Default::default()
+            },
+            corin::core::CancelToken::new(),
+            BudgetGuard::resolve_wall_deadline(Some(ms)).unwrap(),
+            Default::default(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_wall_deadline_survives_backoff_and_late_wakeup() {
+        let coordinator =
+            SessionCoordinator::new(std::sync::Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        // Remaining windows from tool traces are synthetic inputs to recovery, not
+        // evidence that any particular provider attempt actually retried.
+        for ms in [811, 4129, 11966, 12591] {
+            let mut budget = replay_budget(ms);
+            budget.record_tool_dispatched();
+            let deadline = budget.wall_deadline();
+            let delay = compute_mid_stream_retry_backoff(1, None, Some(ms));
+            assert_eq!(delay.is_some(), ms >= 6000);
+            if let Some(delay) = delay {
+                // Pressure between the retry decision and polling the backoff.
+                tokio::time::advance(Duration::from_millis(ms - 100)).await;
+                assert_eq!(
+                    wait_mid_stream_retry_backoff(delay, "replay", &coordinator, &budget).await,
+                    RetryBackoffOutcome::WallTimeExceeded
+                );
+            } else {
+                tokio::time::advance(Duration::from_millis(ms)).await;
+            }
+            assert!(budget.is_wall_time_expired());
+            assert_eq!(budget.wall_deadline(), deadline);
+            assert_eq!(budget.tool_calls_executed(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_cancel_during_retry_prevents_next_attempt() {
+        let coordinator =
+            SessionCoordinator::new(std::sync::Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        let budget = replay_budget(60_000);
+        let started = tokio::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            wait_mid_stream_retry_backoff(Duration::from_secs(2), "cancel", &coordinator, &budget),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                budget.cancel_token().cancel();
+            }
+        );
+        assert_eq!(outcome, RetryBackoffOutcome::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pre_content_idle_is_not_retried_by_mid_stream_recovery() {
+        let input = RecoveryInput {
+            kind: &ProviderErrorKind::Timeout {
+                phase: elfin_ir::TimeoutPhase::Idle,
+            },
+            message: "provider timeout during Idle",
+            status: None,
+            provider_code: None,
+            retry_after_ms: None,
+            partial: None,
+            budget_aborted: false,
+            overflow_attempt: 0,
+            transient_retry_attempt: 0,
+            remaining_wall_ms: Some(120_000),
+            strip_images: false,
+            strip_reasoning: false,
+            has_reasoning_effort: true,
+        };
+        assert_eq!(
+            classify_provider_error_recovery(&input, &mut empty_ctx()),
+            RecoveryDecision::Fail
+        );
+    }
+
     fn empty_ctx() -> Context {
         Context {
             system_prompt: None,
