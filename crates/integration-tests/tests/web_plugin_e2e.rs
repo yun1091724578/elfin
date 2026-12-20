@@ -211,12 +211,13 @@ async fn host_stack_web_tools_obey_open_world_permission_and_corin_trace_spans()
     assert_eq!(fetch_spec.annotations.source.as_deref(), Some("web"));
 
     // 2. permission@1 in AcceptEdits does NOT auto-allow open_world read_only tool; it calls approval@1
-    //    and attaches domain-scoped least-privilege session rule suggestions.
+    //    and attaches an exact origin (scheme, host and effective port).
     let fetch_url = format!("{origin}/index.html");
     let fetch_args = json!({ "url": fetch_url, "prompt": "read heading" });
     let perm_client = PermissionContractClient::new(&app.root);
     let decision = perm_client
         .evaluate(PermissionCheckRequest {
+            review_intent: None,
             session_id: "sess-1".to_string(),
             run_id: "run-1".to_string(),
             turn: 1,
@@ -243,7 +244,7 @@ async fn host_stack_web_tools_obey_open_world_permission_and_corin_trace_spans()
             .suggested_rules
             .first()
             .and_then(|r| r.domain_glob.as_deref()),
-        Some("127.0.0.1")
+        Some(origin.as_str())
     );
 
     let token = match decision {

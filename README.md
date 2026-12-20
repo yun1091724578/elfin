@@ -55,6 +55,7 @@ cargo run --locked -p elfin-cli -- --json -p "总结当前仓库结构"
 | 主题 | 文档 |
 |---|---|
 | OS 沙箱、受控出站与凭据代理 | [docs/sandbox-guide.md](docs/sandbox-guide.md) |
+| 人工审批、自动审核、无人值守与安全边界 | [审批策略和 Codex 对照](docs/approval-alignment.md) |
 | CLI 权限模式、会话边界与参数参考 | [docs/cli-reference.md](docs/cli-reference.md) |
 | 分层架构、Crate 说明与 ADR 索引 | [docs/architecture.md](docs/architecture.md) |
 | 构建、门禁与发布 | [docs/release.md](docs/release.md) |

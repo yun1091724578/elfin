@@ -160,6 +160,22 @@ impl RunExecution {
             Err(settlement) => return self.finish(*settlement).await,
         }
 
+        if self.plan.provide_review_intent && !self.plan.resume && self.plan.parent_run_id.is_none()
+        {
+            // Do not guess at multimodal/compound inputs, truncate a restriction or
+            // treat subagent instructions, workspace files or tool output as consent.
+            if let [elfin_ir::UserContent::Text { text }] = self.plan.initial_input.as_slice() {
+                if !text.trim().is_empty()
+                    && text.len() <= 4096
+                    && elfin_ir::redact_secrets_in_text(text) == *text
+                {
+                    self.state.journal.review_intent = Some(elfin_ir::ReviewIntent {
+                        user_request: text.clone(),
+                        model_alias: self.plan.model_alias.clone(),
+                    });
+                }
+            }
+        }
         if !self.plan.initial_input.is_empty() {
             self.state
                 .journal

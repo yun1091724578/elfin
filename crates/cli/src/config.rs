@@ -252,6 +252,7 @@ pub struct CliArgs {
     pub read_only_explicit: bool,
     pub access_profile: Option<elfin_ir::AccessProfile>,
     pub permission_mode: elfin_ir::PermissionMode,
+    pub approval_routing: Option<elfin_permission::ApprovalRouting>,
     pub permission_mode_explicit: bool,
     pub audit_log_path: Option<String>,
     pub no_audit_log: bool,
@@ -345,6 +346,7 @@ impl Default for CliArgs {
             read_only_explicit: false,
             access_profile: None,
             permission_mode: elfin_ir::PermissionMode::Auto,
+            approval_routing: None,
             permission_mode_explicit: false,
             audit_log_path: None,
             no_audit_log: false,
@@ -486,6 +488,8 @@ impl CliArgs {
         let mut workspace_explicit = false;
         let mut sandbox_mode_explicit = false;
         let mut requested_access = None;
+        let mut policy_seen = false;
+        let mut reviewer_seen = false;
         let mut sandbox_allow_network_explicit = false;
         let mut sandbox_limits_explicit = false;
         while let Some(arg) = it.next() {
@@ -667,6 +671,61 @@ impl CliArgs {
                 "--read-only" => {
                     args.read_only = true;
                     args.read_only_explicit = true;
+                }
+                "--ask-for-approval" | "--approvals-reviewer" | "--deny-approval" => {
+                    let value = next_non_empty_flag(&mut it, &arg)?;
+                    let routing = args.approval_routing.get_or_insert_with(Default::default);
+                    match arg.as_str() {
+                        "--ask-for-approval" => {
+                            if policy_seen {
+                                return Err("duplicate --ask-for-approval".into());
+                            }
+                            policy_seen = true;
+                            routing.policy = match value.as_str() {
+                                "on-request" => elfin_permission::ApprovalPolicy::OnRequest,
+                                "never" => elfin_permission::ApprovalPolicy::Never,
+                                _ => {
+                                    return Err(
+                                        "--ask-for-approval expects on-request or never".into()
+                                    )
+                                }
+                            };
+                        }
+                        "--approvals-reviewer" => {
+                            if reviewer_seen {
+                                return Err("duplicate --approvals-reviewer".into());
+                            }
+                            reviewer_seen = true;
+                            routing.reviewer = match value.as_str() {
+                                "user" => elfin_permission::ApprovalsReviewer::User,
+                                "auto_review" => elfin_permission::ApprovalsReviewer::AutoReview,
+                                _ => {
+                                    return Err(
+                                        "--approvals-reviewer expects user or auto_review".into()
+                                    )
+                                }
+                            };
+                        }
+                        _ => {
+                            for item in value.split(',') {
+                                let kind =
+                                    match item {
+                                        "sandbox" => elfin_permission::ApprovalKind::Sandbox,
+                                        "rule" => elfin_permission::ApprovalKind::Rule,
+                                        "mcp" => elfin_permission::ApprovalKind::Mcp,
+                                        "network" => elfin_permission::ApprovalKind::Network,
+                                        "tool" => elfin_permission::ApprovalKind::Tool,
+                                        _ => return Err(
+                                            "--deny-approval expects sandbox,rule,mcp,network,tool"
+                                                .into(),
+                                        ),
+                                    };
+                                if !routing.deny.contains(&kind) {
+                                    routing.deny.push(kind);
+                                }
+                            }
+                        }
+                    }
                 }
                 "--permission-mode" => {
                     let raw = next_flag_value(&mut it, "--permission-mode")?;
@@ -855,6 +914,9 @@ impl CliArgs {
             return Err("--repair-session requires --session-dir <dir>".to_string());
         }
 
+        if let Some(routing) = &args.approval_routing {
+            routing.validate(args.permission_mode)?;
+        }
         Ok(CliParseOutcome::Run(Box::new(args)))
     }
 
@@ -872,6 +934,19 @@ impl CliArgs {
         if set_permission {
             self.permission_mode = profile.permission_mode();
             self.permission_mode_explicit = true;
+        }
+    }
+
+    pub(crate) fn permission_config(
+        &self,
+        workspace: Option<String>,
+    ) -> elfin_permission::PermissionPluginConfig {
+        elfin_permission::PermissionPluginConfig {
+            approval: self.approval_routing.clone(),
+            mode: self.permission_mode,
+            workspace_root: workspace,
+            audit_jsonl_path: self.audit_log_path.clone(),
+            ..Default::default()
         }
     }
 

@@ -21,7 +21,7 @@ pub mod web;
 
 pub use approval::{
     approval_cancelled_error, ApprovalContract, ApprovalContractClient, ApprovalContractService,
-    ApprovalDecision, ApprovalProvider,
+    ApprovalDecision, ApprovalProvider, APPROVAL_TURN_CANCELLED,
 };
 pub use context::{ContextContract, ContextContractClient, ContextContractService};
 pub use engine::{EngineContract, EngineContractClient, EngineContractService};

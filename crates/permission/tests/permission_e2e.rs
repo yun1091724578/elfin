@@ -120,6 +120,7 @@ impl Plugin for RogueCaller {
 
 fn check_req(tool: &str, args: serde_json::Value, read_only: bool) -> PermissionCheckRequest {
     PermissionCheckRequest {
+        review_intent: None,
         session_id: "s1".to_string(),
         run_id: "r1".to_string(),
         turn: 1,
@@ -1413,6 +1414,7 @@ async fn auto_mode_web_search_fast_paths_benign_queries_and_escalates_suspicious
     };
     let make_req =
         |tool: &str, args: serde_json::Value, ann: ToolAnnotations| PermissionCheckRequest {
+            review_intent: None,
             session_id: "s-web".to_string(),
             run_id: "r1".to_string(),
             turn: 1,

@@ -75,7 +75,7 @@ pub use path_policy::{
 pub use permission::{
     AccessProfile, ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,
     PermissionAuditStatus, PermissionCheckRequest, PermissionDecision, PermissionMode,
-    PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
+    PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope, ReviewIntent,
     APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY,
 };
 pub use reasoning::ReasoningSetting;

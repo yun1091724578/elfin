@@ -79,6 +79,9 @@ impl From<ApprovalDecision> for ApprovalResponse {
     }
 }
 
+/// Structured signal for an explicit operator cancellation of the enclosing run.
+pub const APPROVAL_TURN_CANCELLED: &str = "approval.turn_cancelled";
+
 /// Construct a canonical Corin cancellation [`ErrorPayload`] (`code = "host_cancel"`,
 /// `category = "cancel"`, `certainty = "not_executed"`, `retry = "safe"`) for cancelled approval
 /// prompts.

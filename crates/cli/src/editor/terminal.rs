@@ -507,13 +507,13 @@ pub fn read_single_approval_key_crossterm(cancel: &CancelToken) -> Result<Option
         if let Event::Key(KeyEvent {
             code,
             modifiers,
-            kind: KeyEventKind::Press | KeyEventKind::Repeat,
+            kind: KeyEventKind::Press,
             ..
         }) = read().map_err(|e| format!("read approval key: {e}"))?
         {
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             let ch = match code {
-                KeyCode::Char('c') if ctrl => Some('n'),
+                KeyCode::Char('c') if ctrl => Some('\x03'),
                 KeyCode::Char(c) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => Some(c),
                 KeyCode::Esc | KeyCode::Enter => Some('n'),
                 _ => None,

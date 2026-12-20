@@ -366,24 +366,13 @@ pub fn resolve_redirect_url(base: &str, location: &str) -> WebResult<String> {
     normalize_url(joined.as_str(), DEFAULT_URL_LIMIT, false)
 }
 
-/// Permit only same scheme, same effective port, and an optional `www.` host prefix change.
+/// Permit redirects only within the same scheme, host and effective port.
 pub fn same_site(left: &str, right: &str) -> bool {
     let (Ok(a), Ok(b)) = (Url::parse(left), Url::parse(right)) else {
         return false;
     };
-    let host_a = a
-        .host_str()
-        .unwrap_or("")
-        .strip_prefix("www.")
-        .unwrap_or_else(|| a.host_str().unwrap_or(""));
-    let host_b = b
-        .host_str()
-        .unwrap_or("")
-        .strip_prefix("www.")
-        .unwrap_or_else(|| b.host_str().unwrap_or(""));
-    a.scheme() == b.scheme()
-        && a.port_or_known_default() == b.port_or_known_default()
-        && host_a.eq_ignore_ascii_case(host_b)
+    // A session approval covers one origin. The www subdomain is a separate host.
+    a.origin() == b.origin()
 }
 
 /// Normalize a list of domain filter strings (max 50, hostnames only, deduplicated preserving order).
@@ -442,6 +431,10 @@ mod tests {
         assert!(normalize_url("https://example.com/\u{0085}x", 2048, false).is_err());
         assert!(normalize_url("https://example.com/a?x=1", 2048, true).is_err());
         assert!(same_site(
+            "https://example.com/a",
+            "https://example.com:443/b"
+        ));
+        assert!(!same_site(
             "https://example.com/a",
             "https://www.example.com/b"
         ));

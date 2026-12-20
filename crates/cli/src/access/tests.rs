@@ -580,10 +580,10 @@ async fn sandbox_approval_and_repl_share_one_fatal_diagnostic() {
     req.sandbox_escalation = Some(elfin_ir::SandboxBlockInfo {
         kind: elfin_ir::SandboxBlockedKind::Filesystem,
         summary: "fixture".into(),
-        target_path: None,
+        target_path: Some(f.base.to_string_lossy().into_owned()),
         needs_write: false,
     });
-    f.io.lines.lock().extend(["f".into(), "y".into()]);
+    f.io.lines.lock().extend(["w".into(), "y".into()]);
     let response = elfin_contracts::ApprovalContractClient::new(&f.app.root)
         .decide(req)
         .await
@@ -599,22 +599,27 @@ async fn sandbox_approval_and_repl_share_one_fatal_diagnostic() {
 }
 
 #[tokio::test]
-async fn approval_shortcut_denies_on_failure_and_commits_once_on_retry() {
+async fn approval_cannot_switch_mode_and_explicit_change_rolls_back_on_failure() {
     let f = Fixture::new(AccessProfile::FullAccess).await;
     let fault = f.inject("set_mode", &[1]);
     let client = elfin_contracts::ApprovalContractClient::new(&f.app.root);
     let req = shell_approval();
-    f.io.lines.lock().extend(["b".into(), "b".into()]);
-    let failed = client.decide(req.clone()).await.unwrap();
-    assert!(!failed.approved && failed.switch_mode.is_none());
-    assert!(failed.reason.unwrap().contains("fixture rejected update"));
+    f.io.lines.lock().push_back("b".into());
+    let refused = client.decide(req).await.unwrap();
+    assert!(!refused.approved && refused.switch_mode.is_none());
+    assert_eq!(fault.calls.load(Ordering::SeqCst), 0);
+    let mode = Some(PermissionMode::BypassPermissions);
+    let failed = f.ctrl.change_mode(mode, None).await.unwrap_err();
+    assert!(failed.contains("fixture rejected update"));
     assert_eq!(
         f.ctrl.checked_snapshot().await.unwrap().permission_mode,
         PermissionMode::Auto
     );
     assert_eq!(fault.calls.load(Ordering::SeqCst), 2);
-    let approved = client.decide(req).await.unwrap();
-    assert!(approved.approved && approved.switch_mode.is_none());
+    assert_eq!(
+        f.ctrl.change_mode(mode, None).await.unwrap(),
+        PermissionMode::BypassPermissions
+    );
     assert_eq!(
         f.ctrl.checked_snapshot().await.unwrap().profile,
         AccessProfile::FullAccessBypass

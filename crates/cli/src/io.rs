@@ -1,4 +1,5 @@
 use crate::access::{SandboxEscalationApplier, SandboxEscalationChoice};
+mod review;
 use crate::editor::{
     display_width, flush_coordinated, inspect_folds_crossterm, read_prompt_crossterm_with_prefill,
     read_secret_line_crossterm, read_single_approval_key_crossterm, select_menu_crossterm,
@@ -11,6 +12,8 @@ use corin::core::{run_blocking_io, BlockingError};
 use corin::core::{BoxFuture, CancelToken};
 use elfin_contracts::{approval_cancelled_error, ApprovalDecision, ApprovalProvider};
 use elfin_ir::ApprovalRequest;
+use elfin_permission::routing::allows_blanket_session_tool_grant;
+use review::{cancel_turn, clean, display_args, heading};
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -293,7 +296,7 @@ impl TerminalIo for StdTerminalIo {
     fn read_approval_key(&self, cancel: CancelToken) -> BoxFuture<Result<Option<char>, String>> {
         if !self.is_tty() {
             return Box::pin(async {
-                Err("interactive approval unavailable on non-TTY stdin (use --permission-mode bypass or --dangerously-skip-permissions)".to_string())
+                Err("interactive approval unavailable on non-TTY stdin; request denied".to_string())
             });
         }
         let stdin_lock = Arc::clone(&self.stdin_lock);
@@ -523,26 +526,14 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
     (!out.is_empty()).then(|| out.join("\n"))
 }
 
-/// Returns `true` only for low-risk tools where a blanket session-wide allow rule (without
-/// command prefix or path scoping) is safe to offer interactively.
-///
-/// High-risk tools (`shell`, `proc_start`, `delete_file`, destructive tools, and open-world tools)
-/// NEVER offer blanket `a=session`; users approve once (`y`) or adopt a least-privilege scoped
-/// rule (`p`, e.g. command prefix / workspace path glob / MCP domain).
-fn allows_blanket_session_tool_grant(
-    tool_name: &str,
-    annotations: &elfin_ir::ToolAnnotations,
-) -> bool {
-    !matches!(tool_name, "shell" | "proc_start" | "delete_file")
-        && !annotations.destructive
-        && !annotations.open_world
-}
-
 /// Stateless terminal adapter for `approval@1`. The CLI asks its access
 /// controller to commit a mode switch before approving the current call.
 /// Standalone hosts receive `ApproveAndSwitchMode` for `permission@1` to apply.
 /// Session rules and audit records remain owned by `permission@1`.
 pub struct TerminalApprovalProvider {
+    prompt: Arc<tokio::sync::Semaphore>,
+    workspace: Option<String>,
+    explicit_approval: bool,
     io: Arc<dyn TerminalIo>,
     json_mode: bool,
     escalation_applier: std::sync::OnceLock<SandboxEscalationApplier>,
@@ -558,9 +549,18 @@ impl TerminalApprovalProvider {
         Self {
             io,
             json_mode,
+            prompt: Arc::new(tokio::sync::Semaphore::new(1)),
+            workspace: None,
+            explicit_approval: false,
             escalation_applier: std::sync::OnceLock::new(),
             access_gate: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) fn with_review_context(mut self, workspace: Option<String>, explicit: bool) -> Self {
+        self.workspace = workspace;
+        self.explicit_approval = explicit;
+        self
     }
 
     pub(crate) fn attach_access_controller(&self, ctrl: &Arc<crate::access::AccessController>) {
@@ -591,6 +591,12 @@ impl ApprovalProvider for TerminalApprovalProvider {
     ) -> BoxFuture<Result<ApprovalDecision, corin::core::ErrorPayload>> {
         let io = Arc::clone(&self.io);
         let json_mode = self.json_mode;
+        let prompt = Arc::clone(&self.prompt);
+        let workspace = self.workspace.clone();
+        let explicit = self.explicit_approval;
+        // The interactive host owns mode changes through /permissions. A tool approval
+        // should not mutate the access profile in the middle of the same evaluation.
+        let scoped_prompt = explicit || workspace.is_some();
         let escalation_applier = self.escalation_applier.get().cloned();
         let access_gate = self.access_gate.get().cloned();
         Box::pin(async move {
@@ -599,9 +605,17 @@ impl ApprovalProvider for TerminalApprovalProvider {
             }
             if json_mode {
                 return Ok(ApprovalDecision::Deny {
-                    reason: "interactive approval unavailable in --json mode (use --permission-mode bypass or --dangerously-skip-permissions)".to_string(),
+                    reason: "interactive approval unavailable in --json mode; request denied"
+                        .to_string(),
                 });
             }
+            let _permit = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>return Err(approval_cancelled_error("approval queue cancelled")),
+                permit=prompt.acquire()=>permit.map_err(|_|approval_cancelled_error("approval queue closed"))?,
+            };
+            let args = display_args(&req.arguments);
+            let context = heading(&req, workspace.as_deref());
             if let Some(esc) = req.sandbox_escalation.as_ref() {
                 let Some(applier) = escalation_applier else {
                     return Ok(ApprovalDecision::Deny {
@@ -612,22 +626,28 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 if cancel.is_cancelled() {
                     return Err(approval_cancelled_error("approval prompt cancelled"));
                 }
-                let clean_summary = sanitize_terminal_text(&esc.summary);
+                io.write_out(&context);
+                let clean_summary = clean(&esc.summary);
                 let clean_name = sanitize_terminal_text(&req.tool_name);
                 io.write_out(&format!("\n  [sandbox blocked] {clean_summary}"));
                 let confirm_replay = matches!(req.tool_name.as_str(), "shell" | "proc_start")
                     || (!req.read_only && !req.annotations.idempotent);
                 if confirm_replay {
-                    let args = elfin_ir::redact_secrets_in_text(&req.arguments.to_string());
+                    let args = args.to_string();
                     io.write_out(&format!("\n  [retry arguments] {}\n  The first attempt may have changed state. Check its effects before repeating the entire operation.", sanitize_terminal_text(&args)));
                 }
                 let mut choices = vec!["y=retry once unconfined".to_string()];
                 if let Some(dir) = esc.target_path.as_deref() {
-                    let clean_dir = sanitize_terminal_text(dir);
+                    let clean_dir = clean(dir);
                     let access_word = if esc.needs_write { "write" } else { "read" };
-                    choices.push(format!("w=allow `{clean_dir}` ({access_word})"));
+                    choices.push(format!(
+                        "w=allow `{clean_dir}` ({access_word}) for this session"
+                    ));
                 }
-                choices.push("f=full-access for session".to_string());
+                if !scoped_prompt {
+                    choices.push("f=full-access for session".to_string());
+                }
+                choices.push("c=cancel run".to_string());
                 choices.push("n=deny".to_string());
                 io.write_out(&format!(
                     "\n  [retry? (sandbox)] tool=`{clean_name}` [{}]: ",
@@ -649,7 +669,10 @@ impl ApprovalProvider for TerminalApprovalProvider {
                                     writable: esc.needs_write,
                                 }
                             }),
-                            'f' => Some(SandboxEscalationChoice::SwitchSessionFullAccess),
+                            'c' | '\x03' => return Err(cancel_turn()),
+                            'f' if !scoped_prompt => {
+                                Some(SandboxEscalationChoice::SwitchSessionFullAccess)
+                            }
                             _ => None,
                         },
                         Ok(None) => None,
@@ -673,6 +696,9 @@ impl ApprovalProvider for TerminalApprovalProvider {
                     let answer = io.read_approval_key(cancel.clone()).await;
                     if cancel.is_cancelled() {
                         return Err(approval_cancelled_error("approval prompt cancelled"));
+                    }
+                    if matches!(answer, Ok(Some('c' | 'C' | '\x03'))) {
+                        return Err(cancel_turn());
                     }
                     if !matches!(answer, Ok(Some('y' | 'Y'))) {
                         return Ok(ApprovalDecision::Deny {
@@ -705,35 +731,39 @@ impl ApprovalProvider for TerminalApprovalProvider {
             if cancel.is_cancelled() {
                 return Err(approval_cancelled_error("approval prompt cancelled"));
             }
-            if let Some(preview) = format_approval_preview(&req.tool_name, &req.arguments) {
+            io.write_out(&context);
+            if let Some(preview) = format_approval_preview(&req.tool_name, &args) {
                 io.write_out(&format!("\n{preview}"));
             }
             if let Some(reason) = req.risk_reason.as_deref().filter(|s| !s.trim().is_empty()) {
-                let clean_reason = sanitize_terminal_text(reason);
+                let clean_reason = clean(reason);
                 io.write_out(&format!("\n  [reason] {clean_reason}"));
             }
             let clean_name = sanitize_terminal_text(&req.tool_name);
-            let clean_args = sanitize_terminal_text(&req.arguments.to_string());
+            let clean_args = sanitize_terminal_text(&args.to_string());
             let primary_suggestion = req.suggested_rules.first().cloned();
-            let allow_blanket_session =
-                allows_blanket_session_tool_grant(&req.tool_name, &req.annotations);
+            let allow_blanket_session = !scoped_prompt
+                && allows_blanket_session_tool_grant(&req.tool_name, &req.annotations);
             let mut choices = vec!["y=once".to_string()];
             if let Some(rule) = primary_suggestion.as_ref() {
-                let scope_label = format_suggested_rule_label(rule);
-                choices.push(format!("p=allow {scope_label}"));
+                let scope_label = clean(&format_suggested_rule_label(rule));
+                choices.push(format!("p=allow {scope_label} for this session"));
             }
             if allow_blanket_session {
                 choices.push("a=session".to_string());
             }
-            let can_switch_auto = req
-                .switchable_modes
-                .contains(&elfin_ir::PermissionMode::Auto);
-            let can_switch_edits = req
-                .switchable_modes
-                .contains(&elfin_ir::PermissionMode::AcceptEdits);
-            let can_switch_bypass = req
-                .switchable_modes
-                .contains(&elfin_ir::PermissionMode::BypassPermissions);
+            let can_switch_auto = !scoped_prompt
+                && req
+                    .switchable_modes
+                    .contains(&elfin_ir::PermissionMode::Auto);
+            let can_switch_edits = !scoped_prompt
+                && req
+                    .switchable_modes
+                    .contains(&elfin_ir::PermissionMode::AcceptEdits);
+            let can_switch_bypass = !scoped_prompt
+                && req
+                    .switchable_modes
+                    .contains(&elfin_ir::PermissionMode::BypassPermissions);
             if can_switch_auto {
                 choices.push("m=auto".to_string());
             }
@@ -743,7 +773,8 @@ impl ApprovalProvider for TerminalApprovalProvider {
             if can_switch_bypass {
                 choices.push("b=bypass".to_string());
             }
-            choices.push("n=deny".to_string());
+            choices.push("n=deny action".to_string());
+            choices.push("c=cancel run".to_string());
             let prompt_choices = format!("[{}]", choices.join(" / "));
             let mode_tag = req
                 .current_mode
@@ -753,13 +784,20 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 "\n  [approve?{mode_tag}] tool=`{clean_name}` args={clean_args} {prompt_choices}: "
             ));
             io.flush();
-            match io.read_approval_key(cancel.clone()).await {
+            let answer = io.read_approval_key(cancel.clone()).await;
+            if cancel.is_cancelled() {
+                return Err(approval_cancelled_error("approval prompt cancelled"));
+            }
+            match answer {
                 Ok(Some(ch)) => match ch.to_ascii_lowercase() {
+                    'c' | '\x03' => Err(cancel_turn()),
                     'p' => {
                         if let Some(rule) = primary_suggestion {
                             Ok(ApprovalDecision::ApproveWithRule(rule))
                         } else {
-                            Ok(ApprovalDecision::Approve)
+                            Ok(ApprovalDecision::Deny {
+                                reason: "no session rule offered".into(),
+                            })
                         }
                     }
                     'a' if allow_blanket_session => Ok(ApprovalDecision::ApproveWithRule(
@@ -832,6 +870,9 @@ fn format_suggested_rule_label(rule: &elfin_ir::PermissionRule) -> String {
     if let Some(glob) = rule.path_glob.as_deref() {
         return format!("`{}`", sanitize_terminal_text(glob));
     }
+    if let Some(origin) = rule.domain_glob.as_deref() {
+        return format!("web_fetch to `{}`", clean(origin));
+    }
     if let Some(src) = rule.source_pattern.as_deref() {
         return format!("`{}`", sanitize_terminal_text(src));
     }
@@ -839,230 +880,4 @@ fn format_suggested_rule_label(rule: &elfin_ir::PermissionRule) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn format_approval_preview_renders_bounded_diff_write_delete_and_shell() {
-        let edit_preview = format_approval_preview(
-            "edit_file",
-            &json!({ "path": "src/lib.rs", "old_text": "before", "new_text": "after" }),
-        )
-        .expect("edit preview");
-        assert!(edit_preview.contains("[diff] src/lib.rs"), "{edit_preview}");
-        assert!(edit_preview.contains("- before"), "{edit_preview}");
-        assert!(edit_preview.contains("+ after"), "{edit_preview}");
-
-        let write_preview = format_approval_preview(
-            "write_file",
-            &json!({ "path": "a.txt", "content": "l1\nl2" }),
-        )
-        .expect("write preview");
-        assert!(write_preview.contains("[write] a.txt"), "{write_preview}");
-        assert!(write_preview.contains("+ l1"), "{write_preview}");
-
-        let del_preview = format_approval_preview("delete_file", &json!({ "path": "tmp.txt" }))
-            .expect("delete preview");
-        assert!(del_preview.contains("[delete] - tmp.txt"), "{del_preview}");
-
-        let sh_preview = format_approval_preview("shell", &json!({ "command": "cargo test" }))
-            .expect("shell preview");
-        assert!(sh_preview.contains("$ cargo test"), "{sh_preview}");
-        let compare = format_approval_preview(
-            "shell",
-            &json!({
-                 "command":"python","argv":["-"],"compare_commit":"a".repeat(40)
-            }),
-        )
-        .unwrap();
-        assert!(
-            compare.contains("runs twice")
-                && compare.contains("live workspace")
-                && compare.contains("[direct]")
-        );
-    }
-
-    #[test]
-    fn format_suggested_rule_label_formats_prefix_glob_and_source() {
-        let prefix_rule = elfin_ir::PermissionRule {
-            id: "r1".to_string(),
-            effect: elfin_ir::PermissionRuleEffect::Allow,
-            scope: elfin_ir::PermissionScope::Session,
-            tool_pattern: "shell".to_string(),
-            path_glob: None,
-            command_prefix: Some("cargo test".to_string()),
-            source_pattern: None,
-            domain_glob: None,
-            reason: None,
-        };
-        assert_eq!(format_suggested_rule_label(&prefix_rule), "`cargo test`*");
-
-        let glob_rule = elfin_ir::PermissionRule {
-            id: "r2".to_string(),
-            effect: elfin_ir::PermissionRuleEffect::Allow,
-            scope: elfin_ir::PermissionScope::Session,
-            tool_pattern: "edit_file".to_string(),
-            path_glob: Some("crates/tools/*".to_string()),
-            command_prefix: None,
-            source_pattern: None,
-            domain_glob: None,
-            reason: None,
-        };
-        assert_eq!(format_suggested_rule_label(&glob_rule), "`crates/tools/*`");
-    }
-
-    #[tokio::test]
-    async fn terminal_approval_a_session_and_b_bypass_return_typed_decisions_without_local_state() {
-        struct KeyIo {
-            key: char,
-            out: Mutex<String>,
-        }
-        impl TerminalIo for KeyIo {
-            fn is_tty(&self) -> bool {
-                false
-            }
-            fn write_out(&self, text: &str) {
-                self.out.lock().push_str(text);
-            }
-            fn write_err(&self, _text: &str) {}
-            fn flush(&self) {}
-            fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn read_approval_key(
-                &self,
-                _cancel: CancelToken,
-            ) -> BoxFuture<Result<Option<char>, String>> {
-                let k = self.key;
-                Box::pin(async move { Ok(Some(k)) })
-            }
-        }
-
-        let mk_shell_ctx = || ApprovalRequest {
-            session_id: "s1".to_string(),
-            run_id: "r1".to_string(),
-            turn: 1,
-            tool_call_id: "tc1".to_string(),
-            tool_name: "shell".to_string(),
-            arguments: json!({ "command": "git push" }),
-            read_only: false,
-            parallel_safe: false,
-            annotations: elfin_ir::ToolAnnotations {
-                destructive: true,
-                open_world: true,
-                source: Some("builtin".to_string()),
-                ..Default::default()
-            },
-            consecutive_identical_calls: 0,
-            suggested_rules: vec![elfin_ir::PermissionRule {
-                id: "suggest.shell.prefix.gitpush".to_string(),
-                effect: elfin_ir::PermissionRuleEffect::Allow,
-                scope: elfin_ir::PermissionScope::Session,
-                tool_pattern: "shell".to_string(),
-                path_glob: None,
-                command_prefix: Some("git push".to_string()),
-                source_pattern: None,
-                domain_glob: None,
-                reason: Some("allow git push prefix".to_string()),
-            }],
-            current_mode: Some(elfin_ir::PermissionMode::Auto),
-            risk_reason: Some("[auto-classifier:high] pushes to remote".to_string()),
-            switchable_modes: vec![
-                elfin_ir::PermissionMode::AcceptEdits,
-                elfin_ir::PermissionMode::BypassPermissions,
-            ],
-            sandbox_escalation: None,
-        };
-
-        // 1. High-risk `shell` NEVER offers blanket `a=session`; pressing `a` fails closed as Deny.
-        let io_a = Arc::new(KeyIo {
-            key: 'a',
-            out: Mutex::new(String::new()),
-        });
-        let provider_a = TerminalApprovalProvider::new(Arc::clone(&io_a) as Arc<dyn TerminalIo>);
-        let dec_a = provider_a
-            .approve(mk_shell_ctx(), CancelToken::new())
-            .await
-            .expect("approve a");
-        assert!(
-            matches!(dec_a, ApprovalDecision::Deny { .. }),
-            "high-risk shell must fail closed on blanket 'a' keypress, got {dec_a:?}"
-        );
-        let rendered = io_a.out.lock().clone();
-        assert!(
-            !rendered.contains("a=session"),
-            "high-risk shell prompt must omit a=session: {rendered}"
-        );
-        assert!(
-            rendered.contains("p=allow `git push`*"),
-            "prompt must offer least-privilege prefix option: {rendered}"
-        );
-        assert!(
-            rendered.contains("[reason] [auto-classifier:high] pushes to remote"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("b=bypass"), "{rendered}");
-
-        // 2. Pressing `p` adopts the least-privilege scoped PermissionRule.
-        let io_p = Arc::new(KeyIo {
-            key: 'p',
-            out: Mutex::new(String::new()),
-        });
-        let provider_p = TerminalApprovalProvider::new(Arc::clone(&io_p) as Arc<dyn TerminalIo>);
-        let dec_p = provider_p
-            .approve(mk_shell_ctx(), CancelToken::new())
-            .await
-            .expect("approve p");
-        match dec_p {
-            ApprovalDecision::ApproveWithRule(rule) => {
-                assert_eq!(rule.id, "suggest.shell.prefix.gitpush");
-                assert_eq!(rule.command_prefix.as_deref(), Some("git push"));
-            }
-            other => panic!("expected scoped ApproveWithRule, got {other:?}"),
-        }
-
-        // 3. Low-risk non-destructive, non-open-world tool still supports `a=session`.
-        let mut low_risk_ctx = mk_shell_ctx();
-        low_risk_ctx.tool_name = "format_doc".to_string();
-        low_risk_ctx.annotations = elfin_ir::ToolAnnotations {
-            destructive: false,
-            open_world: false,
-            source: Some("builtin".to_string()),
-            ..Default::default()
-        };
-        low_risk_ctx.suggested_rules.clear();
-        let io_low = Arc::new(KeyIo {
-            key: 'a',
-            out: Mutex::new(String::new()),
-        });
-        let provider_low =
-            TerminalApprovalProvider::new(Arc::clone(&io_low) as Arc<dyn TerminalIo>);
-        let dec_low = provider_low
-            .approve(low_risk_ctx, CancelToken::new())
-            .await
-            .expect("approve low risk a");
-        match dec_low {
-            ApprovalDecision::ApproveWithRule(rule) => {
-                assert_eq!(rule.id, "session.tool.format_doc");
-                assert_eq!(rule.tool_pattern, "format_doc");
-            }
-            other => panic!("expected ApproveWithRule for low-risk tool, got {other:?}"),
-        }
-
-        // 4. Pressing `b` emits ApproveAndSwitchMode(BypassPermissions).
-        let io_b = Arc::new(KeyIo {
-            key: 'b',
-            out: Mutex::new(String::new()),
-        });
-        let provider_b = TerminalApprovalProvider::new(Arc::clone(&io_b) as Arc<dyn TerminalIo>);
-        let dec_b = provider_b
-            .approve(mk_shell_ctx(), CancelToken::new())
-            .await
-            .expect("approve b");
-        assert_eq!(
-            dec_b,
-            ApprovalDecision::ApproveAndSwitchMode(elfin_ir::PermissionMode::BypassPermissions)
-        );
-    }
-}
+mod tests;

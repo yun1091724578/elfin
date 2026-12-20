@@ -28,4 +28,5 @@
    - **L2（`PermissionCallInterceptor`）**：拦截所有 `tools@1::{execute, execute_stream}`，要求调用携带由 `permission@1::evaluate` 签发、绑定 `(session_id, tool_name, canonical_args_hash)` 且带 TTL 的单次消费决策令牌；缺失、过期、篡改或重放均 fail-closed 拒绝。
 4. **Tier-1 无状态 `approval@1` UI 通道（`elfin-permission::ApprovalPlugin`）**
    - `StatelessApprovalService` 与 `ApprovalPlugin`（插件 ID `"elfin-approval"`，提供 `approval@1`）落位在 Tier-1 `elfin-permission` 内，直接委托给 Tier-0 `elfin_contracts::ApprovalProvider`（无提供方时默认 fail-closed 拒绝），彻底消除此前将 `SessionApprovalService` 嵌在 Tier-2 `elfin-engine` 导致的层级倒置。
-   - `StatelessApprovalService` 与 `TerminalApprovalProvider` 均**不维护**本地会话放行表（历史遗留的 `allow_session_tool` / `clear_session_rules` RPC 显式返回 `APPROVAL_RULES_MOVED` 错误，避免隐式双套状态）；用户选择一次放行、最小权限建议规则（`p`）、整会话放行（`a`）或切换模式（`e`/`b`）均通过结构化 `ApprovalResponse`（`granted_rule` / `switch_mode`）回传给 `permission@1` 统一落账。
+   - `StatelessApprovalService` 与 `TerminalApprovalProvider` 均不维护会话规则表。旧规则 RPC 返回 `APPROVAL_RULES_MOVED`。宿主 CLI 只接受一次同意、展示过的限定会话授权、拒绝或取消。模式和全访问切换通过独立的 `/permissions` 流程执行。旧嵌入式适配器保持结构化回包兼容，所有回包均由 `permission@1` 复核。
+   - [审批策略和 Codex 对照](../approval-alignment.md) 补充本决策。显式审批策略独立于访问档位。风险判断和授权核对共用 Corin 调用预算，禁止审核调用携带工具。

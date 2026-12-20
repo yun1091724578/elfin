@@ -21,6 +21,7 @@ fn check_req(
     annotations: ToolAnnotations,
 ) -> PermissionCheckRequest {
     PermissionCheckRequest {
+        review_intent: None,
         session_id: "s-p0".to_string(),
         run_id: "r1".to_string(),
         turn: 1,

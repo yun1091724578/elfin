@@ -20,6 +20,7 @@ pub(crate) struct FrozenRunPlan {
     pub(crate) run_id: String,
     pub(crate) client_run_id: Option<String>,
     pub(crate) parent_run_id: Option<String>,
+    pub(crate) provide_review_intent: bool,
     pub(crate) initial_input: Vec<UserContent>,
     pub(crate) resume: bool,
     pub(crate) read_only_mode: bool,

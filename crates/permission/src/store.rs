@@ -21,6 +21,9 @@ struct SessionRuleBucket {
 pub(crate) struct SessionRuleStore {
     seq: u64,
     sessions: HashMap<String, SessionRuleBucket>,
+    // Keep only weak references to in-flight checks. Clearing an empty session must
+    // revoke pending answers without evicting stored rules for unrelated sessions.
+    reviews: HashMap<String, std::sync::Weak<()>>,
 }
 
 impl SessionRuleStore {
@@ -28,6 +31,7 @@ impl SessionRuleStore {
         Self {
             seq: 0,
             sessions: HashMap::new(),
+            reviews: HashMap::new(),
         }
     }
 
@@ -36,7 +40,31 @@ impl SessionRuleStore {
         self.seq
     }
 
+    pub(crate) fn review_epoch(&mut self, session_id: &str) -> Arc<()> {
+        if let Some(epoch) = self
+            .reviews
+            .get(session_id)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return epoch;
+        }
+        if self.reviews.len() >= MAX_PERMISSION_SESSIONS {
+            self.reviews.retain(|_, epoch| epoch.strong_count() != 0);
+        }
+        let epoch = Arc::new(());
+        self.reviews
+            .insert(session_id.to_owned(), Arc::downgrade(&epoch));
+        epoch
+    }
+
+    pub(crate) fn current_review(&self, session_id: &str, epoch: &Arc<()>) -> bool {
+        self.reviews
+            .get(session_id)
+            .is_some_and(|e| e.ptr_eq(&Arc::downgrade(epoch)))
+    }
+
     pub(crate) fn insert(&mut self, session_id: String, rule: PermissionRule) {
+        self.reviews.remove(&session_id);
         let now = self.next_seq();
         if !self.sessions.contains_key(&session_id)
             && self.sessions.len() >= MAX_PERMISSION_SESSIONS
@@ -47,6 +75,7 @@ impl SessionRuleStore {
                 .min_by_key(|(_, b)| b.last_access)
                 .map(|(k, _)| k.clone())
             {
+                self.reviews.remove(&lru_key);
                 self.sessions.remove(&lru_key);
             }
         }
@@ -76,6 +105,7 @@ impl SessionRuleStore {
     }
 
     pub(crate) fn clear_session(&mut self, session_id: &str) -> bool {
+        self.reviews.remove(session_id);
         self.sessions.remove(session_id).is_some()
     }
 
@@ -88,6 +118,9 @@ impl SessionRuleStore {
         let before = bucket.rules.len();
         bucket.rules.retain(|r| r.id != rule_id);
         let removed = bucket.rules.len() < before;
+        if removed {
+            self.reviews.remove(session_id);
+        }
         if bucket.rules.is_empty() {
             self.sessions.remove(session_id);
         }
@@ -224,6 +257,10 @@ impl AuditCounters {
 }
 
 pub(crate) struct AuditEvent<'a> {
+    pub(crate) review: Option<(
+        &'a elfin_ir::PermissionCheckRequest,
+        Option<&'a crate::ApprovalRouting>,
+    )>,
     pub(crate) session_id: &'a str,
     pub(crate) tool_name: &'a str,
     pub(crate) mode: PermissionMode,
@@ -321,6 +358,26 @@ pub(crate) fn emit_audit_record(
         "correlation_id": ev.correlation_id,
     });
     if let Some(obj) = line.as_object_mut() {
+        if let Some((req, routing)) = ev.review {
+            obj.insert("run_id".into(), json!(redact_secrets_in_text(&req.run_id)));
+            obj.insert("turn".into(), json!(req.turn));
+            obj.insert(
+                "tool_call_id".into(),
+                json!(redact_secrets_in_text(&req.tool_call_id)),
+            );
+            obj.insert(
+                "approval_stage".into(),
+                json!(if req.sandbox_escalation.is_some() {
+                    "sandbox_retry"
+                } else {
+                    "initial"
+                }),
+            );
+            if let Some(routing) = routing {
+                obj.insert("approval_policy".into(), json!(routing.policy));
+                obj.insert("approvals_reviewer".into(), json!(routing.reviewer));
+            }
+        }
         if let Some(summary) = summary {
             obj.insert("summary".to_string(), json!(summary));
         }

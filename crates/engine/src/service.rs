@@ -231,11 +231,12 @@ impl EngineService {
             || next.context_backend != guard.context_backend
             || next.require_context_service != guard.require_context_service
             || next.event_channel_capacity != guard.event_channel_capacity
+            || next.provide_review_intent != guard.provide_review_intent
             || next.approval_mode != guard.approval_mode
             || next.emit_corin_events != guard.emit_corin_events
         {
             return Err(EngineError::config(
-                "session_backend, require_session_service, context_backend, require_context_service, event_channel_capacity, approval_mode, and emit_corin_events are immutable at runtime",
+                "session_backend, require_session_service, context_backend, require_context_service, event_channel_capacity, approval_mode, provide_review_intent, and emit_corin_events are immutable at runtime",
             ));
         }
         if let Err(issues) = validate_config(&next) {
@@ -322,6 +323,7 @@ impl EngineService {
             run_id: self.run_id_gen.next_run_id(),
             client_run_id: req.client_run_id,
             parent_run_id: req.parent_run_id,
+            provide_review_intent: cfg.provide_review_intent,
             initial_input: req.input,
             resume: req.resume,
             read_only_mode: req.read_only_mode || cfg.read_only_mode,

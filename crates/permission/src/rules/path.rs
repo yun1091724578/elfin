@@ -340,3 +340,24 @@ pub fn extract_target_domain(args: &Value) -> Option<String> {
     }
     None
 }
+
+/// The authority is derived solely from the URL dispatched by web_fetch.
+/// Parallel host/domain hints cannot select a different authorization target.
+pub(super) fn web_origin(args: &Value) -> Option<String> {
+    if args.get("host").is_some() || args.get("domain").is_some() {
+        return None;
+    }
+    let raw = args.get("url")?.as_str()?;
+    if raw.contains(|c: char| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host().is_none()
+    {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}

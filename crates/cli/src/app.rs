@@ -15,7 +15,6 @@ use elfin_contracts::{ApprovalProvider, SessionContractClient};
 use elfin_engine::EnginePlugin;
 use elfin_host::{close_app_on_error, mount_host_stack, HostStackConfig, JsonlBatchWriter};
 use elfin_ir::{SessionAppendRequest, SessionRepairRequest};
-use elfin_permission::PermissionPluginConfig;
 use elfin_provider::ProviderPlugin;
 use elfin_tools::{McpServerConfig, ToolsPluginConfig};
 use offline::{validate_offline_report, validate_offline_request};
@@ -257,6 +256,7 @@ pub fn build_engine_plugin_config(
             "max_cost_usd": args.max_cost_usd,
         },
         "approval_mode": "fail_closed_writes",
+        "provide_review_intent": args.approval_routing.as_ref().is_some_and(|r| r.reviewer == elfin_permission::ApprovalsReviewer::AutoReview),
     });
     if let Some(ms) = engine_tool_timeout_ms {
         engine_cfg["default_tool_timeout_ms"] = json!(ms);
@@ -413,6 +413,9 @@ async fn bootstrap_app_inner(
     .await
     .map_err(|e| e.to_string())??;
     let args = &effective_args;
+    if let Some(routing) = &args.approval_routing {
+        routing.validate(args.permission_mode)?;
+    }
     if args.require_offline_tools {
         validate_offline_request(args)?;
     }
@@ -502,16 +505,14 @@ async fn bootstrap_app_inner(
         None
     };
 
-    let permission_config = PermissionPluginConfig {
-        mode: args.permission_mode,
-        workspace_root: canonical_workspace_str.clone(),
-        audit_jsonl_path: args.audit_log_path.clone(),
-        ..Default::default()
-    };
-    let approval_provider = Arc::new(TerminalApprovalProvider::new_with_json(
-        Arc::clone(&io),
-        args.json_output,
-    ));
+    let permission_config = args.permission_config(canonical_workspace_str.clone());
+    let approval_provider = Arc::new(
+        TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output)
+            .with_review_context(
+                canonical_workspace_str.clone(),
+                args.approval_routing.is_some(),
+            ),
+    );
 
     let engine_tool_timeout_ms = tools_config
         .as_ref()

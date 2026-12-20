@@ -70,6 +70,7 @@ impl ApprovalContract for StatelessApprovalService {
         };
         let cancel = ctx.cancel().clone();
         match provider.approve(req, cancel).await {
+            Ok(_) if ctx.is_cancelled() => Err(approval_cancelled_error("approval cancelled")),
             Ok(decision) => Ok(decision.into_response()),
             Err(err) => {
                 if err.category == "cancel" || err.code == "host_cancel" {

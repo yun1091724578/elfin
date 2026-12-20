@@ -97,6 +97,7 @@ impl Plugin for MockEngineCaller {
 
 fn edit_check_req() -> PermissionCheckRequest {
     PermissionCheckRequest {
+        review_intent: None,
         session_id: "s1".to_string(),
         run_id: "run1".to_string(),
         turn: 1,

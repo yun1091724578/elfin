@@ -133,6 +133,9 @@ pub struct EnginePluginConfig {
     /// (`fail_closed_writes` by default: denies non-`read_only` tools unless `"approval@1"`
     /// explicitly approves; `auto` and `allow_all` are explicit opt-ins).
     pub approval_mode: ApprovalMode,
+    /// Supply the current top-level user request to permission@1 for an additional
+    /// authorization check. Opt-in at boot, never populated from model output.
+    pub provide_review_intent: bool,
     /// Explicit context policy backend selection (`auto` by default; `corin_service` fails
     /// closed if `"context@1"` is absent at `apply()`; `passthrough` skips compaction).
     pub context_backend: ContextBackendMode,
@@ -185,6 +188,7 @@ impl Default for EnginePluginConfig {
             require_session_service: false,
             read_only_mode: false,
             approval_mode: ApprovalMode::FailClosedWrites,
+            provide_review_intent: false,
             context_backend: ContextBackendMode::Auto,
             require_context_service: false,
             enable_soft_budget_notices: true,

@@ -184,16 +184,27 @@ pub struct PermissionRule {
     /// Optional tool source pattern matched against `ToolAnnotations::source` (e.g. `"builtin"`, `"mcp:github"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_pattern: Option<String>,
-    /// Optional domain wildcard matched against `url`/`host` arguments for open-world/network tools.
+    /// Domain wildcard for static rules, or an exact HTTP(S) origin for web session grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_glob: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
+/// Optional run input for an additional veto check. Never grants permission by itself.
+/// Kept separate from tool arguments, session summaries and model-generated justifications.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewIntent {
+    pub user_request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_alias: Option<String>,
+}
+
 /// Wire request sent to `permission@1::evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionCheckRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_intent: Option<ReviewIntent>,
     pub session_id: String,
     pub run_id: String,
     pub turn: u32,

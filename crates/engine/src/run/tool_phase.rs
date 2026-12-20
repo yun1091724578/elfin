@@ -635,14 +635,7 @@ async fn fill_dispatch_window(
             &call.arguments,
             |name| env.catalog.get(name).is_some_and(|spec| spec.read_only),
         );
-        match spawn_tool_call(
-            env,
-            turn,
-            call,
-            consecutive,
-            &state.budget,
-            delta_tx.cloned(),
-        ) {
+        match spawn_tool_call(env, turn, call, consecutive, state, delta_tx.cloned()) {
             Ok(handle) => {
                 started_at[idx] = Some(Instant::now());
                 in_flight.push(handle);
@@ -763,9 +756,11 @@ fn spawn_tool_call(
     turn: u32,
     call: &PendingCall,
     consecutive_identical_calls: u32,
-    budget: &BudgetGuard,
+    state: &RunState,
     delta_tx: Option<ToolDeltaTx>,
 ) -> std::result::Result<InFlightTool, SpawnScopedError> {
+    let budget = &state.budget;
+    let review_intent = state.journal.review_intent.clone();
     let idx = call.index;
     let tool_timeout = env.cfg.tool_timeout;
     let wall_deadline = budget.wall_deadline();
@@ -785,6 +780,7 @@ fn spawn_tool_call(
     let clock = Arc::clone(env.clock);
     let max_bytes = env.cfg.max_tool_output_bytes;
     let max_image_bytes = env.cfg.max_tool_image_bytes;
+    let run_cancel = budget.cancel_token().clone();
     let tool_cancel = budget.child_cancel();
     let task_tool_cancel = tool_cancel.clone();
     let (res_tx, res_rx) = oneshot::channel();
@@ -804,7 +800,9 @@ fn spawn_tool_call(
                 wall_deadline,
                 max_output_bytes: max_bytes,
                 max_image_bytes,
-                run_cancel: &linked_tool_cancel,
+                review_intent,
+                scoped_cancel: &linked_tool_cancel,
+                run_cancel: &run_cancel,
                 clock: clock.as_ref(),
             };
             let fut = run_with_correlation(

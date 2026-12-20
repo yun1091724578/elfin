@@ -204,6 +204,7 @@ impl Plugin for EnginePlugin {
                     "event_channel_capacity": { "type": "integer", "minimum": 1 },
                     "require_session_service": { "type": "boolean" },
                     "read_only_mode": { "type": "boolean" },
+                    "provide_review_intent": { "type": "boolean" },
                     "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] },
                     "context_backend": { "type": "string", "enum": ["auto", "passthrough", "corin_service"] },
                     "require_context_service": { "type": "boolean" },

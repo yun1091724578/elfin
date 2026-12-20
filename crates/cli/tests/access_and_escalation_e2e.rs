@@ -616,10 +616,13 @@ async fn on_demand_sandbox_escalation_supports_once_grant_dir_and_full_access_re
             .expect("mount engine");
 
             let engine = elfin_contracts::EngineContractClient::new(&app.root);
-            let _run = engine
+            let run = engine
                 .run(RunRequest::user_text("s-esc", "read files"))
                 .await
                 .expect("engine run");
+            if keys.first() == Some(&'c') {
+                assert_eq!(run.status, elfin_ir::RunStatus::Cancelled);
+            }
             let session = engine
                 .get_session(SessionRequest {
                     session_id: "s-esc".to_string(),
@@ -663,6 +666,11 @@ async fn on_demand_sandbox_escalation_supports_once_grant_dir_and_full_access_re
             (session.messages, snap, rendered)
         }
     };
+
+    let (_, cancelled, rendered) = run_case(&file_a, Some(&file_b), vec!['c']).await;
+    assert_eq!(cancelled.profile, AccessProfile::Standard);
+    assert!(cancelled.extra_read_dirs.is_empty());
+    assert_eq!(rendered.matches("[sandbox blocked]").count(), 1);
 
     // Case A: `y` then `n` -> call_1 retried once & succeeded; call_2 denied & stayed blocked!
     let (msgs_y, snap_y, out_y) = run_case(&file_a, Some(&file_b), vec!['y', 'n']).await;
@@ -1258,4 +1266,42 @@ async fn windows_sandbox_write_dir_allows_appcontainer_write_and_restores_dacl_o
     assert_eq!(after.explicit_ace_count, baseline.explicit_ace_count);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn approval_flags_have_independent_safe_defaults_and_reject_incompatible_modes() {
+    use elfin_permission::{ApprovalKind, ApprovalPolicy, ApprovalsReviewer};
+    let parse = |raw: &str| CliArgs::parse_from(raw.split_whitespace().map(str::to_owned));
+    let CliParseOutcome::Run(default) = parse("").unwrap() else {
+        panic!()
+    };
+    assert!(default.approval_routing.is_none());
+    let CliParseOutcome::Run(args) =
+        parse("--deny-approval rule,network --deny-approval sandbox").unwrap()
+    else {
+        panic!()
+    };
+    let routing = args.approval_routing.unwrap();
+    assert_eq!(routing.policy, ApprovalPolicy::OnRequest);
+    assert_eq!(routing.reviewer, ApprovalsReviewer::User);
+    assert_eq!(
+        routing.deny,
+        [
+            ApprovalKind::Rule,
+            ApprovalKind::Network,
+            ApprovalKind::Sandbox
+        ]
+    );
+    for bad in [
+        "--ask-for-approval never --permission-mode bypass",
+        "--ask-for-approval never --ask-for-approval on-request",
+        "--approvals-reviewer auto_review --ask-for-approval never",
+        "--approvals-reviewer auto_review --permission-mode accept-edits",
+        "--approvals-reviewer user --approvals-reviewer auto_review",
+        "--deny-approval tool,unknown",
+        "--ask-for-approval yes",
+        "--approvals-reviewer assistant",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
 }

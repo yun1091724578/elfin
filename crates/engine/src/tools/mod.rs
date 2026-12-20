@@ -225,6 +225,9 @@ pub(crate) struct ToolExecEnv<'a> {
     pub wall_deadline: Option<tokio::time::Instant>,
     pub max_output_bytes: usize,
     pub max_image_bytes: usize,
+    pub review_intent: Option<elfin_ir::ReviewIntent>,
+    pub scoped_cancel: &'a CancelToken,
+    /// Only an explicit user request to cancel the run may cancel this parent.
     pub run_cancel: &'a CancelToken,
     pub clock: &'a dyn Clock,
 }
@@ -344,7 +347,7 @@ async fn authorize_tool_call(
         sandbox_escalation: None,
     };
 
-    let tool_cancel = env.run_cancel.child();
+    let tool_cancel = env.scoped_cancel.child();
     let mut args_rewritten = false;
 
     // Decouple interactive `before_tool` approval/policy checks from per-tool `effective_timeout`
@@ -394,6 +397,7 @@ async fn authorize_tool_call(
     let mut permission_token: Option<String> = None;
     if env.ctx.get(PERMISSION_SERVICE_KEY).is_some() {
         let perm_req = PermissionCheckRequest {
+            review_intent: env.review_intent.clone(),
             session_id: tool_ctx.session_id.clone(),
             run_id: tool_ctx.run_id.clone(),
             turn: tool_ctx.turn,
@@ -443,6 +447,9 @@ async fn authorize_tool_call(
             }
             Err(err) => {
                 let payload = corin::core::to_error_payload(err.as_ref());
+                if payload.code == elfin_contracts::APPROVAL_TURN_CANCELLED {
+                    env.run_cancel.cancel();
+                }
                 if payload.category == "timeout" {
                     tool_cancel.cancel();
                     let msg = format!("tool `{}` permission check timed out", call.name);
@@ -633,6 +640,7 @@ async fn request_sandbox_escalation_token(
     block_info: elfin_ir::SandboxBlockInfo,
 ) -> Option<Option<String>> {
     let esc_req = PermissionCheckRequest {
+        review_intent: None,
         session_id: tool_ctx.session_id.clone(),
         run_id: tool_ctx.run_id.clone(),
         turn: tool_ctx.turn,
@@ -655,6 +663,13 @@ async fn request_sandbox_escalation_token(
     match res {
         Ok(PermissionDecision::Allow { decision_token, .. })
         | Ok(PermissionDecision::AllowWithArgs { decision_token, .. }) => Some(decision_token),
+        Err(err)
+            if corin::core::to_error_payload(err.as_ref()).code
+                == elfin_contracts::APPROVAL_TURN_CANCELLED =>
+        {
+            env.run_cancel.cancel();
+            None
+        }
         Ok(PermissionDecision::Deny { .. }) | Err(_) => None,
     }
 }

@@ -13,7 +13,10 @@ pub mod classifier;
 pub mod config;
 pub mod interceptor;
 pub mod plugin;
+mod policy;
+pub mod routing;
 pub mod rules;
+pub use routing::{ApprovalKind, ApprovalPolicy, ApprovalRouting, ApprovalsReviewer};
 pub mod service;
 mod store;
 

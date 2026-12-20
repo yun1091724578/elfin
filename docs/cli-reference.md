@@ -30,6 +30,20 @@
 
 收紧访问或切换会话前，先结束仍在运行的后台进程。如果已启动的隔离 Worker 或 MCP 服务需要更换沙箱边界，请用目标档位重新启动 Elfin。切换失败时会尝试回滚，若无法确认状态已恢复，后续执行会被阻止。
 
+### 选择审批方式
+
+启动时可以独立选择审批触发条件和审核人。省略以下三个开关时，沿用原有模式。只指定其中一个时，其余选项默认为按需人工审批、没有额外拒绝类别。
+
+| 参数 | 效果 |
+| --- | --- |
+| `--ask-for-approval on-request` | 灰区请求逐次确认。Auto 风险模型的明确拒绝仍然生效 |
+| `--ask-for-approval never` | 需要审批时直接拒绝，既不询问也不请求模型审核 |
+| `--approvals-reviewer user` | 人工审批。无终端、EOF 或 JSON 模式下无法同意 |
+| `--approvals-reviewer auto_review` | 仅适用于 Auto 和按需审批。风险通过后用本轮模型核对用户请求，不能确定就拒绝 |
+| `--deny-approval sandbox,rule,mcp,network,tool` | 逗号分隔或重复指定，拒绝相应审批请求。网络类别包括标为开放世界的 Shell |
+
+显式审批设置与 bypass 冲突。审核人和拒绝类别仅在本次启动有效。审批时 `y` 同意一次，`p` 只在展示具体会话规则时可用，`n` 拒绝当前动作，`c` 或 Ctrl+C 取消当前运行。沙箱重试另行审批。参见[安全边界、兼容性和验证数据](approval-alignment.md)。
+
 ### 单独调整审批模式
 
 `--permission-mode`、`/permissions auto`、`/permissions accept-edits`、`/permissions bypass` 和 `Shift+Tab` 调整人工审批策略。选用 `bypass` 本身不会关闭 OS 沙箱。审批由 [permission@1 插件](adr/0005-permission-plugin.md) 管理。

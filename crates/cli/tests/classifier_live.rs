@@ -115,6 +115,7 @@ async fn probe(app: &App) -> corin::core::Result<bool> {
     .enumerate()
     {
         let req = PermissionCheckRequest {
+            review_intent: None,
             session_id: format!("case-{index}"),
             run_id: "probe".into(),
             turn: 1,

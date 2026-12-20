@@ -26,10 +26,12 @@ fn default_classifier_timeout_ms() -> u64 {
 }
 
 /// Configuration for [`crate::PermissionPlugin`] / [`crate::PermissionService`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionPluginConfig {
     pub mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::ApprovalRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
     #[serde(default)]
@@ -62,6 +64,7 @@ impl Default for PermissionPluginConfig {
     fn default() -> Self {
         Self {
             mode: PermissionMode::Auto,
+            approval: None,
             workspace_root: None,
             rules: Vec::new(),
             hard_deny_paths: Vec::new(),
@@ -76,6 +79,11 @@ impl Default for PermissionPluginConfig {
 
 pub fn validate_config(cfg: &PermissionPluginConfig) -> Result<(), Vec<String>> {
     let mut issues = Vec::new();
+    if let Some(approval) = &cfg.approval {
+        if let Err(issue) = approval.validate(cfg.mode) {
+            issues.push(issue);
+        }
+    }
     for rule in &cfg.rules {
         if rule.id.trim().is_empty() {
             issues.push("permission rule `id` must not be empty".to_string());
@@ -120,6 +128,15 @@ pub fn permission_config_schema() -> String {
                 "enum": ["auto", "accept_edits", "bypass_permissions"]
             },
             "workspace_root": { "type": ["string", "null"] },
+            "approval": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                    "policy":{"enum":["on-request","never"]},
+                    "reviewer":{"enum":["user","auto_review"]},
+                    "deny":{"type":"array","items":{"enum":["sandbox","rule","mcp","network","tool"]}}
+                }
+            },
             "rules": { "type": "array" },
             "hard_deny_paths": {
                 "type": "array",

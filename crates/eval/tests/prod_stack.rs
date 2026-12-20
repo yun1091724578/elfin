@@ -523,6 +523,7 @@ async fn grant_eval_fail_closed_write_ask_rule_allows_reads_and_gates_writes() {
     ] {
         let decision = perm
             .evaluate(PermissionCheckRequest {
+                review_intent: None,
                 session_id: "eval-session".into(),
                 run_id: "r1".into(),
                 turn: 1,
@@ -554,6 +555,7 @@ async fn grant_eval_fail_closed_write_ask_rule_allows_reads_and_gates_writes() {
     ] {
         let decision = perm
             .evaluate(PermissionCheckRequest {
+                review_intent: None,
                 session_id: "eval-session".into(),
                 run_id: "r1".into(),
                 turn: 1,

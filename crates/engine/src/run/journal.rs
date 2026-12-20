@@ -43,6 +43,8 @@ pub(crate) struct SessionJournal {
     cached_prefix_fp: Option<(usize, u64)>,
     last_committed_assistant: Option<AssistantMessage>,
     failed_steers: Vec<Vec<UserContent>>,
+    // Ephemeral only. Neither journal compaction nor loaded sessions can supply intent.
+    pub(crate) review_intent: Option<elfin_ir::ReviewIntent>,
 }
 
 impl SessionJournal {
@@ -71,6 +73,7 @@ impl SessionJournal {
             cached_prefix_fp: None,
             last_committed_assistant: None,
             failed_steers: Vec::new(),
+            review_intent: None,
         }
     }
 
@@ -376,6 +379,9 @@ impl SessionJournal {
             ));
         }
 
+        if !steers.is_empty() {
+            self.review_intent = None;
+        }
         let mut appended_steers = Vec::with_capacity(steers.len());
         for content in &steers {
             let msg = Message::user_content(content.clone(), clock.now_ms());
@@ -419,6 +425,7 @@ impl SessionJournal {
             return Ok(Vec::new());
         }
         let prev_len = self.record.messages.len();
+        self.review_intent = None;
         let mut appended = Vec::with_capacity(steers.len());
         for content in &steers {
             let msg = Message::user_content(content.clone(), clock.now_ms());

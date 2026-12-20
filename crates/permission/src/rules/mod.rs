@@ -363,7 +363,14 @@ pub fn suggest_least_privilege_rules(
                 reason: Some(format!("allow `{tool_name}` from `{src}` for this session")),
             });
         } else if src == "web" || annotations.open_world {
-            let domain = extract_target_domain(arguments);
+            let domain = if src == "web" && tool_name == "web_fetch" {
+                let Some(origin) = path::web_origin(arguments) else {
+                    return out;
+                };
+                Some(origin)
+            } else {
+                extract_target_domain(arguments)
+            };
             let scope_key = format!("{src}:{tool_name}:{}", domain.as_deref().unwrap_or("*"));
             let scope_tag = short_scope_hash(&scope_key);
             let (id_suffix, reason) = match domain.as_deref() {
@@ -472,11 +479,17 @@ pub fn rule_matches_with_workspace(
         }
     }
     if let Some(dom_glob) = rule.domain_glob.as_deref() {
-        let Some(actual_dom) = extract_target_domain(arguments) else {
-            return false;
-        };
-        if !wildcard_match(&dom_glob.to_ascii_lowercase(), &actual_dom) {
-            return false;
+        if dom_glob.contains("://") {
+            if path::web_origin(arguments).as_deref() != Some(dom_glob) {
+                return false;
+            }
+        } else {
+            let Some(actual_dom) = extract_target_domain(arguments) else {
+                return false;
+            };
+            if !wildcard_match(&dom_glob.to_ascii_lowercase(), &actual_dom) {
+                return false;
+            }
         }
     }
     if let Some(glob) = rule.path_glob.as_deref() {
