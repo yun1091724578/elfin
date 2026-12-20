@@ -1,5 +1,4 @@
 mod offline;
-use offline::{validate_offline_report, validate_offline_request};
 use crate::config::CliArgs;
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
@@ -19,6 +18,7 @@ use elfin_ir::{SessionAppendRequest, SessionRepairRequest};
 use elfin_permission::PermissionPluginConfig;
 use elfin_provider::ProviderPlugin;
 use elfin_tools::{McpServerConfig, ToolsPluginConfig};
+use offline::{validate_offline_report, validate_offline_request};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

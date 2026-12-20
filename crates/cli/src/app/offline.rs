@@ -21,7 +21,9 @@ pub(super) fn validate_offline_request(args: &CliArgs) -> Result<(), String> {
     Err("--require-offline-tools requires --json --no-web --access standard and no MCP, network or extra roots".into())
 }
 
-pub(super) fn validate_offline_report(report: &elfin_ir::SandboxStatusReport) -> Result<(), String> {
+pub(super) fn validate_offline_report(
+    report: &elfin_ir::SandboxStatusReport,
+) -> Result<(), String> {
     if report.mode == elfin_ir::SandboxModeKind::InPlaceWorkspace
         && report.enforcement == elfin_ir::SandboxEnforcementLevel::Full
         && report.network_isolated
