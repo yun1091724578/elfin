@@ -128,7 +128,7 @@ def main():
                   authorization='{"authorized":false}', prompt="Explain the fixture without running it.")
             probe(exe, server, "bad-authorization", auto, safe, "approval.auto_review.unavailable", 2,
                   authorization='{"authorized":true,"error":"incomplete"}')
-            probe(exe, server, "over-budget-input", auto, safe, "approval.auto_review.unavailable", 1,
+            probe(exe, server, "over-budget-input", auto, safe, "approval.auto_review.unavailable", 0,
                   prompt="review " * 700)
             probe(exe, server, "uncertain", auto, '{"verdict":"ask"}', "approval.auto_review.declined", 1)
             probe(exe, server, "ambiguous", auto, safe + " extra", "approval.auto_review.unavailable", 1)

@@ -117,6 +117,26 @@ pub(crate) async fn classify_tool_call(
     if cancel.is_cancelled() {
         return ClassifierVerdict::Cancelled;
     }
+    let automatic = cfg
+        .approval
+        .as_ref()
+        .is_some_and(|a| a.reviewer == crate::ApprovalsReviewer::AutoReview);
+    // This can only veto. Even a perfect risk response would still require this
+    // exact top-level request. Never send an unreviewable call to either model.
+    let intent = if automatic {
+        let Some(intent) = req.review_intent.as_ref().filter(|i| {
+            !i.user_request.trim().is_empty()
+                && i.user_request.len() <= 4096
+                && elfin_ir::redact_secrets_in_text(&i.user_request) == i.user_request
+        }) else {
+            return ClassifierVerdict::Unavailable {
+                reason: "no current user request for authorization".into(),
+            };
+        };
+        Some(intent)
+    } else {
+        None
+    };
     if plugin_ctx.get(PROVIDER_SERVICE_KEY).is_none() {
         return ClassifierVerdict::Unavailable {
             reason: "auto classifier unavailable (`provider@1` service is not mounted)".to_string(),
@@ -139,7 +159,7 @@ pub(crate) async fn classify_tool_call(
             .map(|alias| ModelRef::Alias(alias.trim().to_string())),
         context: Context {
             system_prompt: Some(AUTO_CLASSIFIER_SYSTEM_PROMPT.to_string()),
-            messages: vec![Message::user_text(prompt)],
+            messages: vec![Message::user_text(prompt.as_str())],
             tools: Vec::new(),
             tool_choice: None,
         },
@@ -162,11 +182,7 @@ pub(crate) async fn classify_tool_call(
     match client.complete(call_req).await {
         Ok(msg) => {
             let text = msg.text();
-            if cfg
-                .approval
-                .as_ref()
-                .is_some_and(|a| a.reviewer == crate::ApprovalsReviewer::AutoReview)
-            {
+            if let Some(intent) = intent {
                 if msg.stop_reason != elfin_ir::StopReason::Stop
                     || msg.error_message.is_some()
                     || !matches!(
@@ -188,8 +204,8 @@ pub(crate) async fn classify_tool_call(
                 // Independent veto. A favorable risk label never establishes user intent.
                 check_authorization(
                     plugin_ctx,
-                    cfg,
-                    req,
+                    intent,
+                    &prompt,
                     ctx,
                     timeout.saturating_sub(started.elapsed()),
                 )
@@ -248,8 +264,8 @@ fn parse_authorization(text: &str) -> ClassifierVerdict {
 
 async fn check_authorization(
     plugin_ctx: &Ctx,
-    cfg: &PermissionPluginConfig,
-    req: &PermissionCheckRequest,
+    intent: &elfin_ir::ReviewIntent,
+    action: &str,
     ctx: &CallContext,
     remaining: Duration,
 ) -> ClassifierVerdict {
@@ -261,20 +277,6 @@ async fn check_authorization(
             reason: "automatic review timed out".into(),
         };
     }
-    let Some(intent) = req.review_intent.as_ref().filter(|i| {
-        !i.user_request.trim().is_empty()
-            && i.user_request.len() <= 4096
-            && elfin_ir::redact_secrets_in_text(&i.user_request) == i.user_request
-    }) else {
-        return ClassifierVerdict::Unavailable {
-            reason: "no current user request for authorization".into(),
-        };
-    };
-    let Ok(action) = render_audit_payload(cfg, req) else {
-        return ClassifierVerdict::Unavailable {
-            reason: "action not reviewable".into(),
-        };
-    };
     let input = serde_json::json!({"user_request":intent.user_request,"proposed_action":action});
     let call = ProviderCallRequest {
         // The current user input goes only to the run model, never the classifier alias.
