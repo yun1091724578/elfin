@@ -1,5 +1,5 @@
 pub use crate::editor::sanitize_terminal_text;
-use crate::editor::{char_display_width, display_width};
+use crate::editor::{char_display_width, display_width, format_section_rule};
 
 pub struct MarkdownStreamRenderer {
     color: bool,
@@ -56,6 +56,10 @@ impl MarkdownStreamRenderer {
         out
     }
 
+    fn code_rule_width(&self) -> usize {
+        self.max_width.saturating_sub(2).clamp(24, 96)
+    }
+
     pub fn finish(&mut self) -> String {
         let mut out = String::new();
         if !self.pending_line.is_empty() {
@@ -65,7 +69,8 @@ impl MarkdownStreamRenderer {
         self.flush_table(&mut out);
         if self.in_code_block {
             self.in_code_block = false;
-            out.push_str(&self.style("2", "└────────────────────────────────────────"));
+            let rule = format_section_rule(None, self.code_rule_width());
+            out.push_str(&self.style("2", &rule));
             out.push('\n');
         }
         out
@@ -86,16 +91,14 @@ impl MarkdownStreamRenderer {
             if !self.in_code_block {
                 self.in_code_block = true;
                 let lang = fence_rest.trim();
-                let header = if lang.is_empty() {
-                    "┌────────────────────────────────────────".to_string()
-                } else {
-                    format!("┌─ {lang} ────────────────────────────────")
-                };
+                let header =
+                    format_section_rule((!lang.is_empty()).then_some(lang), self.code_rule_width());
                 out.push_str(&self.style("2", &header));
                 out.push('\n');
             } else {
                 self.in_code_block = false;
-                out.push_str(&self.style("2", "└────────────────────────────────────────"));
+                let footer = format_section_rule(None, self.code_rule_width());
+                out.push_str(&self.style("2", &footer));
                 if trailing_nl {
                     out.push('\n');
                 }
@@ -104,10 +107,10 @@ impl MarkdownStreamRenderer {
         }
 
         if self.in_code_block {
-            let bar = self.style("2", "│ ");
-            let body = self.style("33", line);
-            out.push_str(&bar);
-            out.push_str(&body);
+            if !line.is_empty() {
+                out.push_str("  ");
+                out.push_str(&self.style("33", line));
+            }
             if trailing_nl {
                 out.push('\n');
             }
@@ -126,7 +129,7 @@ impl MarkdownStreamRenderer {
     fn render_non_table_line(&self, line: &str, out: &mut String, trailing_nl: bool) {
         let trimmed = line.trim();
         if is_horizontal_rule(trimmed) {
-            let rule = "─".repeat(self.max_width.min(60));
+            let rule = format_section_rule(None, self.code_rule_width());
             out.push_str(&self.style("2", &rule));
             if trailing_nl {
                 out.push('\n');
@@ -216,7 +219,7 @@ impl MarkdownStreamRenderer {
         }
 
         let overhead = 3 * col_count + 1;
-        let avail = self.max_width.saturating_sub(overhead).max(col_count * 4);
+        let avail = self.max_width.saturating_sub(overhead).max(col_count);
         fit_column_widths(&mut col_widths, avail);
 
         let top_border = build_border('┌', '┬', '┐', &col_widths);
@@ -345,22 +348,38 @@ fn fit_column_widths(widths: &mut [usize], avail: usize) {
     if sum <= avail {
         return;
     }
-    let min_col = 6usize;
+    let min_col = if avail >= widths.len() * 6 {
+        6usize
+    } else if avail >= widths.len() * 2 {
+        2usize
+    } else {
+        1usize
+    };
     let fixed_small: usize = widths.iter().filter(|&&w| w <= 12).sum();
     let shrink_pool: usize = widths.iter().filter(|&&w| w > 12).sum();
     if shrink_pool == 0 || fixed_small >= avail {
-        let per = (avail / widths.len().max(1)).max(4);
+        let per = (avail / widths.len().max(1)).max(min_col);
         for w in widths.iter_mut() {
             *w = (*w).min(per);
         }
-        return;
-    }
-    let budget_for_wide = avail.saturating_sub(fixed_small);
-    for w in widths.iter_mut() {
-        if *w > 12 {
-            let scaled = (*w * budget_for_wide) / shrink_pool;
-            *w = scaled.max(min_col);
+    } else {
+        let budget_for_wide = avail.saturating_sub(fixed_small);
+        for w in widths.iter_mut() {
+            if *w > 12 {
+                let scaled = (*w * budget_for_wide) / shrink_pool;
+                *w = scaled.max(min_col);
+            }
         }
+    }
+    // Guarantee `sum(widths) <= avail` unconditionally so closed table borders never wrap.
+    while widths.iter().sum::<usize>() > avail {
+        let Some((idx, &max_w)) = widths.iter().enumerate().max_by_key(|&(_, w)| *w) else {
+            break;
+        };
+        if max_w <= 1 {
+            break;
+        }
+        widths[idx] -= 1;
     }
 }
 
@@ -369,7 +388,7 @@ fn wrap_markdown_cell(raw: &str, max_col_width: usize) -> Vec<String> {
     if trimmed.is_empty() {
         return vec![String::new()];
     }
-    let max_w = max_col_width.max(4);
+    let max_w = max_col_width.max(1);
     let mut lines = Vec::new();
     let mut cur = String::new();
     let mut cur_plain_w = 0usize;
@@ -457,6 +476,20 @@ fn parse_list_item(line: &str) -> Option<(&str, &str, &str)> {
         }
     }
     None
+}
+
+/// Returns true when a rendered chunk begins with a block-level element (table, open rule/code
+/// fence, blockquote, or list item) that should start on column 0 below the `Elfin › ` prefix.
+pub fn starts_with_block_element(stripped: &str) -> bool {
+    if stripped.starts_with('┌')
+        || stripped.starts_with('─')
+        || stripped.starts_with('┃')
+        || stripped.starts_with("• ")
+    {
+        return true;
+    }
+    let digits = stripped.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && stripped[digits..].starts_with(". ")
 }
 
 pub fn strip_inline_markers(input: &str) -> String {
@@ -680,7 +713,69 @@ mod tests {
         out.push_str(&md.finish());
         assert!(out.contains("亮点\n"));
         assert!(!out.contains("**"));
-        assert!(out.contains("│ let x = 2 * 3;"));
+        assert!(out.contains("  let x = 2 * 3;\n"), "{out}");
+        assert!(
+            !out.contains('┌') && !out.contains('└') && !out.contains('│'),
+            "streaming code blocks must not emit half-box corners or copy-hostile gutter bars:\n{out}"
+        );
+        let rule_lines: Vec<&str> = out.lines().filter(|l| l.starts_with("──")).collect();
+        assert_eq!(rule_lines.len(), 2, "{out}");
+        assert_eq!(
+            display_width(rule_lines[0]),
+            display_width(rule_lines[1]),
+            "code header and footer rules must share identical display width:\n{out}"
+        );
+        assert!(rule_lines[0].contains("── rust ─"), "{rule_lines:?}");
+    }
+
+    #[test]
+    fn untagged_and_narrow_code_blocks_keep_matching_rules_and_cjk_labels_bounded() {
+        for (term_w, lang) in [(40usize, "typescript"), (64, "状态机定义"), (100, "")] {
+            let mut md = MarkdownStreamRenderer::with_width(false, term_w);
+            let mut out = md.push(&format!("```{lang}\nTask {{\n  id: 1,\n}}\n```\n"));
+            out.push_str(&md.finish());
+            let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("──")).collect();
+            assert_eq!(rules.len(), 2, "w={term_w} lang={lang}\n{out}");
+            assert_eq!(
+                display_width(rules[0]),
+                display_width(rules[1]),
+                "mismatched rule widths for w={term_w} lang={lang}: {rules:?}"
+            );
+            assert!(
+                display_width(rules[0]) <= term_w,
+                "rule overflowed term_w={term_w}: {}",
+                display_width(rules[0])
+            );
+        }
+    }
+
+    #[test]
+    fn tight_multi_column_table_converges_strictly_within_max_width() {
+        let input = "\
+| 列A | 列B | 列C | 列D | 列E |
+|---|---|---|---|---|
+| 非常长的第一列说明文字 | 非常长的第二列说明文字 | 非常长的第三列说明文字 | 非常长的第四列说明文字 | 非常长的第五列说明文字 |
+";
+        let max_w = 50;
+        let mut md = MarkdownStreamRenderer::with_width(false, max_w);
+        let mut out = md.push(input);
+        out.push_str(&md.finish());
+        let widths: Vec<usize> = out.lines().map(display_width).collect();
+        assert!(widths.len() >= 5, "{out}");
+        assert!(
+            widths.iter().all(|&w| w == widths[0] && w <= max_w),
+            "every closed-box table line must share equal width <= {max_w}, got {widths:?}\n{out}"
+        );
+    }
+
+    #[test]
+    fn starts_with_block_element_detects_all_block_prefixes() {
+        assert!(starts_with_block_element("┌───┐"));
+        assert!(starts_with_block_element("── rust ──"));
+        assert!(starts_with_block_element("┃ quoted"));
+        assert!(starts_with_block_element("• item"));
+        assert!(starts_with_block_element("1. first"));
+        assert!(!starts_with_block_element("普通正文开头"));
     }
 
     #[test]

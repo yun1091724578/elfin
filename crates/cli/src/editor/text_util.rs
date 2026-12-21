@@ -313,3 +313,28 @@ pub fn clamp_banner_line(s: &str, max_cols: usize) -> String {
     out.push('…');
     out
 }
+
+/// Format an open horizontal section divider of exact display width `width` without orphaned box
+/// corners (`┌`/`└`/`╭`).
+///
+/// - Without a non-empty label (or when `width < 8`): returns `"─".repeat(width)`.
+/// - With a label: returns `"── {label} ───..."` clamped and padded to exact `width` cells.
+pub fn format_section_rule(label: Option<&str>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let clean = label
+        .map(|raw| sanitize_terminal_text(raw).replace(['\r', '\n', '\t'], " "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(clean) = clean else {
+        return "─".repeat(width);
+    };
+    if width < 8 {
+        return "─".repeat(width);
+    }
+    let label_budget = width.saturating_sub(6);
+    let clamped = clamp_banner_line(&clean, label_budget);
+    let tail_len = width.saturating_sub(4 + display_width(&clamped));
+    format!("── {clamped} {}", "─".repeat(tail_len))
+}

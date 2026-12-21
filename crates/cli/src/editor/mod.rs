@@ -33,7 +33,7 @@ pub use terminal::{
     select_menu_crossterm, PromptReadParams,
 };
 pub use text_util::{
-    append_history_sync, char_display_width, clamp_banner_line, display_width,
+    append_history_sync, char_display_width, clamp_banner_line, display_width, format_section_rule,
     mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_cancellable,
     scan_workspace_files_sync, should_record_history,
 };
@@ -42,6 +42,34 @@ pub use text_util::{
 mod tests {
     use super::state::active_at_token;
     use super::*;
+
+    #[test]
+    fn format_section_rule_holds_exact_width_and_never_emits_box_corners() {
+        for width in [0usize, 4, 7, 8, 16, 48, 80] {
+            for label in [
+                None,
+                Some(""),
+                Some("rust"),
+                Some("Elfin  v0.1.0"),
+                Some("超长中文语言标题名称测试"),
+                Some("ts\x1b]0;evil\x07"),
+            ] {
+                let rule = format_section_rule(label, width);
+                assert_eq!(
+                    display_width(&rule),
+                    width,
+                    "rule width mismatch for width={width} label={label:?}: {rule:?}"
+                );
+                for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+                    assert!(
+                        !rule.contains(corner),
+                        "section rule must not contain box corner {corner}: {rule:?}"
+                    );
+                }
+                assert!(!rule.contains("evil"), "{rule:?}");
+            }
+        }
+    }
 
     #[test]
     fn slash_opens_with_getting_started_actions_and_tab_inserts_without_submitting() {

@@ -188,10 +188,14 @@ where
 
     let mut out = match mode {
         ResolvedUiMode::Tui => {
-            let code = if result.is_error { "31" } else { "32" };
+            let (code, mark) = match status {
+                "err" => ("31", "×"),
+                "skipped" => ("33", "·"),
+                _ => ("32", "✓"),
+            };
             style_fn(
                 code,
-                &format!("  └ tool {status}: {clean_name} ({clean_id}){suffix}\n"),
+                &format!("  {mark} tool {status}: {clean_name} ({clean_id}){suffix}\n"),
             )
         }
         _ => format!("  [tool {status}] {clean_name} ({clean_id}){suffix}\n"),

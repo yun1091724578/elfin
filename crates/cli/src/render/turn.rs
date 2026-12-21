@@ -413,9 +413,7 @@ impl<'a> TurnRenderer<'a> {
             let stripped = sanitize_terminal_text(chunk);
             let body_no_trailing_nl = chunk.strip_suffix('\n').unwrap_or(chunk);
             if body_no_trailing_nl.contains('\n')
-                || stripped.starts_with('┌')
-                || stripped.starts_with("• ")
-                || stripped.starts_with('─')
+                || crate::markdown::starts_with_block_element(&stripped)
             {
                 self.renderer.io.write_out("\n");
             }

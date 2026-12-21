@@ -77,8 +77,10 @@ pub(super) fn render_banner(
             let available = width.saturating_sub(label_width).max(1);
             let mut lines = Vec::new();
             let title = format!("Elfin  v{}", env!("CARGO_PKG_VERSION"));
-            let rule = "─".repeat(width.saturating_sub(display_width(&title) + 4));
-            lines.push(style("1;36", &format!("╭─ {title} {rule}")));
+            lines.push(style(
+                "1;36",
+                &crate::editor::format_section_rule(Some(&title), width),
+            ));
             let mut field = |label: &str, value: &str| {
                 let pad = " ".repeat(label_width.saturating_sub(display_width(label)));
                 let key = style("1;36", &format!("{label}{pad}"));
@@ -86,7 +88,7 @@ pub(super) fn render_banner(
             };
             let clamp = |s: &str| crate::editor::clamp_banner_line(s, available);
             field(tr("Model", "模型"), &clamp(&model));
-            field(tr("Session", "会话"), &session_id);
+            field(tr("Session", "会话"), &clamp(&session_id));
             let path = if display_width(&ws) > available {
                 clamp(&ws.chars().rev().collect::<String>())
                     .chars()
@@ -175,21 +177,21 @@ pub(super) fn render_banner(
             if !side && width >= 70 {
                 field(
                     tr("Cmds", "命令"),
-                    "/help  /resume  /new  /model  /settings  /permissions  /exit",
+                    &clamp("/help  /resume  /new  /model  /settings  /permissions  /exit"),
                 );
             }
             if side {
                 field(
                     tr("Cmds", "命令"),
-                    "/help  /resume  /new  /model  /settings",
+                    &clamp("/help  /resume  /new  /model  /settings"),
                 );
-                field("", "/permissions  /expand  /diff  /stats  /exit");
+                field("", &clamp("/permissions  /expand  /diff  /stats  /exit"));
                 field(
                     tr("Keys", "快捷键"),
-                    tr(
+                    &clamp(tr(
                         "Ctrl+O expand · Shift+Tab perm · Esc stop",
                         "Ctrl+O 展开 · Shift+Tab 权限 · Esc 停止",
-                    ),
+                    )),
                 );
             }
             let mut out = String::new();
