@@ -365,11 +365,11 @@ fn open_regular_file_no_follow(path: &Path) -> SkillsResult<std::fs::File> {
             target_os = "dragonfly"
         ))]
         {
-            return std::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(O_NOFOLLOW)
                 .open(path)
-                .map_err(|e| SkillsError::Io(format!("open `{}`: {e}", path.display())));
+                .map_err(|e| SkillsError::Io(format!("open `{}`: {e}", path.display())))
         }
         #[cfg(not(any(
             all(

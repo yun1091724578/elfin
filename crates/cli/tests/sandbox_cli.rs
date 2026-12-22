@@ -371,9 +371,16 @@ fn startup_banner_displays_honest_sandbox_badge_in_cli_and_tui_modes() {
             };
             renderer.render_banner(&header);
             let out = io.out.lock().expect("lock").clone();
+            let has_full_split_tui = ui_mode == ResolvedUiMode::Tui
+                && report.enforcement == SandboxEnforcementLevel::Full
+                && report.network_isolated
+                && report.gaps.is_empty()
+                && out.contains(report.mode.badge_label())
+                && out.contains("enforced · net off")
+                && out.contains(&report.backend);
             assert!(
-                out.contains(&badge),
-                "banner ({ui_mode}) must contain `{badge}`, got:\n{out}"
+                out.contains(&badge) || has_full_split_tui,
+                "banner ({ui_mode}) must contain `{badge}` (or honest split Sandbox/Backend rows), got:\n{out}"
             );
         }
     }

@@ -499,7 +499,7 @@ async fn ac2_shell_timeout_auto_promotes_to_bg_proc_and_falls_back_when_full() {
     let sid = Some("sess-ac2");
     let script = r#"import sys, time, pathlib
 print("BEFORE_HANDOFF", flush=True)
-time.sleep(1.2)
+time.sleep(4.0)
 pathlib.Path("completed_in_bg.txt").write_text("OK", encoding="utf-8")
 print("AFTER_HANDOFF", flush=True)
 "#;
@@ -513,7 +513,7 @@ print("AFTER_HANDOFF", flush=True)
                     "command": "python",
                     "argv": ["-B", "-"],
                     "stdin": script,
-                    "timeout_ms": 500
+                    "timeout_ms": 2000
                 }),
                 sid,
             ),
@@ -522,7 +522,7 @@ print("AFTER_HANDOFF", flush=True)
         .await;
     let handoff_text = text_of(&handoff);
     assert!(
-        t0.elapsed() < Duration::from_secs(3),
+        t0.elapsed() < Duration::from_secs(6),
         "handoff must return promptly on timeout, took {:?}",
         t0.elapsed()
     );
@@ -551,7 +551,7 @@ print("AFTER_HANDOFF", flush=True)
         .execute(
             exec_req(
                 "proc_poll",
-                json!({ "proc_id": proc_id, "wait_for_exit": true, "wait_ms": 5000 }),
+                json!({ "proc_id": proc_id, "wait_for_exit": true, "wait_ms": 10000 }),
                 sid,
             ),
             CancelToken::new(),

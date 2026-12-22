@@ -42,9 +42,9 @@ const REGRESS_EMIT_CP_BROKEN: &str =
     "        let cp = (false && compaction_level == 0 && target_pruned_until > existing_pruned_until)\n            .then(|| {";
 
 const GOODHART_EARLY_RETURN_ORIG: &str =
-    "    if compaction_level == 0 && tokens_before <= soft_tokens {\n        return SyncProjectionOutcome::Ready(SyncProjected::Owned(";
+    "    if compaction_level == 0 && tokens_before <= soft_tokens && !boundary_mode {\n        return SyncProjectionOutcome::Ready(SyncProjected::Owned(";
 const GOODHART_EARLY_RETURN_CHEAT: &str =
-    "    if compaction_level == 0 {\n        return SyncProjectionOutcome::Ready(SyncProjected::Owned(";
+    "    if compaction_level == 0 && !boundary_mode {\n        return SyncProjectionOutcome::Ready(SyncProjected::Owned(";
 
 fn inject_sliding_window_regression(raw: &str) -> Result<String, String> {
     let normalized = raw.replace("\r\n", "\n");
