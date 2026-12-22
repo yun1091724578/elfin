@@ -125,11 +125,12 @@ mod tests {
         assert!(list.check(&cli, WEB_SERVICE_KEY, "search").is_err());
         assert!(list.check(&cli, WEB_SERVICE_KEY, "fetch").is_err());
 
-        // Approval, sandbox, web, and hooks plugins have zero outbound grants.
+        // Approval, sandbox, web, skills, and hooks plugins have zero outbound grants.
         for leaf in [
             "elfin-approval",
             "elfin-sandbox",
             "elfin-web",
+            "elfin-skills",
             "elfin-hooks",
         ] {
             let caller = plugin_caller(leaf);
@@ -139,6 +140,42 @@ mod tests {
                 .check(&caller, PERMISSION_SERVICE_KEY, "get_mode")
                 .is_err());
         }
+        assert!(list
+            .check(&composite, elfin_ir::SKILLS_SERVICE_KEY, "load")
+            .is_ok());
+        assert!(list
+            .check(&composite, elfin_ir::SKILLS_SERVICE_KEY, "read_resource")
+            .is_ok());
+        assert!(list
+            .check(&composite, elfin_ir::SKILLS_SERVICE_KEY, "trust_project")
+            .is_err());
+        assert!(list
+            .check(&engine, elfin_ir::SKILLS_SERVICE_KEY, "catalog")
+            .is_ok());
+        assert!(list
+            .check(&engine, elfin_ir::SKILLS_SERVICE_KEY, "load")
+            .is_ok());
+        assert!(list
+            .check(&engine, elfin_ir::SKILLS_SERVICE_KEY, "trust_project")
+            .is_err());
+        assert!(list
+            .check(&cli, elfin_ir::SKILLS_SERVICE_KEY, "trust_project")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::SKILLS_SERVICE_KEY, "revoke_project")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::SKILLS_SERVICE_KEY, "search")
+            .is_ok());
+        assert!(list
+            .check(&cli, elfin_ir::SKILLS_SERVICE_KEY, "load")
+            .is_err());
+        assert!(list
+            .check(&cli, elfin_ir::SKILLS_SERVICE_KEY, "read_resource")
+            .is_err());
+        assert!(list
+            .check(&ctx, elfin_ir::SKILLS_SERVICE_KEY, "load")
+            .is_err());
         assert!(list
             .check(&engine, elfin_ir::HOOKS_SERVICE_KEY, "run")
             .is_ok());

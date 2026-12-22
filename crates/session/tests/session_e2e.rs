@@ -146,6 +146,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
         summary: "earlier summary".to_string(),
         created_at_ms: 42,
         folded_min_bytes: None,
+        preserved_skills_frozen: None,
     };
     let v2 = svc1
         .append(
@@ -1090,6 +1091,7 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
         compaction_level: 0,
         request_fingerprint: 0x1111,
         prefix_fingerprint: 0x2222,
+        overlay_fingerprint: None,
     };
     client
         .append(elfin_ir::SessionAppendRequest {

@@ -1,176 +1,16 @@
 use super::governance::is_test_context_attrs;
-use super::{ModuleTierSpec, ParsedCrateSources, INTRA_CRATE_ROLE_OVERRIDES};
-use crate::arch::{has_cfg_test, ident_name};
+use super::model::{ParsedCrateSources, ParsedSrcFile};
+use super::path_resolve::{
+    collect_extern_crate_aliases, collect_lib_reexport_owners, flatten_use_tree,
+    resolve_segments_to_module,
+};
+use crate::ast_util::{eval_cfg_test_only, has_cfg_test, ident_name};
+use crate::rules::{ModuleTierSpec, INTRA_CRATE_ROLE_OVERRIDES};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::{self, Visit};
 // ============================================================================
 // 1. Universal Intra-Crate Module DAG & Fail-Closed Per-Crate TIER_ORDER
 // ============================================================================
-
-fn flatten_use_tree(prefix: &mut Vec<String>, tree: &syn::UseTree, out: &mut Vec<Vec<String>>) {
-    match tree {
-        syn::UseTree::Path(p) => {
-            prefix.push(ident_name(&p.ident));
-            flatten_use_tree(prefix, &p.tree, out);
-            prefix.pop();
-        }
-        syn::UseTree::Name(n) => {
-            let mut full = prefix.clone();
-            full.push(ident_name(&n.ident));
-            out.push(full);
-        }
-        syn::UseTree::Rename(r) => {
-            let mut full = prefix.clone();
-            full.push(ident_name(&r.ident));
-            out.push(full);
-        }
-        syn::UseTree::Glob(_) => {
-            out.push(prefix.clone());
-        }
-        syn::UseTree::Group(g) => {
-            for item in &g.items {
-                flatten_use_tree(prefix, item, out);
-            }
-        }
-    }
-}
-
-fn normalize_internal_path(
-    segments: &[String],
-    module_parts: &[String],
-    crate_aliases: &BTreeSet<String>,
-) -> Option<Vec<String>> {
-    let first = segments.first()?.as_str();
-    if first == "crate" || crate_aliases.contains(first) {
-        return Some(segments[1..].to_vec());
-    }
-    match first {
-        "self" => {
-            let mut out = module_parts.to_vec();
-            out.extend_from_slice(&segments[1..]);
-            Some(out)
-        }
-        "super" => {
-            let mut depth = 0usize;
-            while segments.get(depth).map(String::as_str) == Some("super") {
-                depth += 1;
-            }
-            if depth > module_parts.len() {
-                return None;
-            }
-            let mut out = module_parts[..module_parts.len() - depth].to_vec();
-            out.extend_from_slice(&segments[depth..]);
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-/// Map crate-root `use` re-exports in `lib.rs` (symbol -> owning module_id) so importing
-/// `crate::ReexportedType` still resolves to the true owning module in the DAG.
-fn collect_lib_reexport_owners(
-    lib_ast: &syn::File,
-    known_modules: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    let mut owners = BTreeMap::new();
-    for item in &lib_ast.items {
-        let syn::Item::Use(item_use) = item else {
-            continue;
-        };
-        if has_cfg_test(&item_use.attrs) {
-            continue;
-        }
-        fn walk(
-            prefix: &mut Vec<String>,
-            tree: &syn::UseTree,
-            known: &BTreeSet<String>,
-            owners: &mut BTreeMap<String, String>,
-        ) {
-            let trimmed: &[String] = match prefix.first().map(String::as_str) {
-                Some("crate") | Some("self") => &prefix[1..],
-                _ => prefix.as_slice(),
-            };
-            match tree {
-                syn::UseTree::Path(p) => {
-                    prefix.push(ident_name(&p.ident));
-                    walk(prefix, &p.tree, known, owners);
-                    prefix.pop();
-                }
-                syn::UseTree::Name(n) => {
-                    let sym = ident_name(&n.ident);
-                    if let Some(owner) = longest_matching_module(trimmed, known) {
-                        owners.entry(sym).or_insert(owner);
-                    }
-                }
-                syn::UseTree::Rename(r) => {
-                    let sym = ident_name(&r.rename);
-                    if let Some(owner) = longest_matching_module(trimmed, known) {
-                        owners.entry(sym).or_insert(owner);
-                    }
-                }
-                syn::UseTree::Group(g) => {
-                    for item in &g.items {
-                        walk(prefix, item, known, owners);
-                    }
-                }
-                syn::UseTree::Glob(_) => {}
-            }
-        }
-        let mut prefix = Vec::new();
-        walk(&mut prefix, &item_use.tree, known_modules, &mut owners);
-    }
-    owners
-}
-
-fn longest_matching_module(
-    segments: &[String],
-    known_modules: &BTreeSet<String>,
-) -> Option<String> {
-    for len in (1..=segments.len()).rev() {
-        let candidate = segments[..len].join("::");
-        if known_modules.contains(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// Pre-pass collecting every `extern crate self as ...;` / `extern crate <crate_ident> as ...;`
-/// regardless of declaration order so bottom-of-file aliases cannot evade top-of-file `use` checks.
-fn collect_extern_crate_aliases(ast: &syn::File, crate_ident: &str) -> BTreeSet<String> {
-    struct AliasPreCollector<'a> {
-        crate_ident: &'a str,
-        aliases: BTreeSet<String>,
-    }
-    impl<'ast> Visit<'ast> for AliasPreCollector<'_> {
-        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-            if has_cfg_test(&node.attrs) {
-                return;
-            }
-            visit::visit_item_mod(self, node);
-        }
-        fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
-            if has_cfg_test(&node.attrs) {
-                return;
-            }
-            let orig = ident_name(&node.ident);
-            if orig == "self" || orig == self.crate_ident {
-                let alias = node
-                    .rename
-                    .as_ref()
-                    .map(|(_, id)| ident_name(id))
-                    .unwrap_or(orig);
-                self.aliases.insert(alias);
-            }
-        }
-    }
-    let mut pre = AliasPreCollector {
-        crate_ident,
-        aliases: BTreeSet::from([crate_ident.to_string()]),
-    };
-    pre.visit_file(ast);
-    pre.aliases
-}
 
 struct ModuleDepCollector<'a> {
     module_id: &'a str,
@@ -179,41 +19,6 @@ struct ModuleDepCollector<'a> {
     known_modules: &'a BTreeSet<String>,
     root_reexport_owners: &'a BTreeMap<String, String>,
     targets: BTreeSet<String>,
-}
-
-fn resolve_segments_to_module(
-    segments: &[String],
-    module_parts: &[String],
-    crate_aliases: &BTreeSet<String>,
-    known_modules: &BTreeSet<String>,
-    root_reexport_owners: &BTreeMap<String, String>,
-) -> Option<String> {
-    let resolved =
-        if let Some(norm) = normalize_internal_path(segments, module_parts, crate_aliases) {
-            norm
-        } else {
-            let first = segments.first()?;
-            // Bare relative submodule import inside a `mod.rs` (e.g. `pub use tool::ToolPolicy;`
-            // inside `policy/mod.rs`) resolves to `<current_module>::<first>` if that child module
-            // exists in `known_modules`.
-            let mut candidate = module_parts.to_vec();
-            candidate.push(first.clone());
-            if known_modules.contains(&candidate.join("::")) {
-                let mut full = module_parts.to_vec();
-                full.extend_from_slice(segments);
-                full
-            } else {
-                return None;
-            }
-        };
-    if resolved.is_empty() {
-        return None;
-    }
-    longest_matching_module(&resolved, known_modules).or_else(|| {
-        resolved
-            .first()
-            .and_then(|sym| root_reexport_owners.get(sym).cloned())
-    })
 }
 
 impl ModuleDepCollector<'_> {
@@ -333,18 +138,22 @@ fn resolve_module_tier(crate_dir: &str, module_id: &str, tiers: &[ModuleTierSpec
     best.map(|(_, _, tier)| tier)
 }
 
+pub(crate) fn is_test_module_id(module_id: &str) -> bool {
+    module_id == "tests" || module_id.ends_with("::tests") || module_id.contains("::tests::")
+}
+
 /// Default coarse Corin architectural role for any intra-crate module without a manual override:
 /// - `0`: domain / core implementation (every normal module — zero manual registration, strictly
 ///   acyclic via 3-color DFS);
 /// - `1`: service state core (`service::core`);
 /// - `2`: Corin service façade & handlers (`service` / `service::*`);
 /// - `3`: Corin plugin, interceptor, or test harness wiring
-///   (`plugin` / `plugin::*` / `interceptor` / `interceptor::*` / `tests` / `*::tests`).
+///   (`plugin` / `plugin::*` / `interceptor` / `interceptor::*` / `tests` / `*::tests` / `*::tests::*`).
 pub(crate) fn default_corin_module_role(module_id: &str) -> u8 {
-    if matches!(module_id, "plugin" | "interceptor" | "tests")
+    if matches!(module_id, "plugin" | "interceptor")
         || module_id.starts_with("plugin::")
         || module_id.starts_with("interceptor::")
-        || module_id.ends_with("::tests")
+        || is_test_module_id(module_id)
     {
         3
     } else if module_id == "service::core" {
@@ -420,6 +229,231 @@ fn detect_module_cycles(crate_dir: &str, adj: &BTreeMap<String, BTreeSet<String>
         }
     }
     dfs.violations
+}
+
+/// Returns `true` if `attr` remaps a module file path outside `cfg(test)` via either
+/// `#[path = "..."]` or `#[cfg_attr(<non-test-cond>, ..., path = "...")]`.
+fn is_production_path_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("path") {
+        return true;
+    }
+    if !attr.path().is_ident("cfg_attr") {
+        return false;
+    }
+    let mut is_first = true;
+    let mut cond_is_test_only = false;
+    let mut has_path_item = false;
+    let _ = attr.parse_nested_meta(|meta| {
+        if is_first {
+            is_first = false;
+            cond_is_test_only = eval_cfg_test_only(&meta);
+            // Consume any nested value or parenthesized args on the cfg predicate so syn advances.
+            if meta.input.peek(syn::Token![=]) {
+                let _: syn::Expr = meta.value()?.parse()?;
+            } else if meta.input.peek(syn::token::Paren) {
+                let _ignored;
+                syn::parenthesized!(_ignored in meta.input);
+            }
+            return Ok(());
+        }
+        if meta.path.is_ident("path") {
+            has_path_item = true;
+        }
+        if meta.input.peek(syn::Token![=]) {
+            let _: syn::Expr = meta.value()?.parse()?;
+        } else if meta.input.peek(syn::token::Paren) {
+            let _ignored;
+            syn::parenthesized!(_ignored in meta.input);
+        }
+        Ok(())
+    });
+    !cond_is_test_only && has_path_item
+}
+
+/// Collect every non-test `#[path = "..."]` / `#[cfg_attr(..., path = "...")]` module declaration
+/// inside a production file so arbitrary file remapping cannot bypass file-level DAG checks or
+/// smuggle hidden cycles.
+fn collect_production_path_attr_mods(ast: &syn::File) -> Vec<String> {
+    struct PathAttrModCollector {
+        found: Vec<String>,
+    }
+
+    impl<'ast> Visit<'ast> for PathAttrModCollector {
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if is_test_context_attrs(&node.attrs) {
+                return;
+            }
+            if node.attrs.iter().any(is_production_path_attr) {
+                self.found.push(ident_name(&node.ident));
+            }
+            visit::visit_item_mod(self, node);
+        }
+
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if is_test_context_attrs(&node.attrs) {
+                return;
+            }
+            visit::visit_item_fn(self, node);
+        }
+
+        fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+            if is_test_context_attrs(&node.attrs) {
+                return;
+            }
+            visit::visit_item_impl(self, node);
+        }
+    }
+
+    let mut collector = PathAttrModCollector { found: Vec::new() };
+    collector.visit_file(ast);
+    collector.found
+}
+
+/// Immediate child subtree of `module_id` under `parent_prefix` (`""` for top-level subtrees,
+/// `"shell"` for `shell::*` subtrees, etc.), or `None` if `module_id` is not strictly beneath it.
+fn immediate_child_subtree(parent_prefix: &str, module_id: &str) -> Option<String> {
+    if parent_prefix.is_empty() {
+        Some(
+            module_id
+                .split("::")
+                .next()
+                .unwrap_or(module_id)
+                .to_string(),
+        )
+    } else {
+        let rest = module_id.strip_prefix(parent_prefix)?.strip_prefix("::")?;
+        let child = rest.split("::").next()?;
+        Some(format!("{parent_prefix}::{child}"))
+    }
+}
+
+/// Detect hierarchical directory-level subtree dependency cycles at EVERY nesting depth (root
+/// depth-1 `foo <-> bar`, depth-2 `shell::bg <-> shell::cleanup`, etc.) across non-test production
+/// modules so sibling directories can never form bidirectional cycles across sub-files.
+fn detect_subtree_cycles(crate_dir: &str, adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    let mut prefixes: BTreeSet<String> = BTreeSet::from([String::new()]);
+    for mod_id in adj.keys() {
+        if is_test_module_id(mod_id) {
+            continue;
+        }
+        let parts: Vec<&str> = mod_id.split("::").collect();
+        for depth in 1..parts.len() {
+            prefixes.insert(parts[..depth].join("::"));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        Unvisited,
+        Visiting,
+        Visited,
+    }
+    struct SubtreeDfs<'a> {
+        crate_dir: &'a str,
+        adj: &'a BTreeMap<String, BTreeSet<String>>,
+        witnesses: &'a BTreeMap<(String, String), BTreeSet<String>>,
+        color: BTreeMap<String, Color>,
+        stack: Vec<String>,
+        reported: BTreeSet<String>,
+        violations: Vec<String>,
+    }
+    impl SubtreeDfs<'_> {
+        fn visit(&mut self, node: &str) {
+            self.color.insert(node.to_string(), Color::Visiting);
+            self.stack.push(node.to_string());
+            if let Some(neighbors) = self.adj.get(node) {
+                for next in neighbors {
+                    match self.color.get(next).copied().unwrap_or(Color::Unvisited) {
+                        Color::Visiting => {
+                            if let Some(pos) = self.stack.iter().position(|n| n == next) {
+                                let mut chain = self.stack[pos..].to_vec();
+                                chain.push(next.clone());
+                                let rendered = chain.join(" -> ");
+                                if self.reported.insert(rendered.clone()) {
+                                    let sample: Vec<String> = chain
+                                        .windows(2)
+                                        .filter_map(|pair| {
+                                            self.witnesses
+                                                .get(&(pair[0].clone(), pair[1].clone()))
+                                                .and_then(|set| set.iter().next().cloned())
+                                        })
+                                        .collect();
+                                    self.violations.push(format!(
+                                        "{}/src: 检测到子模块目录级依赖环 `{rendered}`（示例边：{}）。\
+                                         Fix: 将双向耦合的共享定义下沉到更低层的叶模块，恢复单向无环 DAG",
+                                        crate_label(self.crate_dir),
+                                        sample.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                        Color::Unvisited => self.visit(next),
+                        Color::Visited => {}
+                    }
+                }
+            }
+            self.stack.pop();
+            self.color.insert(node.to_string(), Color::Visited);
+        }
+    }
+
+    let mut all_violations = Vec::new();
+    for prefix in prefixes {
+        let mut sub_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut witnesses: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (src, targets) in adj {
+            if is_test_module_id(src) {
+                continue;
+            }
+            let Some(cs) = immediate_child_subtree(&prefix, src) else {
+                continue;
+            };
+            sub_adj.entry(cs.clone()).or_default();
+            for tgt in targets {
+                if is_test_module_id(tgt) {
+                    continue;
+                }
+                let Some(ct) = immediate_child_subtree(&prefix, tgt) else {
+                    continue;
+                };
+                if cs != ct {
+                    sub_adj.entry(cs.clone()).or_default().insert(ct.clone());
+                    witnesses
+                        .entry((cs.clone(), ct))
+                        .or_default()
+                        .insert(format!("{src} -> {tgt}"));
+                }
+            }
+        }
+        let mut dfs = SubtreeDfs {
+            crate_dir,
+            adj: &sub_adj,
+            witnesses: &witnesses,
+            color: sub_adj
+                .keys()
+                .map(|k| (k.clone(), Color::Unvisited))
+                .collect(),
+            stack: Vec::new(),
+            reported: BTreeSet::new(),
+            violations: Vec::new(),
+        };
+        let nodes: Vec<String> = sub_adj.keys().cloned().collect();
+        for node in nodes {
+            if dfs.color.get(&node).copied().unwrap_or(Color::Unvisited) == Color::Unvisited {
+                dfs.visit(&node);
+            }
+        }
+        all_violations.extend(dfs.violations);
+    }
+    all_violations
+}
+
+fn crate_label(crate_dir: &str) -> String {
+    if crate_dir == "xtask" {
+        "xtask".to_string()
+    } else {
+        format!("crates/{crate_dir}")
+    }
 }
 
 /// Collect every non-test inline `pub mod foo { ... }` declaration inside a production file so
@@ -536,7 +570,7 @@ fn type_path_segments(ty: &syn::Type) -> Option<Vec<String>> {
 /// `(owner_module_id, type_name)` pairs for every inherent `impl` whose target type is defined in
 /// a different module of the same crate.
 fn collect_cross_module_inherent_impls(
-    file: &super::ParsedSrcFile,
+    file: &ParsedSrcFile,
     crate_aliases: &BTreeSet<String>,
     known_modules: &BTreeSet<String>,
     root_reexport_owners: &BTreeMap<String, String>,
@@ -847,6 +881,15 @@ pub(crate) fn check_crate_module_dag_and_tiers(
     let mut violations = Vec::new();
 
     for file in &parsed_crate.files {
+        if !is_test_module_id(&file.module_id) {
+            for remapped_mod in collect_production_path_attr_mods(&file.ast) {
+                violations.push(format!(
+                    "{}: 禁止在生产代码中使用 `#[path = ...]` 重映射模块 `{remapped_mod}`（会绕过文件级模块 DAG 检查并隐蔽引入依赖环）。\
+                     Fix: 使用标准文件名/目录布局替代 `#[path = ...]`",
+                    file.rel_posix
+                ));
+            }
+        }
         if !file.is_bin {
             for inline_mod in collect_inline_pub_mods(&file.ast) {
                 violations.push(format!(
@@ -910,6 +953,28 @@ pub(crate) fn check_crate_module_dag_and_tiers(
     }
 
     violations.extend(detect_module_cycles(parsed_crate.spec.dir_name, &adj));
+    violations.extend(detect_subtree_cycles(parsed_crate.spec.dir_name, &adj));
+
+    for (src_mod, targets) in &adj {
+        if is_test_module_id(src_mod) {
+            continue;
+        }
+        let file_label = file_for_module
+            .get(src_mod)
+            .map(String::as_str)
+            .unwrap_or(src_mod.as_str());
+        for target_mod in targets {
+            if src_mod
+                .strip_prefix(target_mod.as_str())
+                .is_some_and(|rest| rest.starts_with("::"))
+            {
+                violations.push(format!(
+                    "{file_label}: 禁止子模块反向依赖父级门面 `{src_mod}` -> `{target_mod}`（违背自顶向下的单向无环 DAG）。\
+                     Fix: 将共享类型/契约/辅助函数下沉到叶级子模块（如 `common`/`types`/`staging`），由父模块做薄门面重导出"
+                ));
+            }
+        }
+    }
 
     if enforce_tier_registration {
         let mut tier_by_mod: BTreeMap<String, u8> = BTreeMap::new();

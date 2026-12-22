@@ -34,9 +34,18 @@
           "thinking_format": "reasoning_content",
           "thinking_enable_param": "thinking",
           "supports_strict_tools": false
+        },
+        "openai-responses": {
+          "supports_store": true,
+          "supports_developer_role": false,
+          "supports_reasoning_effort": true,
+          "supports_usage_in_streaming": true,
+          "thinking_format": "reasoning_content",
+          "supports_strict_tools": false,
+          "supports_image_input": false
         }
       },
-      "per_model_image_input_compat_apis": ["openai-completions"],
+      "per_model_image_input_compat_apis": ["openai-completions", "openai-responses"],
       "unknown_model_image_input": false
     },
     {

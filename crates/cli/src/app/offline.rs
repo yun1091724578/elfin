@@ -5,6 +5,15 @@ pub(super) fn hook_config(args: &CliArgs) -> Option<elfin_hooks::HooksPluginConf
     (!args.no_hooks && !args.require_offline_tools).then(elfin_hooks::HooksPluginConfig::default)
 }
 
+// A verified offline evaluation or chat-only session must never load host-side Agent Skills.
+pub(super) fn skills_config(
+    args: &CliArgs,
+    tools_enabled: bool,
+) -> Option<elfin_skills::SkillsPluginConfig> {
+    (tools_enabled && !args.no_skills && !args.require_offline_tools)
+        .then(|| args.skills_config.clone().unwrap_or_default())
+}
+
 pub(super) fn validate_offline_request(args: &CliArgs) -> Result<(), String> {
     if args.json_output
         && args.no_web
@@ -53,11 +62,17 @@ fn offline_eval_requires_auto_and_full_runtime_isolation() {
         ..Default::default()
     };
     assert!(hook_config(&args).is_some());
+    assert!(skills_config(&args, true).is_some());
+    assert!(skills_config(&args, false).is_none());
+    args.no_skills = true;
+    assert!(skills_config(&args, true).is_none());
+    args.no_skills = false;
     args.no_hooks = true;
     assert!(hook_config(&args).is_none());
     args.no_hooks = false;
     args.require_offline_tools = true;
     assert!(hook_config(&args).is_none());
+    assert!(skills_config(&args, true).is_none());
     validate_offline_request(&args).unwrap();
     args.sandbox_allow_domains.push("example.org".into());
     assert!(validate_offline_request(&args).is_err());

@@ -334,6 +334,7 @@ async fn bypass_mode_allows_destructive_mcp_and_conflicting_annotations_while_ke
         idempotent: false,
         open_world: true,
         source: Some("mcp:probe".into()),
+        ..Default::default()
     };
     assert!(
         matches!(
@@ -357,6 +358,7 @@ async fn bypass_mode_allows_destructive_mcp_and_conflicting_annotations_while_ke
         idempotent: false,
         open_world: false,
         source: Some("builtin".into()),
+        ..Default::default()
     };
     assert!(
         matches!(

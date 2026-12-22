@@ -269,13 +269,25 @@ async fn proc_poll_wait_for_exit_preserves_tail_summary_when_output_exceeds_max_
         body.contains("TAIL_MARKER_VERDICT_PASSED"),
         "wait_for_exit on exited process must retain head+tail summary in 1 call: {body}"
     );
+    let metadata = waited.metadata.as_ref().expect("metadata");
     assert_eq!(
-        waited
-            .metadata
-            .as_ref()
-            .and_then(|m| m["has_more_output"].as_bool()),
+        metadata["truncated"].as_bool(),
         Some(true),
-        "truncated output must honestly signal has_more_output=true so checks::classify marks Incomplete"
+        "bounded exit drain clipping must honestly signal truncated=true so checks::classify marks Incomplete"
+    );
+    assert!(
+        !metadata["has_more_output"].as_bool().unwrap_or(false),
+        "bounded exit drain must not claim unread pollable bytes (has_more_output=false) or wedge pending_processes"
+    );
+    assert_eq!(
+        metadata["check_observation"].as_str(),
+        Some("incomplete"),
+        "truncated exit drain must still classify as incomplete verification evidence"
+    );
+    assert_eq!(
+        metadata["evidence"]["pending_processes"].as_u64(),
+        Some(0),
+        "bounded exit drain must clear the exited process from pending_processes"
     );
 
     tokio::time::timeout(Duration::from_secs(5), app.close())

@@ -107,6 +107,8 @@ impl Check<'_> {
             sandbox: ws,
             cfg: self.cfg,
             shell_sandbox: self.shell_sandbox,
+            bg_procs: None,
+            session_id: None,
             cancel: self.cancel,
         }
     }
@@ -507,20 +509,18 @@ fn annotate(out: &mut ToolExecutionOutput, key: &str, value: Value, note: String
 }
 
 pub(crate) async fn execute(
-    ws: &WorkspaceSandbox,
-    cfg: &ToolsPluginConfig,
-    shell_sandbox: Option<&ShellExecutionBoundary>,
+    run_ctx: ShellRunContext<'_>,
     mut args: Value,
     timeout: Option<u64>,
-    cancel: &CancelToken,
     sink: Option<&StreamSink>,
 ) -> ToolExecOutcome {
-    let run_ctx = ShellRunContext {
+    let ShellRunContext {
         sandbox: ws,
         cfg,
         shell_sandbox,
         cancel,
-    };
+        ..
+    } = run_ctx;
     let mut modes = ["baseline_commit", "delivery_base", "compare_commit"]
         .into_iter()
         .filter_map(|key| args.as_object_mut()?.remove(key).map(|value| (key, value)));
@@ -611,7 +611,13 @@ pub(crate) async fn execute(
     }
     let mut result = exec_shell_with_sink(run_ctx, args, timeout, sink).await;
     if let ToolExecOutcome::Completed(out) = &mut result {
-        check.attach_delivery(ws, hash, out).await;
+        let promoted_running = matches!(
+            elfin_ir::ToolResultDetails::from_metadata(out.metadata.as_ref()),
+            Some(elfin_ir::ToolResultDetails::BackgroundProcess { running: true, .. })
+        );
+        if !promoted_running {
+            check.attach_delivery(ws, hash, out).await;
+        }
     }
     result
 }

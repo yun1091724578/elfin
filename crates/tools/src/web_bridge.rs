@@ -116,6 +116,7 @@ impl WebToolsDelegate {
                     destructive: false,
                     idempotent: true,
                     open_world: true,
+                    steer_interruptible: false,
                     source: Some("web".to_string()),
                 },
                 usage_hint: Some(
@@ -164,6 +165,7 @@ impl WebToolsDelegate {
                     destructive: false,
                     idempotent: true,
                     open_world: true,
+                    steer_interruptible: false,
                     source: Some("web".to_string()),
                 },
                 usage_hint: Some(

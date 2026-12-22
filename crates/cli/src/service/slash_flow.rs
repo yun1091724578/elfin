@@ -473,6 +473,13 @@ impl CliService {
             SlashCommand::Hooks(action) => {
                 self.handle_hooks_slash_command(action, state).await;
             }
+            SlashCommand::Skills(action) => {
+                self.handle_skills_slash_command(action, state).await;
+            }
+            SlashCommand::Skill { name, prompt } => {
+                self.handle_skill_invoke_slash_command(name, prompt, state)
+                    .await;
+            }
             SlashCommand::SwitchMode(mode) => {
                 let resolved =
                     resolve_ui_mode(mode, self.io.is_tty(), false, self.config.json_output);
@@ -593,6 +600,88 @@ impl CliService {
                 "usage: /hooks [status|trust|revoke] (got `{other}`)"
             )),
         }
+    }
+
+    async fn handle_skills_slash_command(
+        &self,
+        action: Option<String>,
+        state: &mut InteractiveState,
+    ) {
+        let Some(ref client) = self.skills_client else {
+            state
+                .renderer
+                .render_info("skills@1 is not mounted (started with --no-skills / --no-tools)");
+            return;
+        };
+        match crate::skills::run_skills_slash_action(
+            client,
+            self.engine_call_opts(),
+            action.as_deref(),
+        )
+        .await
+        {
+            Ok(text) => state.renderer.render_info(&text),
+            Err(err) => state.renderer.render_error(&err),
+        }
+    }
+
+    async fn handle_skill_invoke_slash_command(
+        &self,
+        name: String,
+        prompt: String,
+        state: &mut InteractiveState,
+    ) {
+        let Some(ref client) = self.skills_client else {
+            state
+                .renderer
+                .render_info("skills@1 is not mounted (started with --no-skills / --no-tools)");
+            return;
+        };
+        let report = match client
+            .clone()
+            .with_options(self.engine_call_opts())
+            .status()
+            .await
+        {
+            Ok(rep) => rep,
+            Err(err) => {
+                state
+                    .renderer
+                    .render_error(&format!("skills@1::status failed: {err}"));
+                return;
+            }
+        };
+        let skill_id = match crate::skills::resolve_explicit_skill_target(&report, &name) {
+            Ok(id) => id,
+            Err(msg) => {
+                state.renderer.render_error(&msg);
+                return;
+            }
+        };
+        let mut req = RunRequest::user_text(
+            &state.session_id,
+            crate::skills::build_explicit_skill_prompt(&skill_id, &prompt),
+        );
+        req.read_only_mode = state.header.read_only;
+        elfin_ir::ReasoningSetting::apply_to(
+            state.active_settings.reasoning,
+            &mut req.provider_options,
+        );
+        let _ = run_cancellable_by_sigint(
+            &state.interactive_cancel,
+            &mut state.sigint_rx,
+            |turn_cancel| {
+                self.run_interactive_turn(
+                    &state.renderer,
+                    &state.current_model,
+                    req,
+                    &mut state.header,
+                    &mut state.view.reply,
+                    Some(turn_cancel),
+                )
+            },
+        )
+        .await;
     }
 
     async fn handle_web_slash_command(&self, action: Option<String>, state: &mut InteractiveState) {

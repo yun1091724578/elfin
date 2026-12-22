@@ -45,7 +45,9 @@ pub(crate) fn redaction_profile_for_tool(
     }
     let is_read_only = read_only_hint.unwrap_or(false);
     let is_local_builtin = annotations.is_some_and(|ann| {
-        ann.source.as_deref() == Some("builtin") && !ann.open_world && !ann.destructive
+        matches!(ann.source.as_deref(), Some("builtin" | "skills"))
+            && !ann.open_world
+            && !ann.destructive
     });
     if is_read_only && is_local_builtin {
         RedactionProfile::HighConfidence

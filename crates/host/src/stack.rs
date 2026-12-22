@@ -29,6 +29,7 @@ use elfin_sandbox::{
     EgressProxyPolicy, InPlaceSandboxConfig, ProxyStatsSnapshot, SandboxPlugin, ToolBoundary,
 };
 use elfin_session::SessionPlugin;
+use elfin_skills::{SkillsPlugin, SkillsPluginConfig};
 use elfin_tools::{
     validate_mcp_plugin_config, CompositeToolsPlugin, McpServerConfig, McpToolsPluginConfig,
     RemoteToolsPlugin, RemoteToolsService, ToolsPlugin, ToolsPluginConfig, ToolsService,
@@ -118,6 +119,9 @@ pub struct HostStackConfig {
     /// Optional Tier-1 `web@1` configuration (`WebPlugin`). Defaults to `None` so offline evals
     /// and embedded hosts keep deterministic tool catalogs unless explicitly enabled.
     pub web_config: Option<WebPluginConfig>,
+    /// Optional Tier-1 `skills@1` configuration (`SkillsPlugin`). Defaults to `None` so offline
+    /// evals and embedded hosts keep deterministic tool catalogs unless explicitly enabled.
+    pub skills_config: Option<SkillsPluginConfig>,
     /// Mount `context@1` ([`ContextPlugin`]; default `true`).
     pub mount_context: bool,
     /// Configuration JSON passed to [`ContextPlugin`] when `mount_context` is `true`.
@@ -147,6 +151,7 @@ impl Default for HostStackConfig {
             mcp_servers: Vec::new(),
             mcp_pin_store_path: None,
             web_config: None,
+            skills_config: None,
             mount_context: true,
             context_config: json!({}),
             hooks_config: None,
@@ -181,6 +186,7 @@ pub struct HostStackHandle {
     pub local_tools: Option<Arc<ToolsService>>,
     pub remote_tools: Option<Arc<RemoteToolsService>>,
     pub web_fiber: Option<Arc<Fiber>>,
+    pub skills_fiber: Option<Arc<Fiber>>,
     /// Includes isolated worker staging and handshake when eager startup is enabled.
     pub tools_mount_ms: u64,
     rbac_enforced: bool,
@@ -315,6 +321,23 @@ pub async fn mount_host_stack(
         None
     };
 
+    // 4.6. Mount skills@1 (SkillsPlugin) BEFORE tools@1 so CompositeToolsPlugin's
+    //      optional_inject("skills@1") resolves cleanly in acyclic topological order.
+    let skills_fiber = if let Some(mut skills_cfg) = cfg.skills_config.take() {
+        if let Some(ws) = canonical_workspace_str.as_ref() {
+            skills_cfg.workspace_root = Some(ws.clone());
+        }
+        let skills_cfg_val = serde_json::to_value(&skills_cfg)
+            .map_err(|e| HostStackError::Config(format!("serialize skills@1 config: {e}")))?;
+        let fiber = app
+            .plugin(Arc::new(SkillsPlugin::new()), skills_cfg_val)
+            .await
+            .map_err(|e| HostStackError::Runtime(format!("mount skills@1: {e}")))?;
+        Some(fiber)
+    } else {
+        None
+    };
+
     // 5. Mount tools@1 only when tools_config is Some (--no-tools mounts neither local nor MCP).
     let tools_started = std::time::Instant::now();
     let (tools_fiber, local_tools, remote_tools) =
@@ -329,6 +352,7 @@ pub async fn mount_host_stack(
                     tools_cfg,
                     isolate_tools: cfg.isolate_tools,
                     web_enabled: web_fiber.is_some(),
+                    skills_enabled: skills_fiber.is_some(),
                     mcp_servers: cfg.mcp_servers,
                     mcp_pin_store_path: cfg.mcp_pin_store_path.as_deref(),
                     canonical_workspace_str: canonical_workspace_str.as_deref(),
@@ -397,6 +421,7 @@ pub async fn mount_host_stack(
         local_tools,
         remote_tools,
         web_fiber,
+        skills_fiber,
         tools_mount_ms,
         rbac_enforced: cfg.rbac_enforced,
         initial_permission_mode: cfg.permission_mode,
@@ -481,6 +506,7 @@ struct ToolsMountSpec<'a> {
     tools_cfg: ToolsPluginConfig,
     isolate_tools: bool,
     web_enabled: bool,
+    skills_enabled: bool,
     mcp_servers: Vec<McpServerConfig>,
     mcp_pin_store_path: Option<&'a std::path::Path>,
     canonical_workspace_str: Option<&'a str>,
@@ -497,7 +523,7 @@ async fn mount_tools_plugin(
     ),
     HostStackError,
 > {
-    if !spec.mcp_servers.is_empty() || spec.web_enabled {
+    if !spec.mcp_servers.is_empty() || spec.web_enabled || spec.skills_enabled {
         let mut composite = CompositeToolsPlugin::new(vec![]);
         if !spec.mcp_servers.is_empty() {
             let default_pin = spec

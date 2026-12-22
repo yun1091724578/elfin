@@ -83,6 +83,8 @@ pub struct CliSettings {
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<elfin_web::WebPluginConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<elfin_skills::SkillsPluginConfig>,
 }
 
 impl CliSettings {
@@ -393,6 +395,9 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
     }
     if args.web_config.is_none() && settings.web.is_some() {
         args.web_config = settings.web.clone();
+    }
+    if args.skills_config.is_none() && settings.skills.is_some() {
+        args.skills_config = settings.skills.clone();
     }
     if !args.permission_mode_explicit {
         if let Some(saved_mode) = settings.permission_mode {

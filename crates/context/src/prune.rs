@@ -9,8 +9,10 @@ use crate::estimate::{
     tool_result_len_and_tokens, user_content_bytes, EstimateOptions, HistoryScan,
     MESSAGE_FRAMING_TOKENS,
 };
+use crate::skill_ops::{protected_skill_fold_indices, MAX_PRESERVED_SKILL_BYTES};
 use elfin_ir::{
-    AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
+    AssistantMessage, CheckpointOverlay, CompactionCheckpoint, ContentBlock, Message,
+    ToolResultMessage, UserContent,
 };
 
 /// Default generous head+tail preview budget for folded `ToolResult` markers at normal pressure
@@ -38,15 +40,87 @@ const FOLDED_TOOL_CALL_ARGS_MIN_BYTES: usize = 2_048;
 /// Minimum individual JSON string field byte length eligible for old `ToolCall` field folding.
 const FOLDED_TOOL_CALL_FIELD_MIN_BYTES: usize = 512;
 const PRUNED_ARG_PREFIX: &str = "[pruned old arg (";
+const DETOXED_TOOL_CALL_RAW_ARGS: &str = "{\"_invalid_args_omitted\":true}";
+
+pub(crate) fn is_schema_or_arg_error_result(tr: &ToolResultMessage) -> bool {
+    tr.is_invalid_arguments_error()
+}
+
+pub(crate) fn collect_schema_error_call_ids(
+    messages: &[Message],
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for msg in messages {
+        if let Message::ToolResult(tr) = msg {
+            if is_schema_or_arg_error_result(tr) {
+                ids.insert(tr.tool_call_id.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// Return the start index in `messages` of the newest completed user turn (the second-to-last
+/// real non-synthetic `Message::User`), so `BOUNDARY` compaction folds only turns strictly before
+/// the newest completed turn while keeping the newest completed turn verbatim.
+pub(crate) fn find_newest_completed_turn_start(messages: &[Message]) -> Option<usize> {
+    let mut real_users = messages.iter().enumerate().filter_map(|(idx, m)| {
+        matches!(
+            m,
+            Message::User {
+                synthetic: false,
+                ..
+            }
+        )
+        .then_some(idx)
+    });
+    let mut prev: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    for idx in &mut real_users {
+        prev = last;
+        last = Some(idx);
+    }
+    prev
+}
 
 pub(crate) fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
-    Message::synthetic_user_text(
+    format_checkpoint_message_with_overlay(cp, None)
+}
+
+pub(crate) fn format_checkpoint_message_with_overlay(
+    cp: &CompactionCheckpoint,
+    overlay: Option<&CheckpointOverlay>,
+) -> Message {
+    let mut msg = Message::synthetic_user_text(
         format!(
             "<context_summary compacted_messages=\"{}\">\n{}\n</context_summary>",
             cp.covered_until, cp.summary
         ),
         cp.created_at_ms,
-    )
+    );
+    if let Some(ov) = overlay {
+        if !ov.text.trim().is_empty() {
+            if let Message::User { content, .. } = &mut msg {
+                content.push(UserContent::text(format!("\n\n{}", ov.text)));
+            }
+        }
+    }
+    msg
+}
+
+/// Options controlling frozen-prefix working-slice construction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkingScanOptions<'a> {
+    pub(crate) base_offset: usize,
+    pub(crate) existing_pruned_until: usize,
+    pub(crate) min_fold_bytes: usize,
+    pub(crate) emit_artifact_pointers: bool,
+    pub(crate) preserve_active_skills: bool,
+    pub(crate) checkpoint_overlay: Option<&'a CheckpointOverlay>,
+    /// Optional pre-computed protected indices (relative to `base_offset`) from the full frozen
+    /// `[base_offset..existing_pruned_until]` range when reconstructing a sub-slice (`live_prefix`).
+    pub(crate) protected_override: Option<&'a std::collections::HashSet<usize>>,
+    pub(crate) estimate_opts: EstimateOptions,
 }
 
 /// Build the working message slice from `authoritative_messages[base_offset..]` in a single pass,
@@ -55,41 +129,80 @@ pub(crate) fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
 pub(crate) fn build_working_and_scan(
     authoritative_messages: &[Message],
     valid_summary_cp: Option<&CompactionCheckpoint>,
-    base_offset: usize,
-    existing_pruned_until: usize,
-    min_fold_bytes: usize,
-    emit_artifact_pointers: bool,
-    estimate_opts: EstimateOptions,
+    opts: WorkingScanOptions<'_>,
 ) -> (Vec<Message>, HistoryScan) {
-    let tail = &authoritative_messages[base_offset..];
+    let tail = &authoritative_messages[opts.base_offset..];
     let has_cp = valid_summary_cp.is_some();
     let mut working = Vec::with_capacity(usize::from(has_cp) + tail.len());
     let mut scan = HistoryScan::default();
 
     if let Some(cp) = valid_summary_cp {
-        let cp_msg = format_checkpoint_message(cp);
-        let (bytes, tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
+        let cp_msg = format_checkpoint_message_with_overlay(cp, opts.checkpoint_overlay);
+        let (bytes, tokens) = message_len_and_tokens_with_options(&cp_msg, opts.estimate_opts);
         scan.bytes = scan.bytes.saturating_add(bytes);
         scan.tokens = scan.tokens.saturating_add(tokens);
         working.push(cp_msg);
     }
 
-    let fold_count = existing_pruned_until
-        .saturating_sub(base_offset)
+    let fold_count = opts
+        .existing_pruned_until
+        .saturating_sub(opts.base_offset)
         .min(tail.len());
-    let frozen_preview_bytes = effective_prune_preview_bytes(min_fold_bytes, 0);
+    let frozen_preview_bytes = effective_prune_preview_bytes(opts.min_fold_bytes, 0);
+    let schema_error_ids = if fold_count > 0 {
+        collect_schema_error_call_ids(&tail[..fold_count])
+    } else {
+        std::collections::HashSet::new()
+    };
+    let last_real_user_in_tail = opts
+        .estimate_opts
+        .omit_prior_turn_reasoning
+        .then(|| {
+            tail.iter().rposition(|m| {
+                matches!(
+                    m,
+                    Message::User {
+                        synthetic: false,
+                        ..
+                    }
+                )
+            })
+        })
+        .flatten();
+    let owned_protected;
+    let protected_skills: &std::collections::HashSet<usize> = match opts.protected_override {
+        Some(override_set) => override_set,
+        None => {
+            owned_protected = if opts.preserve_active_skills && fold_count > 0 {
+                protected_skill_fold_indices(&tail[..fold_count], MAX_PRESERVED_SKILL_BYTES)
+            } else {
+                std::collections::HashSet::new()
+            };
+            &owned_protected
+        }
+    };
     for (idx, msg) in tail.iter().enumerate() {
-        let out_msg = if idx < fold_count {
+        let out_msg = if idx < fold_count && !protected_skills.contains(&idx) {
             clone_with_fold(
                 msg,
-                min_fold_bytes,
+                opts.min_fold_bytes,
                 frozen_preview_bytes,
-                emit_artifact_pointers,
+                opts.emit_artifact_pointers,
+                opts.preserve_active_skills,
+                &schema_error_ids,
             )
         } else {
             msg.clone()
         };
-        let (bytes, tokens) = message_len_and_tokens_with_options(&out_msg, estimate_opts);
+        let msg_opts = if last_real_user_in_tail.is_some_and(|u| idx < u) {
+            EstimateOptions {
+                strip_reasoning: true,
+                ..opts.estimate_opts
+            }
+        } else {
+            opts.estimate_opts
+        };
+        let (bytes, tokens) = message_len_and_tokens_with_options(&out_msg, msg_opts);
         scan.bytes = scan.bytes.saturating_add(bytes);
         scan.tokens = scan.tokens.saturating_add(tokens);
         if matches!(out_msg, Message::ToolResult(_)) {
@@ -109,10 +222,11 @@ pub(crate) struct FoldedArtifact {
     pub(crate) content: String,
 }
 
-/// Result of [`prune_old_tool_results`]: the highest folded working index plus any newly folded
-/// artifact payloads to externalize.
+/// Result of [`prune_old_tool_results`]: the inclusive scanned `cutoff_idx` (pinned as
+/// `pruned_until = cutoff_idx + 1` so `build_working_and_scan` replays `protected_skill_fold_indices`
+/// over the exact same slice without ever resurrecting folded duplicates) plus newly folded artifacts.
 pub(crate) struct PruneOutcome {
-    pub(crate) last_folded_idx: usize,
+    pub(crate) cutoff_idx: usize,
     pub(crate) artifacts: Vec<FoldedArtifact>,
 }
 
@@ -168,6 +282,8 @@ pub(crate) struct PruneOptions {
     pub(crate) min_fold_bytes: usize,
     pub(crate) preview_bytes: usize,
     pub(crate) emit_artifact_pointers: bool,
+    pub(crate) preserve_active_skills: bool,
+    pub(crate) compaction_level: u32,
     pub(crate) estimate_opts: EstimateOptions,
 }
 
@@ -189,16 +305,26 @@ pub(crate) fn estimate_prunable_token_savings(
     ) else {
         return 0;
     };
+    let protected_skills = if opts.preserve_active_skills && opts.compaction_level < 2 {
+        protected_skill_fold_indices(&messages[..=cutoff_idx], MAX_PRESERVED_SKILL_BYTES)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let schema_error_ids = collect_schema_error_call_ids(&messages[..=cutoff_idx]);
     let mut saved_tokens = 0usize;
-    for msg in &messages[..=cutoff_idx] {
+    for (idx, msg) in messages[..=cutoff_idx].iter().enumerate() {
         match msg {
             Message::ToolResult(tr) => {
+                if protected_skills.contains(&idx) {
+                    continue;
+                }
                 if let Some((folded, _)) = try_fold_tool_result_content(
                     tr,
                     opts.min_fold_bytes,
                     opts.preview_bytes,
                     opts.emit_artifact_pointers,
                     false,
+                    opts.preserve_active_skills,
                 ) {
                     let (_, before) = tool_result_len_and_tokens(tr, opts.estimate_opts);
                     let context_block_tokens = tr
@@ -216,10 +342,10 @@ pub(crate) fn estimate_prunable_token_savings(
                     saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
                 }
             }
-            Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
+            Message::Assistant(asst) if assistant_has_foldable_payload(asst, &schema_error_ids) => {
                 let (_, before) = message_len_and_tokens_with_options(msg, opts.estimate_opts);
                 let mut cloned = asst.clone();
-                if fold_old_assistant_in_place(&mut cloned) {
+                if fold_old_assistant_in_place(&mut cloned, &schema_error_ids) {
                     let (_, after) = message_len_and_tokens_with_options(
                         &Message::Assistant(cloned),
                         opts.estimate_opts,
@@ -245,11 +371,20 @@ pub(crate) fn prune_old_tool_results(
         opts.retain_tokens,
         opts.estimate_opts,
     )?;
+    let protected_skills = if opts.preserve_active_skills && opts.compaction_level < 2 {
+        protected_skill_fold_indices(&messages[..=cutoff_idx], MAX_PRESERVED_SKILL_BYTES)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let schema_error_ids = collect_schema_error_call_ids(&messages[..=cutoff_idx]);
     let mut last_folded: Option<usize> = None;
     let mut artifacts = Vec::new();
     for (idx, msg) in messages[..=cutoff_idx].iter_mut().enumerate() {
         match msg {
             Message::ToolResult(tr) => {
+                if protected_skills.contains(&idx) {
+                    continue;
+                }
                 let (before_bytes, before_tokens) =
                     tool_result_len_and_tokens(tr, opts.estimate_opts);
                 if let Some(maybe_art) = fold_tool_result_with_artifact(
@@ -257,6 +392,7 @@ pub(crate) fn prune_old_tool_results(
                     opts.min_fold_bytes,
                     opts.preview_bytes,
                     opts.emit_artifact_pointers,
+                    opts.preserve_active_skills,
                 ) {
                     if let Some(mut art) = maybe_art {
                         art.message_idx = idx;
@@ -275,10 +411,10 @@ pub(crate) fn prune_old_tool_results(
                     last_folded = Some(idx);
                 }
             }
-            Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
+            Message::Assistant(asst) if assistant_has_foldable_payload(asst, &schema_error_ids) => {
                 let (before_bytes, before_tokens) =
                     assistant_len_and_tokens_with_options(asst, opts.estimate_opts);
-                if fold_old_assistant_in_place(asst) {
+                if fold_old_assistant_in_place(asst, &schema_error_ids) {
                     let (after_bytes, after_tokens) =
                         assistant_len_and_tokens_with_options(asst, opts.estimate_opts);
                     totals.bytes = totals
@@ -295,8 +431,8 @@ pub(crate) fn prune_old_tool_results(
             _ => {}
         }
     }
-    last_folded.map(|last_folded_idx| PruneOutcome {
-        last_folded_idx,
+    last_folded.map(|_| PruneOutcome {
+        cutoff_idx,
         artifacts,
     })
 }
@@ -310,6 +446,7 @@ fn try_fold_tool_result_content(
     preview_bytes: usize,
     emit_artifact_pointers: bool,
     capture_artifact: bool,
+    skill_aware_stub: bool,
 ) -> Option<(Vec<UserContent>, Option<FoldedArtifact>)> {
     if tr.content.is_empty() {
         return None;
@@ -318,10 +455,26 @@ fn try_fold_tool_result_content(
     if orig_bytes < min_fold_bytes {
         return None;
     }
-    if let [UserContent::Text { text }] = &tr.content[..] {
-        if text.starts_with("[pruned old tool_result for ") {
-            return None;
+    let already_folded = matches!(
+        tr.content.first(),
+        Some(UserContent::Text { text })
+            if text.starts_with("[pruned old tool_result for ")
+                || text.starts_with("[folded skill \"")
+    );
+    if already_folded {
+        return None;
+    }
+    if skill_aware_stub {
+        if let Some(receipt) = tr.skill.as_ref() {
+            let short_sha = &receipt.content_sha256[..receipt.content_sha256.len().min(12)];
+            let stub = format!(
+                "[folded skill \"{}\" ({}, sha256={short_sha}, {orig_bytes}B): call skill(action=\"load\", name=\"{}\") if you still need its full instructions]",
+                receipt.name, receipt.skill_id, receipt.skill_id
+            );
+            return Some((vec![UserContent::text(stub)], None));
         }
+    }
+    if let [UserContent::Text { text }] = &tr.content[..] {
         let artifact_id = (emit_artifact_pointers
             && !text.is_empty()
             && text.len() <= elfin_ir::MAX_ARTIFACT_BYTES)
@@ -401,7 +554,10 @@ fn has_foldable_json_strings(val: &serde_json::Value, depth: usize) -> bool {
     }
 }
 
-fn assistant_has_foldable_payload(asst: &AssistantMessage) -> bool {
+fn assistant_has_foldable_payload(
+    asst: &AssistantMessage,
+    schema_error_ids: &std::collections::HashSet<String>,
+) -> bool {
     asst.content.iter().any(|block| match block {
         ContentBlock::Thinking {
             thinking,
@@ -409,10 +565,17 @@ fn assistant_has_foldable_payload(asst: &AssistantMessage) -> bool {
             ..
         } => !thinking.is_empty(),
         ContentBlock::ToolCall {
+            id,
             raw_arguments,
             arguments,
+            parse_error,
             ..
         } => {
+            if (parse_error.is_some() || schema_error_ids.contains(id.as_str()))
+                && raw_arguments != DETOXED_TOOL_CALL_RAW_ARGS
+            {
+                return true;
+            }
             let exceeds = if !raw_arguments.is_empty() {
                 raw_arguments.len() > FOLDED_TOOL_CALL_ARGS_MIN_BYTES
             } else {
@@ -474,7 +637,10 @@ fn fold_large_json_strings(val: &mut serde_json::Value, depth: usize) -> bool {
 ///
 /// 100% idempotent and deterministic so `build_working_and_scan` reproduces byte-identical
 /// KV-Cache prefixes on subsequent turns.
-fn fold_old_assistant_in_place(asst: &mut AssistantMessage) -> bool {
+fn fold_old_assistant_in_place(
+    asst: &mut AssistantMessage,
+    schema_error_ids: &std::collections::HashSet<String>,
+) -> bool {
     let mut modified = false;
     for block in &mut asst.content {
         match block {
@@ -487,10 +653,21 @@ fn fold_old_assistant_in_place(asst: &mut AssistantMessage) -> bool {
                 modified = true;
             }
             ContentBlock::ToolCall {
+                id,
                 arguments,
                 raw_arguments,
+                parse_error,
                 ..
             } => {
+                if (parse_error.is_some() || schema_error_ids.contains(id.as_str()))
+                    && raw_arguments != DETOXED_TOOL_CALL_RAW_ARGS
+                {
+                    *arguments = serde_json::json!({ "_invalid_args_omitted": true });
+                    *raw_arguments = DETOXED_TOOL_CALL_RAW_ARGS.to_string();
+                    *parse_error = None;
+                    modified = true;
+                    continue;
+                }
                 let args_len = if !raw_arguments.is_empty() {
                     raw_arguments.len()
                 } else {
@@ -510,13 +687,15 @@ fn fold_old_assistant_in_place(asst: &mut AssistantMessage) -> bool {
 }
 
 /// Clone `msg`, folding eligible oversized `ToolResult` payloads and old unsigned `Thinking` /
-/// giant `ToolCall` payloads on the fly so callers never allocate throwaway multi-KB copies and
-/// frozen `..pruned_until` prefixes remain byte-identical across turns.
+/// giant or poisoned schema-error `ToolCall` payloads on the fly so callers never allocate
+/// throwaway multi-KB copies and frozen `..pruned_until` prefixes remain byte-identical across turns.
 pub(crate) fn clone_with_fold(
     msg: &Message,
     min_fold_bytes: usize,
     preview_bytes: usize,
     emit_artifact_pointers: bool,
+    skill_aware_stub: bool,
+    schema_error_ids: &std::collections::HashSet<String>,
 ) -> Message {
     match msg {
         Message::ToolResult(tr) => {
@@ -526,23 +705,25 @@ pub(crate) fn clone_with_fold(
                 preview_bytes,
                 emit_artifact_pointers,
                 false,
+                skill_aware_stub,
             ) {
-                return Message::ToolResult(
-                    ToolResultMessage::new(
-                        tr.tool_call_id.clone(),
-                        tr.tool_name.clone(),
-                        folded,
-                        tr.is_error,
-                        tr.timestamp,
-                    )
-                    .with_context_blocks(tr.context_blocks.clone()),
-                );
+                let mut cloned = ToolResultMessage::new(
+                    tr.tool_call_id.clone(),
+                    tr.tool_name.clone(),
+                    folded,
+                    tr.is_error,
+                    tr.timestamp,
+                )
+                .with_context_blocks(tr.context_blocks.clone());
+                cloned.check = tr.check;
+                cloned.skill = tr.skill.clone();
+                return Message::ToolResult(cloned);
             }
             msg.clone()
         }
-        Message::Assistant(asst) if assistant_has_foldable_payload(asst) => {
+        Message::Assistant(asst) if assistant_has_foldable_payload(asst, schema_error_ids) => {
             let mut cloned = asst.clone();
-            let _ = fold_old_assistant_in_place(&mut cloned);
+            let _ = fold_old_assistant_in_place(&mut cloned, schema_error_ids);
             Message::Assistant(cloned)
         }
         _ => msg.clone(),
@@ -557,6 +738,7 @@ pub(crate) fn fold_tool_result_with_artifact(
     min_fold_bytes: usize,
     preview_bytes: usize,
     emit_artifact_pointers: bool,
+    skill_aware_stub: bool,
 ) -> Option<Option<FoldedArtifact>> {
     if let Some((folded, art)) = try_fold_tool_result_content(
         tr,
@@ -564,6 +746,7 @@ pub(crate) fn fold_tool_result_with_artifact(
         preview_bytes,
         emit_artifact_pointers,
         emit_artifact_pointers,
+        skill_aware_stub,
     ) {
         tr.content = folded;
         Some(art)
@@ -754,8 +937,14 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 }
             }
             Message::ToolResult(tr) => {
-                if fold_tool_result_with_artifact(tr, (max_block_bytes / 4).max(32), 128, false)
-                    .is_none()
+                if fold_tool_result_with_artifact(
+                    tr,
+                    (max_block_bytes / 4).max(32),
+                    128,
+                    false,
+                    false,
+                )
+                .is_none()
                 {
                     for item in &mut tr.content {
                         if let UserContent::Text { text } = item {

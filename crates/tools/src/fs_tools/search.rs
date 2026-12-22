@@ -122,24 +122,24 @@ fn exec_search_files_inner(
     let parsed: SearchFilesArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return Ok(ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid search_files arguments: {e}"
             )));
         }
     };
     if parsed.path.is_some() && parsed.paths.is_some() {
-        return Ok(ToolExecutionOutput::err_text(
+        return Ok(ToolExecutionOutput::invalid_args_text(
             "invalid search_files arguments: specify either path or paths, not both",
         ));
     }
     let raw_roots: Vec<&str> = match parsed.paths.as_deref() {
         Some([]) => {
-            return Ok(ToolExecutionOutput::err_text(
+            return Ok(ToolExecutionOutput::invalid_args_text(
                 "invalid search_files arguments: paths must not be empty",
             ));
         }
         Some(list) if list.len() > 16 => {
-            return Ok(ToolExecutionOutput::err_text(
+            return Ok(ToolExecutionOutput::invalid_args_text(
                 "invalid search_files arguments: paths supports at most 16 entries",
             ));
         }

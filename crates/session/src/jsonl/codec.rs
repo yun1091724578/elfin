@@ -102,6 +102,16 @@ pub(crate) enum JournalLine {
     },
 }
 
+/// Zero-copy borrowed two-slice message sequence serialized as one contiguous JSON array,
+/// eliminating full-tail `Vec<Message>` clones during journal vacuum.
+pub(crate) struct ChainedMessages<'a>(pub(crate) &'a [Message], pub(crate) &'a [Message]);
+
+impl Serialize for ChainedMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().chain(self.1.iter()))
+    }
+}
+
 /// Borrowed wire-identical serializer matching [`JournalLine`] without cloning message buffers.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -119,7 +129,7 @@ pub(crate) enum JournalLineRef<'a> {
         system_prompt: Option<&'a str>,
         #[serde(skip_serializing_if = "is_zero_usize")]
         dropped_prefix_messages: usize,
-        messages: &'a [Message],
+        messages: ChainedMessages<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         compaction: Option<&'a CompactionCheckpoint>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,7 +152,7 @@ pub(crate) enum JournalLineRef<'a> {
     },
 }
 
-fn deserialize_explicit_option<'de, D, T>(
+pub(super) fn deserialize_explicit_option<'de, D, T>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<T>>, D::Error>
 where

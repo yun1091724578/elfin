@@ -62,6 +62,7 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
         keep_recent_messages: 2,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -96,6 +97,8 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -139,6 +142,8 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -171,6 +176,8 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -228,6 +235,8 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -263,6 +272,8 @@ async fn kv_cache_golden_snapshot_prefixes_stay_byte_identical() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -288,6 +299,7 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
         keep_recent_messages: 2,
         folded_result_min_bytes: 128,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -310,6 +322,7 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
         compaction_level: 1,
         request_fingerprint: context_request_fingerprint(None, Some("sys"), &[], false, false),
         prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+        overlay_fingerprint: None,
     };
 
     // When projecting at level 0, level-1 UsageCheckpoint MUST be ignored (falls back to heuristic).
@@ -333,6 +346,8 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -362,6 +377,8 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -477,6 +494,8 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                 strip_images: false,
                 strip_reasoning: false,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
             })
             .expect("prep req"),
         )
@@ -515,6 +534,8 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                     strip_images: false,
                     strip_reasoning: false,
                     live_wire_profile: None,
+                    checkpoint_overlay: None,
+                    boundary_compaction: false,
                 },
                 attempt: 1,
             })
@@ -581,6 +602,8 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .expect("prepare 1");
@@ -620,6 +643,8 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .expect("prepare 2");
@@ -650,6 +675,7 @@ async fn hard_compact_marks_summarizer_degraded_when_summarizer_fails() {
         keep_recent_messages: 2,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     })
     .with_summarizer(Arc::new(FailingSummarizer));
 
@@ -682,6 +708,8 @@ async fn hard_compact_marks_summarizer_degraded_when_summarizer_fails() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -708,6 +736,7 @@ async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thras
         keep_recent_messages: 4,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -741,6 +770,8 @@ async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thras
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -782,6 +813,8 @@ async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thras
                 strip_images: false,
                 strip_reasoning: false,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
                 ctx: &app.root,
                 cancel: &cancel,
             })
@@ -945,6 +978,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .unwrap();
@@ -972,6 +1007,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .unwrap();
@@ -997,6 +1034,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .unwrap();
@@ -1111,6 +1150,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .unwrap();
@@ -1131,6 +1172,7 @@ async fn typed_context_blocks_survive_micro_compact_and_hard_compaction_untouche
         keep_recent_messages: 3,
         folded_result_min_bytes: 128,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -1184,6 +1226,8 @@ async fn typed_context_blocks_survive_micro_compact_and_hard_compaction_untouche
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1240,6 +1284,8 @@ async fn typed_context_blocks_survive_micro_compact_and_hard_compaction_untouche
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1414,6 +1460,7 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
             true,
         ),
         prefix_fingerprint: elfin_ir::messages_prefix_fingerprint(&prefix_msgs),
+        overlay_fingerprint: None,
     };
     let resp_stripped = svc
         .prepare(
@@ -1436,6 +1483,8 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
                 strip_images: true,
                 strip_reasoning: true,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
             },
             &cancel,
         )
@@ -1475,6 +1524,8 @@ async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens(
                 strip_images: false,
                 strip_reasoning: false,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
             },
             &cancel,
         )
@@ -1561,6 +1612,8 @@ async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_b
                     strip_images: false,
                     strip_reasoning: false,
                     live_wire_profile: None,
+                    checkpoint_overlay: None,
+                    boundary_compaction: false,
                 },
                 attempt: 1,
             },
@@ -1627,6 +1680,8 @@ async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_b
                     strip_images: false,
                     strip_reasoning: false,
                     live_wire_profile: None,
+                    checkpoint_overlay: None,
+                    boundary_compaction: false,
                 },
                 attempt: 1,
             },

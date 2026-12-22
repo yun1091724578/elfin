@@ -122,7 +122,7 @@ impl<T: TypedTool> ToolHandler for TypedToolAdapter<T> {
             Err(e) => {
                 let name = self.0.spec(&ctx.config).definition.name;
                 return Box::pin(async move {
-                    ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                    ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                         "invalid `{name}` arguments: {e}"
                     )))
                 });

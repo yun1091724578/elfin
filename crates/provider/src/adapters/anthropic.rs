@@ -1,4 +1,4 @@
-use crate::adapters::{
+use crate::adapters::common::{
     build_request_headers, join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme,
     BuiltRequest, DecoderSink, SseDecoder,
 };
@@ -487,7 +487,7 @@ impl AnthropicDecoder {
         for idx in indices {
             if truncated
                 && !self.closed_slots.get(&idx).copied().unwrap_or(false)
-                && super::mark_tool_call_truncated(&mut self.message.content, idx)
+                && crate::adapters::common::mark_tool_call_truncated(&mut self.message.content, idx)
             {
                 continue;
             }
@@ -894,7 +894,7 @@ impl SseDecoder for AnthropicDecoder {
     }
 
     fn accumulated_bytes(&self) -> usize {
-        crate::adapters::message_content_bytes(&self.message)
+        crate::adapters::common::message_content_bytes(&self.message)
     }
 
     fn block_count(&self) -> usize {

@@ -229,12 +229,6 @@ impl Progress {
                 self.failed += usize::from(result.is_error);
                 self.active.retain(|c| c.id != result.tool_call_id);
                 self.pending_ids.remove(&result.tool_call_id);
-                if !matches!(
-                    result.tool_name.as_str(),
-                    "proc_start" | "proc_poll" | "proc_kill"
-                ) {
-                    return;
-                }
                 if let Some(ToolResultDetails::BackgroundProcess {
                     proc_id,
                     running,
@@ -498,12 +492,67 @@ mod tests {
                 tool_name: name.into(),
                 content: vec![],
                 context_blocks: vec![],
+                skill: None,
                 check: None,
+                error_kind: None,
                 is_error: false,
                 timestamp: 1,
             },
             metadata,
         }
+    }
+
+    #[test]
+    fn promoted_shell_background_process_appears_in_dashboard_immediately() {
+        let mut state = Progress::default();
+        let base = Instant::now();
+        let at = |s| base + Duration::from_secs(s);
+        state.observe(&start("s1", "shell"), at(0));
+        let promoted_meta = serde_json::to_value(ToolResultDetails::BackgroundProcess {
+            proc_id: "proc_1".into(),
+            running: true,
+            killed: false,
+            was_running: None,
+            exit_code: None,
+            duration_ms: Some(1_000),
+            cwd: Some(".".into()),
+            shell_program: Some("direct".into()),
+            command_preview: Some("cargo test".into()),
+            stdout_bytes: Some(128),
+            stderr_bytes: Some(0),
+            has_more_output: false,
+            truncated: false,
+            disk_cap_exceeded: false,
+            test_signal: None,
+            promoted_from_shell: true,
+        })
+        .ok();
+        state.observe(&finish("s1", "shell", promoted_meta), at(2));
+        assert!(
+            state.processes.contains_key("proc_1"),
+            "auto-promoted foreground shell must be tracked immediately in progress dashboard"
+        );
+        let exited_meta = serde_json::to_value(ToolResultDetails::BackgroundProcess {
+            proc_id: "proc_1".into(),
+            running: false,
+            killed: false,
+            was_running: Some(true),
+            exit_code: Some(0),
+            duration_ms: Some(5_000),
+            cwd: Some(".".into()),
+            shell_program: Some("direct".into()),
+            command_preview: Some("cargo test".into()),
+            stdout_bytes: Some(256),
+            stderr_bytes: Some(0),
+            has_more_output: false,
+            truncated: false,
+            disk_cap_exceeded: false,
+            test_signal: None,
+            promoted_from_shell: false,
+        })
+        .ok();
+        state.observe(&finish("p1", "proc_poll", exited_meta), at(5));
+        assert!(!state.processes.contains_key("proc_1"));
     }
 
     #[test]

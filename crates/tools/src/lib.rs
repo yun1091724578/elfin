@@ -47,6 +47,7 @@ pub use shell::sandbox_seam::{
     DefaultShellLauncher, ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio,
 };
 pub use verification::{CHECK_GUIDANCE, GIT_CHECK_GUIDANCE};
+pub mod skills_bridge;
 pub mod web_bridge;
 pub(crate) mod wire_dispatch;
 mod write_tool;

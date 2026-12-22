@@ -274,7 +274,9 @@ pub struct CliArgs {
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
     pub no_web: bool,
     pub no_hooks: bool,
+    pub no_skills: bool,
     pub web_config: Option<elfin_web::WebPluginConfig>,
+    pub skills_config: Option<elfin_skills::SkillsPluginConfig>,
     pub prompts: Vec<String>,
 }
 
@@ -369,7 +371,9 @@ impl Default for CliArgs {
             mcp_servers: Vec::new(),
             no_web: false,
             no_hooks: false,
+            no_skills: false,
             web_config: None,
+            skills_config: None,
             prompts: Vec::new(),
         }
     }
@@ -663,6 +667,7 @@ impl CliArgs {
                 "--no-web" => args.no_web = true,
                 "--require-offline-tools" => args.require_offline_tools = true,
                 "--no-hooks" => args.no_hooks = true,
+                "--no-skills" => args.no_skills = true,
                 "--isolate-tools" => args.isolate_tools = true,
                 "--enable-shell" | "--no-shell" => {
                     args.no_shell_explicit = arg == "--no-shell";

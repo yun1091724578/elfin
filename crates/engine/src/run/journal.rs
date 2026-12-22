@@ -19,11 +19,13 @@ use crate::tools::{make_not_started_result, PendingCall, TOOL_OUTCOME_UNKNOWN_PR
 use corin::core::CancelToken;
 use elfin_ir::{
     messages_prefix_fingerprint, AssistantMessage, CompactionCheckpoint, ContentBlock, Message,
-    SessionRecoveryState, ToolResultMessage, UsageCheckpoint, UserContent,
+    SessionRecoveryState, SkillLoadReceipt, ToolResultMessage, UsageCheckpoint, UserContent,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+
+const MAX_COMPACTED_SKILL_RECEIPTS: usize = 16;
 
 pub(crate) struct SessionJournal {
     session_id: String,
@@ -40,7 +42,9 @@ pub(crate) struct SessionJournal {
     usage_checkpoint_dirty: bool,
     recovery_dirty: bool,
     used_tool_call_ids: HashSet<String>,
-    cached_prefix_fp: Option<(usize, u64)>,
+    retired_tool_call_ids: HashSet<String>,
+    compacted_skill_receipts: Vec<SkillLoadReceipt>,
+    cached_prefix_fp: Option<(usize, usize, u64)>,
     last_committed_assistant: Option<AssistantMessage>,
     failed_steers: Vec<Vec<UserContent>>,
     // Ephemeral only. Neither journal compaction nor loaded sessions can supply intent.
@@ -70,6 +74,8 @@ impl SessionJournal {
             usage_checkpoint_dirty: false,
             recovery_dirty: false,
             used_tool_call_ids: HashSet::new(),
+            retired_tool_call_ids: HashSet::new(),
+            compacted_skill_receipts: Vec::new(),
             cached_prefix_fp: None,
             last_committed_assistant: None,
             failed_steers: Vec::new(),
@@ -123,15 +129,76 @@ impl SessionJournal {
         }
         self.record.system_prompt = self.effective_system_prompt.clone();
         self.repair_trailing_orphan_tool_calls(clock);
+        self.retired_tool_call_ids.clear();
+        self.compacted_skill_receipts.clear();
         self.rebuild_used_tool_call_ids();
+        self.release_persisted_compacted_prefix();
         self.cached_prefix_fp = None;
         Ok(())
     }
 
     fn rebuild_used_tool_call_ids(&mut self) {
         self.used_tool_call_ids.clear();
+        self.used_tool_call_ids
+            .extend(self.retired_tool_call_ids.iter().cloned());
         for msg in &self.record.messages {
             collect_message_tool_call_ids(msg, &mut self.used_tool_call_ids);
+        }
+    }
+
+    fn active_covered_until(&self) -> usize {
+        self.record
+            .compaction
+            .as_ref()
+            .filter(|cp| {
+                cp.covered_until > 0
+                    && cp.covered_until <= self.record.messages.len()
+                    && !matches!(
+                        self.record.messages.get(cp.covered_until),
+                        Some(Message::ToolResult(_))
+                    )
+            })
+            .map_or(0, |cp| cp.covered_until)
+    }
+
+    /// Release heavy historical payloads behind a persisted, boundary-safe
+    /// `CompactionCheckpoint::covered_until` into canonical [`Message::compacted_tombstone`]
+    /// slots (matching `session@1` vacuumed snapshots) so long multi-turn runs and resumed
+    /// un-vacuumed journals keep RAM and `engine -> context@1` RPC payloads strictly O(active).
+    fn release_persisted_compacted_prefix(&mut self) {
+        let covered = self.active_covered_until().min(self.persisted_len);
+        if covered == 0 {
+            return;
+        }
+        let mut seen_skills: HashSet<String> = HashSet::new();
+        let mut merged_skills: Vec<SkillLoadReceipt> = Vec::new();
+        for msg in self.record.messages[..covered].iter().rev() {
+            if let Message::ToolResult(tr) = msg {
+                if !tr.is_error {
+                    if let Some(receipt) = tr.skill.as_deref() {
+                        if seen_skills.insert(receipt.skill_id.clone())
+                            && merged_skills.len() < MAX_COMPACTED_SKILL_RECEIPTS
+                        {
+                            merged_skills.push(receipt.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for existing in &self.compacted_skill_receipts {
+            if seen_skills.insert(existing.skill_id.clone())
+                && merged_skills.len() < MAX_COMPACTED_SKILL_RECEIPTS
+            {
+                merged_skills.push(existing.clone());
+            }
+        }
+        self.compacted_skill_receipts = merged_skills;
+
+        for slot in &mut self.record.messages[..covered] {
+            if !slot.is_compacted_tombstone() {
+                collect_message_tool_call_ids(slot, &mut self.retired_tool_call_ids);
+                *slot = Message::compacted_tombstone();
+            }
         }
     }
 
@@ -219,17 +286,23 @@ impl SessionJournal {
         &self.used_tool_call_ids
     }
 
-    /// Cached FNV-1a fingerprint over `self.record.messages` (avoids re-hashing unchanged
-    /// prefixes across overflow/recovery retries within the same turn).
+    pub(crate) fn compacted_skill_receipts(&self) -> &[SkillLoadReceipt] {
+        &self.compacted_skill_receipts
+    }
+
+    /// Cached FNV-1a fingerprint over the active post-compaction window
+    /// `self.record.messages[active_covered_until..]` (O(active) and invariant when `session@1`
+    /// vacuums or `SessionJournal` releases `[0..covered_until]` into canonical tombstones).
     pub(crate) fn messages_prefix_fingerprint(&mut self) -> u64 {
+        let active_start = self.active_covered_until();
         let len = self.record.messages.len();
-        if let Some((cached_len, fp)) = self.cached_prefix_fp {
-            if cached_len == len {
+        if let Some((cached_start, cached_len, fp)) = self.cached_prefix_fp {
+            if cached_start == active_start && cached_len == len {
                 return fp;
             }
         }
-        let fp = messages_prefix_fingerprint(&self.record.messages);
-        self.cached_prefix_fp = Some((len, fp));
+        let fp = messages_prefix_fingerprint(&self.record.messages[active_start..]);
+        self.cached_prefix_fp = Some((active_start, len, fp));
         fp
     }
 
@@ -268,6 +341,7 @@ impl SessionJournal {
     pub(crate) fn stage_compaction_checkpoint(&mut self, checkpoint: CompactionCheckpoint) {
         self.record.compaction = Some(checkpoint);
         self.compaction_dirty = true;
+        self.cached_prefix_fp = None;
     }
 
     pub(crate) fn effective_system_prompt(&self) -> Option<String> {
@@ -568,6 +642,7 @@ impl SessionJournal {
         self.compaction_dirty = false;
         self.usage_checkpoint_dirty = false;
         self.recovery_dirty = false;
+        self.release_persisted_compacted_prefix();
         self.coordinator.mark_session_persisted(&self.session_id);
         Ok(())
     }
@@ -605,6 +680,7 @@ mod tests {
             summary: "kept summary".to_string(),
             created_at_ms: 100,
             folded_min_bytes: None,
+            preserved_skills_frozen: None,
         });
         journal.record.usage_checkpoint = Some(UsageCheckpoint {
             measured_prompt_tokens: 1000,
@@ -615,6 +691,7 @@ mod tests {
             compaction_level: 0,
             request_fingerprint: 1,
             prefix_fingerprint: 2,
+            overlay_fingerprint: None,
         });
 
         journal.refresh_prompt("prompt v2".to_string());
@@ -627,5 +704,97 @@ mod tests {
             journal.usage_checkpoint().is_none(),
             "usage checkpoint must be invalidated when system_prompt changes"
         );
+    }
+
+    #[tokio::test]
+    async fn flush_delta_releases_persisted_compacted_prefix_while_preserving_fingerprints_and_rollback_safety(
+    ) {
+        let store = Arc::new(InMemorySessionStore::new());
+        let mut journal = SessionJournal::new(
+            "s-release-prefix".to_string(),
+            store,
+            Arc::new(SessionCoordinator::new(Arc::new(|_, _| {
+                Box::pin(async { Ok(()) })
+            }))),
+            CancelToken::new(),
+            Duration::from_secs(5),
+        );
+        let budget = BudgetGuard::new(
+            elfin_ir::TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::budget::SoftBudgetConfig::default(),
+        );
+        let big_user = "U".repeat(120_000);
+        let big_tool = "T".repeat(120_000);
+        journal.stage_user_input(vec![UserContent::text(big_user)], 1);
+        journal.commit_assistant_in_memory(AssistantMessage {
+            content: vec![ContentBlock::ToolCall {
+                id: "tc_old_1".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "a.rs" }),
+                raw_arguments: r#"{"path":"a.rs"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            }],
+            api: elfin_ir::Api::OpenAiCompletions,
+            provider: "test".to_string(),
+            model: "m".to_string(),
+            usage: elfin_ir::Usage::default(),
+            stop_reason: elfin_ir::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 2,
+        });
+        journal.stage_tool_results(vec![ToolResultMessage::new(
+            "tc_old_1",
+            "read_file",
+            vec![UserContent::text(big_tool)],
+            false,
+            3,
+        )]);
+        journal.stage_user_input(vec![UserContent::text("active tail turn")], 4);
+        journal.stage_compaction_checkpoint(CompactionCheckpoint {
+            covered_until: 3,
+            pruned_until: 3,
+            summary: "summary".to_string(),
+            created_at_ms: 4,
+            folded_min_bytes: None,
+            preserved_skills_frozen: None,
+        });
+
+        // Before `flush_delta`, prefix payloads remain untouched (rollback-safe).
+        assert!(elfin_ir::message_content_byte_size(&journal.messages()[0]) > 100_000);
+        assert!(elfin_ir::message_content_byte_size(&journal.messages()[2]) > 100_000);
+
+        // Active-window fingerprint before flush MUST match active-window fingerprint after flush!
+        let fp_before = journal.messages_prefix_fingerprint();
+        assert_eq!(
+            fp_before,
+            messages_prefix_fingerprint(&journal.messages()[3..]),
+            "messages_prefix_fingerprint must hash active window [covered_until..]"
+        );
+
+        journal.flush_delta(&budget).await.expect("flush delta");
+
+        // After `flush_delta` persists the checkpoint, [0..3] must be released to zero-payload
+        // tombstones while preserving len, active tail, used_tool_call_ids, and fingerprint.
+        assert_eq!(journal.messages().len(), 4);
+        for (idx, msg) in journal.messages()[..3].iter().enumerate() {
+            assert_eq!(
+                elfin_ir::message_content_byte_size(msg),
+                0,
+                "persisted compacted slot {idx} must release heavy payload to zero-byte tombstone"
+            );
+        }
+        assert!(
+            elfin_ir::message_content_byte_size(&journal.messages()[3]) > 0,
+            "active tail message must remain intact"
+        );
+        assert!(
+            journal.used_tool_call_ids().contains("tc_old_1"),
+            "previously committed tool_call_id must remain tracked"
+        );
+        assert_eq!(journal.messages_prefix_fingerprint(), fp_before);
     }
 }

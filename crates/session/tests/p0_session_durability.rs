@@ -89,6 +89,7 @@ fn p0_vacuum_triggers_at_75_percent_and_reclaims_superseded_compacted_history() 
                     summary: "compacted turns 0..3".to_string(),
                     created_at_ms: 100,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 ..Default::default()
             },
@@ -244,6 +245,7 @@ fn p0_manual_compact_succeeds_at_max_file_bytes_limit_and_preserves_activity() {
                     summary: "S".repeat(600),
                     created_at_ms: 999,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 set_usage_checkpoint: Some(None),
                 ..Default::default()
@@ -318,6 +320,7 @@ fn p0_vacuum_compacts_redundant_compaction_records_without_covered_until() {
                         summary: format!("iter-{i}-{}", "m".repeat(220)),
                         created_at_ms: i,
                         folded_min_bytes: Some(512),
+                        preserved_skills_frozen: None,
                     })),
                     ..Default::default()
                 },
@@ -467,6 +470,7 @@ fn p0_fork_rejects_truncating_vacuumed_session_before_compacted_boundary() {
                     summary: "compacted turns 0..3".to_string(),
                     created_at_ms: 42,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 ..Default::default()
             },
@@ -596,6 +600,7 @@ fn p0_legacy_upgrade_near_max_file_bytes_succeeds_and_reloads_cleanly() {
                     summary: "compacted legacy session".to_string(),
                     created_at_ms: 1,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 ..Default::default()
             },
@@ -944,6 +949,7 @@ fn p0_unix_private_0600_permissions_on_sessions_vacuum_upgrade_and_artifacts() {
                     summary: "summary".to_string(),
                     created_at_ms: 1,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 messages: vec![Message::user_text("c".repeat(500))],
                 ..Default::default()

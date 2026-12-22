@@ -348,6 +348,7 @@ impl EngineService {
                 final_pct: cfg.soft_budget_final_pct,
             },
             enable_convergence_notices: cfg.enable_convergence_notices,
+            restore_skills_after_compaction: cfg.restore_skills_after_compaction,
         };
 
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity);
@@ -515,6 +516,8 @@ impl EngineService {
             strip_images,
             strip_reasoning,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &self.ctx,
             cancel: &store_ctx.cancel,
         };
@@ -543,13 +546,15 @@ impl EngineService {
                 },
             });
             if let Some(cp) = prepared.new_checkpoint {
+                let mut next_recovery = record.recovery.clone();
+                let cleared_boundary = next_recovery.clear_boundary_compaction();
                 let delta = elfin_ir::SessionAppend {
                     instance: record.instance,
                     set_system_prompt: None,
                     messages: Vec::new(),
                     set_compaction: Some(Some(cp.clone())),
                     set_usage_checkpoint: Some(None),
-                    set_recovery: None,
+                    set_recovery: cleared_boundary.then_some(next_recovery),
                 };
                 let _ = self
                     .store

@@ -1,4 +1,4 @@
-use crate::adapters::DecoderSink;
+use crate::adapters::common::DecoderSink;
 use crate::error::Result;
 use crate::partial_json::parse_final_tool_args;
 use crate::types::{AssistantMessage, AssistantMessageEvent, ContentBlock, Model};

@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod permission;
 pub mod provider;
 pub mod session;
+pub mod skills;
 pub mod tools;
 pub mod web;
 
@@ -30,5 +31,6 @@ pub use hooks::{HookContract, HookContractClient, HookContractService};
 pub use permission::{PermissionContract, PermissionContractClient, PermissionContractService};
 pub use provider::{ProviderContract, ProviderContractClient, ProviderContractService};
 pub use session::{SessionContract, SessionContractClient, SessionContractService};
+pub use skills::{SkillsContract, SkillsContractClient, SkillsContractService};
 pub use tools::{ToolsContract, ToolsContractClient, ToolsContractService};
 pub use web::{WebContract, WebContractClient, WebContractService};

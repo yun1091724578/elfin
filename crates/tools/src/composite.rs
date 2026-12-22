@@ -6,6 +6,7 @@ use crate::mcp::McpToolsService;
 use crate::remote::{build_remote_tools_service, RemoteToolsConfig, RemoteToolsService};
 use crate::service::{ArtifactToolsDelegate, ToolsService, TOOLS_SERVICE_KEY};
 use crate::shell::sandbox_seam::ShellExecutionBoundary;
+use crate::skills_bridge::SkillsToolsDelegate;
 use crate::web_bridge::WebToolsDelegate;
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
@@ -15,7 +16,8 @@ use corin::core::{
 };
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{
-    ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY, WEB_SERVICE_KEY,
+    ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY, SKILLS_SERVICE_KEY,
+    WEB_SERVICE_KEY,
 };
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
@@ -425,7 +427,11 @@ impl Plugin for CompositeToolsPlugin {
     }
 
     fn optional_inject(&self) -> Vec<String> {
-        vec![SESSION_SERVICE_KEY.to_string(), WEB_SERVICE_KEY.to_string()]
+        vec![
+            SESSION_SERVICE_KEY.to_string(),
+            WEB_SERVICE_KEY.to_string(),
+            SKILLS_SERVICE_KEY.to_string(),
+        ]
     }
 
     fn provision(&self) -> Vec<String> {
@@ -545,6 +551,12 @@ impl Plugin for CompositeToolsPlugin {
             }
             delegates.push(DelegateEntry {
                 service: ToolsContractService::adapter(Arc::new(WebToolsDelegate::new(
+                    ctx.clone(),
+                ))),
+                required: false,
+            });
+            delegates.push(DelegateEntry {
+                service: ToolsContractService::adapter(Arc::new(SkillsToolsDelegate::new(
                     ctx.clone(),
                 ))),
                 required: false,

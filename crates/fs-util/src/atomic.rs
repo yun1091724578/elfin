@@ -180,6 +180,15 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Outcome returned by the streaming writer passed to [`atomic_write_stream_with_cancel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicStreamOutcome {
+    /// Flush, apply optional mtime/fsync, and atomically rename the temp file over `target`.
+    Commit,
+    /// Cleanly discard the staged temp file without touching `target`.
+    Skip,
+}
+
 /// Atomically write `bytes` to `target` via a unique private (`0o600` on Unix) sibling temp
 /// file (`.tmp.<pid>.<seq>`), optional `set_modified` and `sync_all`, and [`atomic_rename`].
 ///
@@ -199,6 +208,23 @@ pub fn atomic_write_with_cancel(
     atomic_write_internal(target, bytes, opts, false, is_cancelled)
 }
 
+/// Streaming cooperative-cancellation atomic file replacement.
+///
+/// Streams content directly into a private sibling temp file (`0o600` on Unix) without requiring a
+/// full-file `Vec<u8>` buffer in memory. Returning [`AtomicStreamOutcome::Skip`] or any `Err`
+/// removes the temp file cleanly without modifying `target`.
+pub fn atomic_write_stream_with_cancel<F>(
+    target: &Path,
+    opts: AtomicWriteOptions,
+    is_cancelled: impl FnMut() -> bool,
+    write_fn: F,
+) -> io::Result<AtomicStreamOutcome>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<AtomicStreamOutcome>,
+{
+    atomic_write_stream_internal(target, opts, false, is_cancelled, write_fn)
+}
+
 /// Variant of [`atomic_write_bytes`] that copies permissions from an existing `target` file
 /// onto the staged file before atomic replacement (intended for workspace source files where
 /// existing mode bits like `0o644`/`0o755` must be preserved).
@@ -215,8 +241,31 @@ fn atomic_write_internal(
     bytes: &[u8],
     opts: AtomicWriteOptions,
     preserve_existing_permissions: bool,
-    mut is_cancelled: impl FnMut() -> bool,
+    is_cancelled: impl FnMut() -> bool,
 ) -> io::Result<()> {
+    let _ = atomic_write_stream_internal(
+        target,
+        opts,
+        preserve_existing_permissions,
+        is_cancelled,
+        |stage| {
+            stage.write_all(bytes)?;
+            Ok(AtomicStreamOutcome::Commit)
+        },
+    )?;
+    Ok(())
+}
+
+fn atomic_write_stream_internal<F>(
+    target: &Path,
+    opts: AtomicWriteOptions,
+    preserve_existing_permissions: bool,
+    mut is_cancelled: impl FnMut() -> bool,
+    write_fn: F,
+) -> io::Result<AtomicStreamOutcome>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<AtomicStreamOutcome>,
+{
     if is_cancelled() {
         return Err(io::Error::new(
             ErrorKind::Interrupted,
@@ -227,21 +276,31 @@ fn atomic_write_internal(
     let parent_dir = ensure_parent_dir(target)?;
     let (tmp_path, mut stage) = create_private_temp_file(parent_dir, ".tmp")?;
 
-    let write_res = (|| -> io::Result<()> {
-        stage.write_all(bytes)?;
+    let write_res = (|| -> io::Result<AtomicStreamOutcome> {
+        let outcome = write_fn(&mut stage)?;
+        if outcome == AtomicStreamOutcome::Skip {
+            return Ok(AtomicStreamOutcome::Skip);
+        }
         if let Some(mtime) = opts.preserve_mtime {
             stage.set_modified(mtime)?;
         }
         if opts.fsync {
             stage.sync_all()?;
         }
-        Ok(())
+        Ok(AtomicStreamOutcome::Commit)
     })();
     drop(stage);
 
-    if let Err(err) = write_res {
-        remove_temp_best_effort(&tmp_path);
-        return Err(err);
+    match write_res {
+        Err(err) => {
+            remove_temp_best_effort(&tmp_path);
+            return Err(err);
+        }
+        Ok(AtomicStreamOutcome::Skip) => {
+            remove_temp_best_effort(&tmp_path);
+            return Ok(AtomicStreamOutcome::Skip);
+        }
+        Ok(AtomicStreamOutcome::Commit) => {}
     }
 
     if preserve_existing_permissions {
@@ -269,7 +328,7 @@ fn atomic_write_internal(
     if opts.fsync {
         let _ = sync_parent_dir(target);
     }
-    Ok(())
+    Ok(AtomicStreamOutcome::Commit)
 }
 
 fn remove_temp_best_effort(tmp_path: &Path) {

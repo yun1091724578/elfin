@@ -12,14 +12,10 @@ pub const DEFAULT_MAX_SUMMARY_TOKENS: u32 = 2048;
 pub const REASONING_MIN_SUMMARY_TOKENS: u32 = 8_192;
 pub const MAX_OVERFLOW_RETRIES_HARD_CAP: u32 = 8;
 
-pub(crate) const TRIGGER_WINDOW_PERCENT: usize = 80;
-pub(crate) const SAFETY_MARGIN_PERCENT: usize = 5;
-pub(crate) const SAFETY_MARGIN_MIN_TOKENS: usize = 5_000;
-pub(crate) const SATISFIED_TRIGGER_PERCENT: usize = 75;
 pub(crate) const RETAIN_USABLE_PERCENT: usize = 15;
 pub(crate) const CUSTOM_RETAIN_MIN_HARD_TOKENS: usize = 16_000;
 pub(crate) const DEFAULT_MAX_RETAIN_TOKENS: usize = 64_000;
-pub(crate) const DEFAULT_RESERVED_OUTPUT_TOKENS: usize = 8_192;
+pub(crate) const SATISFIED_TRIGGER_PERCENT: usize = 75;
 
 /// Configuration knobs for [`crate::DefaultContextPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +36,9 @@ pub struct ContextPolicyConfig {
     pub folded_result_min_bytes: usize,
     /// Maximum automatic compaction retry attempts on `ProviderErrorKind::ContextLengthExceeded`.
     pub max_overflow_retries: u32,
+    /// Preserve active skill L2 payloads within bounded Stage 1/Stage 2 compaction budgets.
+    #[serde(default = "default_true")]
+    pub preserve_active_skills: bool,
 }
 
 impl Default for ContextPolicyConfig {
@@ -51,6 +50,7 @@ impl Default for ContextPolicyConfig {
             keep_recent_messages: DEFAULT_KEEP_RECENT_MESSAGES,
             folded_result_min_bytes: DEFAULT_FOLDED_RESULT_MIN_BYTES,
             max_overflow_retries: DEFAULT_MAX_OVERFLOW_RETRIES,
+            preserve_active_skills: true,
         }
     }
 }
@@ -81,6 +81,8 @@ pub struct ContextPluginConfig {
     pub max_summary_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_prompt: Option<String>,
+    #[serde(default = "default_true")]
+    pub preserve_active_skills: bool,
 }
 
 impl Default for ContextPluginConfig {
@@ -97,6 +99,7 @@ impl Default for ContextPluginConfig {
             summary_model_alias: None,
             max_summary_tokens: Some(DEFAULT_MAX_SUMMARY_TOKENS),
             summary_prompt: None,
+            preserve_active_skills: policy.preserve_active_skills,
         }
     }
 }
@@ -110,6 +113,7 @@ impl ContextPluginConfig {
             keep_recent_messages: self.keep_recent_messages,
             folded_result_min_bytes: self.folded_result_min_bytes,
             max_overflow_retries: self.max_overflow_retries,
+            preserve_active_skills: self.preserve_active_skills,
         }
     }
 }
@@ -161,13 +165,20 @@ pub fn validate_config(cfg: &ContextPluginConfig) -> Result<(), Vec<String>> {
 /// when model-free pruning is sufficient, and how many recent tokens remain verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectiveBudgets {
-    /// Threshold above which compaction starts. Below this line, history stays 100% append-only
-    /// so provider KV prompt caches are never broken prematurely.
+    /// Threshold above which mid-turn compaction starts. Below this line (and without a booked
+    /// turn-boundary pass), history stays 100% append-only so provider KV prompt caches are never
+    /// broken prematurely.
     pub(crate) trigger_tokens: usize,
-    /// Post-prune satisfaction target: when Stage 1 model-free pruning brings context at or below
-    /// `satisfied_tokens`, stop without calling the LLM summarizer (freeing >= 25% headroom so
-    /// subsequent turns stay cache-warm).
+    /// Turn-boundary high-water mark (`7/8 * trigger` in iCode `budgets.py`): a user turn ending
+    /// above this line books a boundary compaction pass for the start of the next user turn.
+    pub(crate) force_tokens: usize,
+    /// Post-prune satisfaction target (`6/8 * trigger` in iCode `budgets.py`): when Stage 1
+    /// model-free pruning brings context at or below `satisfied_tokens`, stop without calling the
+    /// LLM summarizer (and re-arm future turn-boundary bookings).
     pub(crate) satisfied_tokens: usize,
+    /// Post-compaction stop goal (`5/8 * trigger` in iCode `budgets.py`) once a compaction pass
+    /// starts, freeing generous headroom before the next prefix rewrite.
+    pub(crate) target_tokens: usize,
     /// Hard compaction escalation threshold (equals `trigger_tokens` for the default single-gate
     /// policy; preserves caller-configured separation when explicit overrides are supplied).
     pub(crate) hard_tokens: usize,
@@ -180,41 +191,31 @@ pub(crate) struct EffectiveBudgets {
     pub(crate) min_fold_bytes: usize,
 }
 
-/// Resolve model-derived [`EffectiveBudgets`] from `(context_window, max_output_tokens)`.
-///
-/// - Under the built-in default thresholds, uses a single unified pressure gate scaled purely
-///   from the active model's window and real output reservation (`min(80% * window,
-///   window - output_reserve - safety_margin)`) with **no static token cap**, keeping 128K–1M
-///   sessions strictly append-only until real window pressure arrives.
-/// - Under explicit caller threshold overrides (`soft_prune_tokens` / `hard_compact_tokens`),
-///   honors the caller's values while still clamping safely below the model's pressure limit.
+/// Resolve model-derived [`EffectiveBudgets`] from `(context_window, max_output_tokens)` using
+/// the Tier-0 iCode 4-line ladder (`5/8 target`, `6/8 satisfied`, `7/8 force`, `8/8 trigger`).
 pub(crate) fn effective_budgets(
     cfg: &ContextPolicyConfig,
     model_context_window: Option<u32>,
     model_max_output_tokens: Option<u32>,
 ) -> EffectiveBudgets {
     let Some(win) = model_context_window.filter(|&w| w > 0) else {
+        let force = ((7 * cfg.hard_compact_tokens + 4) / 8)
+            .min(cfg.hard_compact_tokens.saturating_sub(1))
+            .max(1);
+        let target = ((5 * cfg.soft_prune_tokens + 4) / 8).max(1);
         return EffectiveBudgets {
             trigger_tokens: cfg.soft_prune_tokens,
+            force_tokens: force,
             satisfied_tokens: cfg.hard_compact_tokens,
+            target_tokens: target,
             hard_tokens: cfg.hard_compact_tokens,
             retain_tokens: 0,
             min_fold_bytes: cfg.folded_result_min_bytes,
         };
     };
-    let win_usize = win as usize;
-    let reserved_out = model_max_output_tokens
-        .filter(|&m| m > 0)
-        .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, |m| m as usize)
-        .min(win_usize / 4);
-    let usable = win_usize.saturating_sub(reserved_out).max(1);
-    let safety_margin = ((win_usize * SAFETY_MARGIN_PERCENT).div_ceil(100))
-        .max(SAFETY_MARGIN_MIN_TOKENS)
-        .min(usable / 4);
-    let window_trigger = ((win_usize * TRIGGER_WINDOW_PERCENT) / 100).max(1);
-    let headroom_trigger = usable.saturating_sub(safety_margin).max(1);
-    let auto_trigger = window_trigger.min(headroom_trigger).max(1).min(win_usize);
-    let auto_retain = ((usable * RETAIN_USABLE_PERCENT) / 100)
+    let lines = elfin_ir::derive_model_compaction_lines(win, model_max_output_tokens);
+    let auto_trigger = lines.trigger_tokens;
+    let auto_retain = ((lines.usable_tokens * RETAIN_USABLE_PERCENT) / 100)
         .min(DEFAULT_MAX_RETAIN_TOKENS)
         .min(auto_trigger / 3)
         .max(1);
@@ -228,11 +229,12 @@ pub(crate) fn effective_budgets(
     let using_default_thresholds = cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS
         && cfg.hard_compact_tokens == DEFAULT_HARD_COMPACT_TOKENS;
     if using_default_thresholds {
-        let satisfied_tokens = ((auto_trigger * SATISFIED_TRIGGER_PERCENT) / 100).max(1);
         return EffectiveBudgets {
-            trigger_tokens: auto_trigger,
-            satisfied_tokens,
-            hard_tokens: auto_trigger,
+            trigger_tokens: lines.trigger_tokens,
+            force_tokens: lines.force_tokens,
+            satisfied_tokens: lines.satisfied_tokens,
+            target_tokens: lines.target_tokens,
+            hard_tokens: lines.trigger_tokens,
             retain_tokens: auto_retain,
             min_fold_bytes: auto_min_fold_bytes,
         };
@@ -255,6 +257,10 @@ pub(crate) fn effective_budgets(
     } else {
         ((trigger_tokens * SATISFIED_TRIGGER_PERCENT) / 100).max(1)
     };
+    let force_tokens = ((7 * hard_tokens + 4) / 8)
+        .min(hard_tokens.saturating_sub(1))
+        .max(1);
+    let target_tokens = ((5 * trigger_tokens + 4) / 8).min(satisfied_tokens).max(1);
     let retain_tokens = if hard_tokens < CUSTOM_RETAIN_MIN_HARD_TOKENS {
         0
     } else {
@@ -264,7 +270,9 @@ pub(crate) fn effective_budgets(
     };
     EffectiveBudgets {
         trigger_tokens,
+        force_tokens,
         satisfied_tokens,
+        target_tokens,
         hard_tokens,
         retain_tokens,
         min_fold_bytes: auto_min_fold_bytes,

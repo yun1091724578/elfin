@@ -17,6 +17,7 @@ use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{
     exec_proc_kill, exec_proc_poll, exec_proc_start, proc_kill_spec, proc_poll_spec,
     proc_start_spec, sandbox_seam::ShellExecutionBoundary, shell_spec, BackgroundProcessRegistry,
+    ShellRunContext,
 };
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use corin::core::sync::{Mutex, RwLock};
@@ -186,6 +187,7 @@ impl ToolHandler for LedgerBlockingBuiltin {
 
 /// Async streaming `shell` built-in.
 struct ShellBuiltin {
+    bg_procs: Arc<BackgroundProcessRegistry>,
     shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
     workspace_is_git_root: bool,
 }
@@ -205,22 +207,26 @@ impl ToolHandler for ShellBuiltin {
         args: Value,
         cancel: CancelToken,
     ) -> BoxFuture<ToolExecOutcome> {
+        let bg_procs = Arc::clone(&self.bg_procs);
         let shell_sandbox = if ctx.one_shot_unconfined {
             None
         } else {
             self.shell_sandbox.read().clone()
         };
         Box::pin(async move {
-            crate::verification::execute(
-                &ctx.sandbox,
-                &ctx.config,
-                shell_sandbox.as_ref(),
-                args,
-                ctx.timeout_ms,
-                &cancel,
-                ctx.sink(),
-            )
-            .await
+            let owner = ctx.resource_owner();
+            // Never allow a one-shot unconfined escalation to outlive its single authorized tool
+            // call by auto-promoting into a persistent background `proc_N` process.
+            let bg_procs = (!ctx.one_shot_unconfined).then_some(&bg_procs);
+            let run_ctx = ShellRunContext {
+                sandbox: &ctx.sandbox,
+                cfg: &ctx.config,
+                shell_sandbox: shell_sandbox.as_ref(),
+                bg_procs,
+                session_id: owner.as_deref(),
+                cancel: &cancel,
+            };
+            crate::verification::execute(run_ctx, args, ctx.timeout_ms, ctx.sink()).await
         })
     }
 }
@@ -243,7 +249,7 @@ impl ToolHandler for BgProcBuiltin {
     fn spec(&self, cfg: &ToolsPluginConfig) -> ToolSpec {
         match self.kind {
             BgProcKind::Start => proc_start_spec(cfg),
-            BgProcKind::Poll => proc_poll_spec(),
+            BgProcKind::Poll => proc_poll_spec(cfg),
             BgProcKind::Kill => proc_kill_spec(),
         }
     }
@@ -417,6 +423,7 @@ pub(crate) fn register_all_builtins(
     registry.register_builtin(
         cfg,
         Arc::new(ShellBuiltin {
+            bg_procs: Arc::clone(bg_procs),
             shell_sandbox: Arc::clone(shell_sandbox),
             workspace_is_git_root,
         }),

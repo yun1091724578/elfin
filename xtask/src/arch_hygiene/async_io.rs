@@ -1,8 +1,9 @@
-use super::{
-    AsyncBlockingAllowEntry, OversizedTestExemption, ParsedCrateSources, BLOCKING_OFFLOAD_CALLEES,
-    MAX_SRC_FILE_LINES, MAX_TEST_FILE_LINES, OVERSIZED_SRC_EXEMPTIONS, OVERSIZED_TEST_EXEMPTIONS,
+use super::model::ParsedCrateSources;
+use crate::ast_util::{collect_rs_files, has_cfg_test, ident_name, rel_posix};
+use crate::rules::{
+    AsyncBlockingAllowEntry, OversizedTestExemption, BLOCKING_OFFLOAD_CALLEES, MAX_SRC_FILE_LINES,
+    MAX_TEST_FILE_LINES, OVERSIZED_SRC_EXEMPTIONS, OVERSIZED_TEST_EXEMPTIONS,
 };
-use crate::arch::{collect_rs_files, has_cfg_test, ident_name, rel_posix};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
@@ -20,7 +21,7 @@ struct AsyncBlockingHit {
 #[derive(Default)]
 struct BlockingImportAliases {
     fs_module_aliases: BTreeSet<String>,
-    fs_fn_aliases: BTreeSet<String>,
+    fs_fn_aliases: BTreeMap<String, String>,
     file_type_aliases: BTreeSet<String>,
     open_options_aliases: BTreeSet<String>,
     thread_module_aliases: BTreeSet<String>,
@@ -63,6 +64,10 @@ impl BlockingImportAliases {
             (["std"], "fs") => {
                 self.fs_module_aliases.insert(alias.to_string());
             }
+            (["std", "fs"], "self") => {
+                let effective = if alias == "self" { "fs" } else { alias };
+                self.fs_module_aliases.insert(effective.to_string());
+            }
             (["std", "fs"], "File") => {
                 self.file_type_aliases.insert(alias.to_string());
             }
@@ -75,10 +80,15 @@ impl BlockingImportAliases {
                 | "remove_file" | "remove_dir" | "remove_dir_all" | "rename" | "copy"
                 | "canonicalize" | "metadata" | "symlink_metadata" | "hard_link",
             ) => {
-                self.fs_fn_aliases.insert(alias.to_string());
+                self.fs_fn_aliases
+                    .insert(alias.to_string(), orig.to_string());
             }
             (["std"], "thread") => {
                 self.thread_module_aliases.insert(alias.to_string());
+            }
+            (["std", "thread"], "self") => {
+                let effective = if alias == "self" { "thread" } else { alias };
+                self.thread_module_aliases.insert(effective.to_string());
             }
             (["std", "thread"], "sleep") => {
                 self.thread_sleep_aliases.insert(alias.to_string());
@@ -107,7 +117,10 @@ impl BlockingImportAliases {
             [ty, "new"] if self.open_options_aliases.contains(*ty) => {
                 Some("std::fs::OpenOptions::new".to_string())
             }
-            [func] if self.fs_fn_aliases.contains(*func) => Some(format!("std::fs::{func}")),
+            [func] if self.fs_fn_aliases.contains_key(*func) => self
+                .fs_fn_aliases
+                .get(*func)
+                .map(|orig| format!("std::fs::{orig}")),
             [m, "sleep"] if self.thread_module_aliases.contains(*m) => {
                 Some("std::thread::sleep".to_string())
             }
@@ -563,6 +576,98 @@ pub(crate) fn check_src_file_size_cap_with(
 
 pub(crate) fn check_src_file_size_cap(repo_root: &Path) -> Vec<String> {
     check_src_file_size_cap_with(repo_root, MAX_SRC_FILE_LINES, OVERSIZED_SRC_EXEMPTIONS)
+}
+
+// ============================================================================
+// 3b. Streaming Persistent-Log I/O AST Guard (No Whole-File Materialization)
+// ============================================================================
+
+fn is_streaming_log_guarded_path(rel_posix: &str) -> bool {
+    rel_posix.starts_with("crates/session/src/jsonl/")
+        || rel_posix == "crates/cli/src/editor/state.rs"
+}
+
+fn is_whole_file_read_kind(kind: &str) -> bool {
+    matches!(kind, "std::fs::read" | "std::fs::read_to_string")
+}
+
+struct StreamingLogIoVisitor<'a> {
+    file_label: &'a str,
+    aliases: BlockingImportAliases,
+    violations: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for StreamingLogIoVisitor<'_> {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let is_test = match node {
+            syn::Item::Fn(i) => has_cfg_test(&i.attrs),
+            syn::Item::Mod(i) => has_cfg_test(&i.attrs),
+            syn::Item::Impl(i) => has_cfg_test(&i.attrs),
+            syn::Item::Struct(i) => has_cfg_test(&i.attrs),
+            syn::Item::Enum(i) => has_cfg_test(&i.attrs),
+            syn::Item::Use(i) => {
+                if !has_cfg_test(&i.attrs) {
+                    self.aliases.collect_use_tree(&i.tree);
+                }
+                return;
+            }
+            _ => false,
+        };
+        if is_test {
+            return;
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = node.func.as_ref() {
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|s| ident_name(&s.ident))
+                .collect();
+            if let Some(kind) = self.aliases.classify_path(&segs) {
+                if is_whole_file_read_kind(&kind) {
+                    self.violations.push(format!(
+                        "{}: 持久化日志/历史读取禁止整文件 `{kind}`（防止大文件双份内存峰值）。Fix: 改用 `BufReader` 逐行/分块流式读取",
+                        self.file_label
+                    ));
+                }
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+/// Forbid whole-file `std::fs::read` / `std::fs::read_to_string` in append-only session JSONL
+/// storage and user-growing CLI history loaders so peak memory scales with active working set
+/// rather than duplicating entire multi-megabyte log files in RAM.
+pub(crate) fn check_streaming_log_io_hygiene(parsed: &[ParsedCrateSources]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for bundle in parsed {
+        for file in &bundle.files {
+            if !is_streaming_log_guarded_path(&file.rel_posix) {
+                continue;
+            }
+            let aliases = precollect_top_level_blocking_aliases(&file.ast);
+            let mut visitor = StreamingLogIoVisitor {
+                file_label: &file.rel_posix,
+                aliases,
+                violations: Vec::new(),
+            };
+            visitor.visit_file(&file.ast);
+            violations.extend(visitor.violations);
+        }
+    }
+    violations
 }
 
 // ============================================================================

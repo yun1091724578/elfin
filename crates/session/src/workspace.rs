@@ -31,9 +31,11 @@ pub fn workspace_directory(
 /// The caller appends through session@1 with expected_version=0.
 pub fn legacy_text(base: &str, id: &str) -> SessionStoreResult<SessionAppend> {
     let cfg = SessionPluginConfig::new(base).with_create_dir_if_missing(false);
-    let old = JsonlSessionStore::open(&cfg)?.load(id)?.ok_or_else(|| {
-        SessionStoreError::BadRequest(format!("legacy session {id} does not exist"))
-    })?;
+    let old = JsonlSessionStore::open(&cfg)?
+        .load_full(id)?
+        .ok_or_else(|| {
+            SessionStoreError::BadRequest(format!("legacy session {id} does not exist"))
+        })?;
     let mut messages = Vec::new();
     for item in old.messages {
         match item {

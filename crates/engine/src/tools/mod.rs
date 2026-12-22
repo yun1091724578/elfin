@@ -1,14 +1,21 @@
 mod barrier;
 mod catalog;
+mod dispatch;
 mod output;
 pub(crate) mod timing;
 use timing::ShellStage;
 
 pub(crate) use barrier::{partition_barrier_segments, BarrierSegment, PendingCall};
 pub(crate) use catalog::FrozenToolCatalog;
+#[cfg(test)]
+use dispatch::{decode_tool_stream_item, DecodedToolItem};
+use dispatch::{invoke_tools_service, request_sandbox_escalation_token, ToolRpcInvokeParams};
+pub(crate) use dispatch::{make_not_started_result, make_outcome_unknown_result, ToolDeltaTx};
+pub use dispatch::{TOOLS_SERVICE_KEY, TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX};
+#[cfg(test)]
+use output::StreamingDeltaRedactor;
 pub(crate) use output::{
     after_tool, enforce_turn_tool_output_budget, finalize_tool_output, sanitize_tool_output,
-    StreamingDeltaRedactor,
 };
 #[cfg(test)]
 pub(crate) use output::{
@@ -23,16 +30,13 @@ use corin::core::{CallOptions, CancelToken, Ctx};
 use elfin_contracts::{PermissionContractClient, ToolsContractClient};
 use elfin_ir::{
     PermissionCheckRequest, PermissionDecision, ToolDefinition, ToolExecutionOutput,
-    ToolExecutionRequest, ToolOutputStreamKind, ToolResultMessage, ToolStreamFrame, UserContent,
-    PERMISSION_SERVICE_KEY,
+    ToolResultMessage, UserContent, PERMISSION_SERVICE_KEY,
 };
-use serde_json::Value;
+#[cfg(test)]
+use elfin_ir::{ToolOutputStreamKind, ToolStreamFrame};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-pub const TOOLS_SERVICE_KEY: &str = "tools@1";
-pub const TOOL_NOT_STARTED_PREFIX: &str = "[TOOL_NOT_STARTED]";
-pub const TOOL_OUTCOME_UNKNOWN_PREFIX: &str = "[TOOL_OUTCOME_UNKNOWN]";
 pub const TOOL_ARGS_REWRITTEN_NOTICE: &str = "[policy: tool arguments rewritten before execution]";
 
 /// Dedicated grace window for `ToolPolicy::after_tool` (e.g. spill-to-disk / redaction) so a tool
@@ -102,12 +106,13 @@ pub(crate) fn before_tool(
     call: &PendingCall,
     catalog: &FrozenToolCatalog,
 ) -> Option<ToolExecutionOutput> {
-    let err = if let Some(parse_err) = &call.parse_error {
-        format!(
+    if let Some(parse_err) = &call.parse_error {
+        return Some(ToolExecutionOutput::invalid_args_text(format!(
             "invalid JSON arguments for tool `{}`: {parse_err}",
             call.name
-        )
-    } else if !catalog.service_available {
+        )));
+    }
+    let err = if !catalog.service_available {
         format!(
             "cannot execute tool `{}`: tools@1 service is not available",
             call.name
@@ -137,15 +142,8 @@ pub(crate) struct ToolInvocationMeta {
     pub(crate) consecutive_identical_calls: u32,
 }
 
-/// Dispatch a single validated tool call through [`ToolPolicy`] (`before_tool` / `after_tool`)
-/// and `tools@1::execute`, propagating cooperative cancellation (both run-level cancellation and
-/// per-tool timeout via `CallOptions::with_cancel` and Drop-to-Cancel) to T1 `CallContext::cancel()`
-/// and T2 `OP_CANCEL`, and enforcing kernel output/image truncation safety floors.
-pub(crate) type ToolDeltaTx =
-    tokio::sync::mpsc::Sender<(String, String, ToolOutputStreamKind, String)>;
-
 pub(crate) struct ToolExecEnv<'a> {
-    pub scope: &'a elfin_ir::ToolExecutionScope,
+    pub scope: &'a std::sync::Arc<elfin_ir::ToolExecutionScope>,
     pub ctx: &'a Ctx,
     pub catalog: &'a FrozenToolCatalog,
     pub tool_policy: &'a dyn ToolPolicy,
@@ -180,6 +178,10 @@ pub(crate) struct ExecutedToolResult {
     pub message: ToolResultMessage,
     pub metadata: Option<serde_json::Value>,
     pub dispatched: bool,
+    /// `true` strictly when this error result came from token cancellation (e.g. run cancel or
+    /// `steer_interruptible` soft wakeup), distinguishing cooperative cancellation from real
+    /// completed business errors such as `disk_cap_exceeded` or `not found`.
+    pub cancelled: bool,
     pub duration_ms: u64,
     pub hook_records: Vec<elfin_ir::HookExecutionRecord>,
 }
@@ -190,6 +192,7 @@ impl ExecutedToolResult {
             message,
             metadata: None,
             dispatched: false,
+            cancelled: false,
             duration_ms: 0,
             hook_records: Vec::new(),
         }
@@ -203,6 +206,22 @@ impl ExecutedToolResult {
             message,
             metadata: None,
             dispatched: true,
+            cancelled: false,
+            duration_ms,
+            hook_records: Vec::new(),
+        }
+    }
+
+    pub(crate) fn cancelled_outcome(
+        message: ToolResultMessage,
+        dispatched: bool,
+        duration_ms: u64,
+    ) -> Self {
+        Self {
+            message,
+            metadata: None,
+            dispatched,
+            cancelled: true,
             duration_ms,
             hook_records: Vec::new(),
         }
@@ -227,6 +246,18 @@ fn not_started_err(call: &PendingCall, reason: &str, clock: &dyn Clock) -> Box<E
     Box::new(ExecutedToolResult::not_dispatched(make_not_started_result(
         call, reason, clock,
     )))
+}
+
+fn cancelled_not_started_err(
+    call: &PendingCall,
+    reason: &str,
+    clock: &dyn Clock,
+) -> Box<ExecutedToolResult> {
+    Box::new(ExecutedToolResult::cancelled_outcome(
+        make_not_started_result(call, reason, clock),
+        false,
+        0,
+    ))
 }
 
 fn deny_before_execution(
@@ -316,7 +347,7 @@ async fn authorize_tool_call(
                 "tool `{}` approval/policy cancelled before execution: {err}",
                 call.name
             );
-            return Err(not_started_err(call, &msg, env.clock));
+            return Err(cancelled_not_started_err(call, &msg, env.clock));
         }
         Err(err) => {
             return Err(deny_before_execution(
@@ -391,7 +422,7 @@ async fn authorize_tool_call(
                 return Err(err);
             }
             Err(crate::policy::hooks::HookCallError::Cancelled(msg)) => {
-                let mut err = not_started_err(
+                let mut err = cancelled_not_started_err(
                     call,
                     &format!(
                         "tool `{}` PreToolUse hook cancelled before execution: {msg}",
@@ -496,7 +527,7 @@ async fn authorize_tool_call(
                         "tool `{}` permission check cancelled before execution: {}",
                         call.name, payload.error
                     );
-                    return Err(not_started_err(call, &msg, env.clock));
+                    return Err(cancelled_not_started_err(call, &msg, env.clock));
                 }
                 let mut denied = deny_before_execution(
                     env,
@@ -549,21 +580,25 @@ pub(crate) async fn execute_single_tool_with_deltas(
     };
 
     let exec_started = tokio::time::Instant::now();
-    let mut output = match invoke_tools_service(
-        invoke_ctx,
+    let mut output = match invoke_tools_service(ToolRpcInvokeParams {
+        ctx: invoke_ctx,
+        scope: env.scope,
         call,
-        &auth.tool_ctx,
-        auth.deadline,
-        &auth.tool_cancel,
-        env,
-        delta_tx.clone(),
-    )
+        tool_ctx: &auth.tool_ctx,
+        deadline: auth.deadline,
+        tool_cancel: &auth.tool_cancel,
+        clock: env.clock,
+        delta_tx: delta_tx.clone(),
+    })
     .await
     {
         Ok(out) => out,
-        Err((terminal_result, dispatched)) => {
+        Err(boxed) => {
+            let (terminal_result, dispatched, cancelled) = *boxed;
             let duration_ms = exec_started.elapsed().as_millis() as u64;
-            return if dispatched {
+            return if cancelled {
+                ExecutedToolResult::cancelled_outcome(terminal_result, dispatched, duration_ms)
+            } else if dispatched {
                 ExecutedToolResult::dispatched_without_metadata(terminal_result, duration_ms)
             } else {
                 ExecutedToolResult::not_dispatched(terminal_result)
@@ -580,9 +615,15 @@ pub(crate) async fn execute_single_tool_with_deltas(
             && env.ctx.get(PERMISSION_SERVICE_KEY).is_some()
             && env.ctx.get(elfin_ir::APPROVAL_SERVICE_KEY).is_some()
         {
-            if let Some(retry_token) =
-                request_sandbox_escalation_token(env, &auth.tool_ctx, &auth.tool_cancel, block_info)
-                    .await
+            if let Some(retry_token) = request_sandbox_escalation_token(
+                env.ctx,
+                env.wall_deadline,
+                env.run_cancel,
+                &auth.tool_ctx,
+                &auth.tool_cancel,
+                block_info,
+            )
+            .await
             {
                 let retry_scoped_ctx;
                 let retry_ctx = match retry_token {
@@ -597,21 +638,29 @@ pub(crate) async fn execute_single_tool_with_deltas(
                 };
                 let retry_deadline =
                     compute_clamped_deadline(env.effective_timeout, env.wall_deadline);
-                match invoke_tools_service(
-                    retry_ctx,
+                match invoke_tools_service(ToolRpcInvokeParams {
+                    ctx: retry_ctx,
+                    scope: env.scope,
                     call,
-                    &auth.tool_ctx,
-                    retry_deadline,
-                    &auth.tool_cancel,
-                    env,
+                    tool_ctx: &auth.tool_ctx,
+                    deadline: retry_deadline,
+                    tool_cancel: &auth.tool_cancel,
+                    clock: env.clock,
                     delta_tx,
-                )
+                })
                 .await
                 {
                     Ok(retry_out) => output = retry_out,
-                    Err((terminal_result, dispatched)) => {
+                    Err(boxed) => {
+                        let (terminal_result, dispatched, cancelled) = *boxed;
                         let duration_ms = exec_started.elapsed().as_millis() as u64;
-                        return if dispatched {
+                        return if cancelled {
+                            ExecutedToolResult::cancelled_outcome(
+                                terminal_result,
+                                dispatched,
+                                duration_ms,
+                            )
+                        } else if dispatched {
                             ExecutedToolResult::dispatched_without_metadata(
                                 terminal_result,
                                 duration_ms,
@@ -627,6 +676,17 @@ pub(crate) async fn execute_single_tool_with_deltas(
     let duration_ms = exec_started.elapsed().as_millis() as u64;
 
     let _post = ShellStage::start(&call.name, &auth.tool_ctx.run_id, &call.id, "post");
+    // Extract structured `SkillLoadReceipt` from governed `skills` tool metadata BEFORE generic
+    // `redact_json_strings` runs inside `sanitize_tool_output` so legitimate schema-validated
+    // skill identifiers matching vendor key prefixes (e.g. `sk-code-reviewer`, `npm_package_audit`,
+    // `hf_model_eval`) are never corrupted to `[REDACTED_KEY]`.
+    let trusted_skills_tool =
+        call.name == "skill" && auth.tool_ctx.annotations.source.as_deref() == Some("skills");
+    let pre_redaction_skill_receipt = if trusted_skills_tool && !output.is_error {
+        output.skill_load_receipt()
+    } else {
+        None
+    };
     // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
     // so spill-to-disk and all downstream observers receive already-sanitized outputs.
     sanitize_tool_output(
@@ -715,228 +775,18 @@ pub(crate) async fn execute_single_tool_with_deltas(
             }
         }
     }
+    let skill_receipt = if trusted_skills_tool && !output.is_error {
+        pre_redaction_skill_receipt
+            .or_else(|| output.skill_load_receipt())
+            .map(Box::new)
+    } else {
+        None
+    };
     let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
     let mut result = build_tool_result(call, output, env.clock, true, duration_ms);
+    result.message.skill = skill_receipt;
     result.hook_records = hook_records;
     result
-}
-
-/// Ask `permission@1::evaluate` (which enforces Hard Deny and delegates to `approval@1::decide`)
-/// whether a sandbox-blocked tool invocation may retry once after user-approved escalation.
-/// Returns `Some(decision_token)` when approved, or `None` when denied/timed out/cancelled.
-async fn request_sandbox_escalation_token(
-    env: &ToolExecEnv<'_>,
-    tool_ctx: &ToolCallContext,
-    tool_cancel: &CancelToken,
-    block_info: elfin_ir::SandboxBlockInfo,
-) -> Option<Option<String>> {
-    let esc_req = PermissionCheckRequest {
-        review_intent: None,
-        session_id: tool_ctx.session_id.clone(),
-        run_id: tool_ctx.run_id.clone(),
-        turn: tool_ctx.turn,
-        tool_call_id: tool_ctx.tool_call_id.clone(),
-        tool_name: tool_ctx.tool_name.clone(),
-        arguments: tool_ctx.arguments.clone(),
-        read_only: tool_ctx.read_only,
-        parallel_safe: tool_ctx.parallel_safe,
-        annotations: tool_ctx.annotations.clone(),
-        consecutive_identical_calls: tool_ctx.consecutive_identical_calls,
-        sandbox_escalation: Some(block_info),
-    };
-    let perm_client = PermissionContractClient::new(env.ctx)
-        .with_options(CallOptions::new().with_cancel(tool_cancel.clone()));
-    let fut = perm_client.evaluate(esc_req);
-    let res = match env.wall_deadline {
-        Some(dl) => tokio::time::timeout_at(dl, fut).await.ok()?,
-        None => fut.await,
-    };
-    match res {
-        Ok(PermissionDecision::Allow { decision_token, .. })
-        | Ok(PermissionDecision::AllowWithArgs { decision_token, .. }) => Some(decision_token),
-        Err(err)
-            if corin::core::to_error_payload(err.as_ref()).code
-                == elfin_contracts::APPROVAL_TURN_CANCELLED =>
-        {
-            env.run_cancel.cancel();
-            None
-        }
-        Ok(PermissionDecision::Deny { .. }) | Err(_) => None,
-    }
-}
-
-fn find_error_payload<'a>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a corin::core::ErrorPayload> {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(payload) = e.downcast_ref::<corin::core::ErrorPayload>() {
-            return Some(payload);
-        }
-        cur = e.source();
-    }
-    None
-}
-
-async fn invoke_tools_service(
-    ctx: &Ctx,
-    call: &PendingCall,
-    tool_ctx: &ToolCallContext,
-    deadline: Option<tokio::time::Instant>,
-    tool_cancel: &CancelToken,
-    env: &ToolExecEnv<'_>,
-    delta_tx: Option<ToolDeltaTx>,
-) -> std::result::Result<ToolExecutionOutput, (ToolResultMessage, bool)> {
-    let clock = env.clock;
-    let _service = ShellStage::start(&call.name, &tool_ctx.run_id, &call.id, "service");
-    let remaining = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
-    if remaining.is_some_and(|d| d.is_zero()) {
-        tool_cancel.cancel();
-        return Err((
-            make_not_started_result(
-                call,
-                &format!("tool `{}` deadline expired before dispatch", call.name),
-                clock,
-            ),
-            false,
-        ));
-    }
-    let timeout_ms = remaining.map(|d| {
-        u64::try_from(d.as_nanos().div_ceil(1_000_000))
-            .unwrap_or(u64::MAX)
-            .max(1)
-    });
-    let req = ToolExecutionRequest {
-        scope: Some(env.scope.clone()),
-        tool_call_id: call.id.clone(),
-        name: call.name.clone(),
-        arguments: tool_ctx.arguments.clone(),
-        timeout_ms,
-        session_id: Some(tool_ctx.session_id.clone()),
-        run_id: Some(tool_ctx.run_id.clone()),
-    };
-
-    let mut opts = CallOptions::new().with_cancel(tool_cancel.clone());
-    if let Some(rem) = remaining {
-        opts = opts.with_timeout(rem);
-    }
-
-    let has_execute_stream = ctx
-        .get(TOOLS_SERVICE_KEY)
-        .and_then(|d| d.adapter())
-        .is_some_and(|iface| iface.is_method_stream("execute_stream"));
-    // Built-in file mutations only produce a final result. A Corin stream
-    // closes on cancellation before the handler can report a completed commit.
-    // The unary RPC keeps the same authorization, cancellation and deadline,
-    // and lets the engine drain the result during the existing grace period.
-    let file_mutation = tool_ctx.annotations.source.as_deref() == Some("builtin")
-        && matches!(
-            call.name.as_str(),
-            "edit_file" | "write_file" | "delete_file" | "apply_patch"
-        );
-    if file_mutation || !has_execute_stream {
-        let client = ToolsContractClient::new(ctx).with_options(opts);
-        return match client.execute(req).await {
-            Ok(out) => Ok(out),
-            Err(err) => map_tools_rpc_error(call, err, clock),
-        };
-    }
-
-    let mut stream = match ToolsContractClient::new(ctx)
-        .with_options(opts)
-        .execute_stream(req)
-    {
-        Ok(s) => s,
-        Err(err) => {
-            return map_tools_rpc_error(call, err, clock);
-        }
-    };
-
-    let mut final_output: Option<ToolExecutionOutput> = None;
-    let mut stdout_redactor = StreamingDeltaRedactor::new(
-        &call.name,
-        Some(tool_ctx.read_only),
-        Some(&tool_ctx.annotations),
-    );
-    let mut stderr_redactor = StreamingDeltaRedactor::new(
-        &call.name,
-        Some(tool_ctx.read_only),
-        Some(&tool_ctx.annotations),
-    );
-    let stream_fut = async {
-        while let Some(item) = stream.next().await? {
-            match decode_tool_stream_item(item) {
-                Some(DecodedToolItem::Delta { stream, delta }) => {
-                    if let Some(tx) = delta_tx.as_ref() {
-                        let redactor = match stream {
-                            ToolOutputStreamKind::Stdout => &mut stdout_redactor,
-                            ToolOutputStreamKind::Stderr => &mut stderr_redactor,
-                        };
-                        if let Some(safe_delta) = redactor.push(&delta) {
-                            let _ = tx.try_send((
-                                call.id.clone(),
-                                call.name.clone(),
-                                stream,
-                                safe_delta,
-                            ));
-                        }
-                    }
-                }
-                Some(DecodedToolItem::Final(output)) => final_output = Some(output),
-                None => {
-                    return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
-                        "tools@1::execute returned invalid stream item",
-                    )));
-                }
-            }
-        }
-        if let Some(tx) = delta_tx.as_ref() {
-            for (kind, redactor) in [
-                (ToolOutputStreamKind::Stdout, &mut stdout_redactor),
-                (ToolOutputStreamKind::Stderr, &mut stderr_redactor),
-            ] {
-                if let Some(safe_delta) = redactor.flush() {
-                    let _ = tx.try_send((call.id.clone(), call.name.clone(), kind, safe_delta));
-                }
-            }
-        }
-        Ok(final_output)
-    };
-
-    match stream_fut.await {
-        Ok(Some(out)) => Ok(out),
-        Ok(None) => Ok(ToolExecutionOutput::err_text(
-            "tools@1::execute stream ended without a final output",
-        )),
-        Err(err) => map_tools_rpc_error(call, err, clock),
-    }
-}
-
-fn map_tools_rpc_error(
-    call: &PendingCall,
-    err: corin::core::Error,
-    clock: &dyn Clock,
-) -> std::result::Result<ToolExecutionOutput, (ToolResultMessage, bool)> {
-    if let Some(payload) = find_error_payload(err.as_ref()) {
-        let is_infra_cat = matches!(
-            payload.category.as_str(),
-            "transport" | "protocol" | "lifecycle" | "cancel" | "timeout"
-        );
-        if is_infra_cat && payload.certainty == "unknown" {
-            let msg = format!(
-                "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
-                call.name
-            );
-            return Err((make_error_result(call, msg, clock), true));
-        } else if is_infra_cat && payload.certainty == "not_executed" {
-            let msg = format!("tool `{}` did not execute ({err})", call.name);
-            return Err((make_not_started_result(call, &msg, clock), false));
-        }
-    }
-    Ok(ToolExecutionOutput::err_text(format!(
-        "tool `{}` failed: {err}",
-        call.name
-    )))
 }
 
 fn build_tool_result(
@@ -947,6 +797,7 @@ fn build_tool_result(
     duration_ms: u64,
 ) -> ExecutedToolResult {
     let check = output.check_observation();
+    let error_kind = output.error_kind();
     let mut message = ToolResultMessage::new(
         call.id.clone(),
         call.name.clone(),
@@ -956,75 +807,14 @@ fn build_tool_result(
     )
     .with_context_blocks(output.context_blocks);
     message.check = check;
+    message.error_kind = error_kind;
     ExecutedToolResult {
         message,
         metadata: output.metadata,
         dispatched,
+        cancelled: false,
         duration_ms,
         hook_records: Vec::new(),
-    }
-}
-
-pub(crate) fn make_not_started_result(
-    call: &PendingCall,
-    reason: &str,
-    clock: &dyn Clock,
-) -> ToolResultMessage {
-    make_error_result(
-        call,
-        format!("{TOOL_NOT_STARTED_PREFIX} skipped: {reason}"),
-        clock,
-    )
-}
-
-pub(crate) fn make_outcome_unknown_result(
-    call: &PendingCall,
-    elapsed: Duration,
-    reason: &str,
-    clock: &dyn Clock,
-) -> ToolResultMessage {
-    let ms = elapsed.as_millis();
-    let msg = format!(
-        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool aborted after {ms}ms ({reason}); side effects may have partially occurred — verify current state before retrying"
-    );
-    make_error_result(call, msg, clock)
-}
-
-fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> ToolResultMessage {
-    ToolResultMessage::new(
-        call.id.clone(),
-        call.name.clone(),
-        vec![UserContent::text(elfin_ir::redact_secrets_in_text(
-            &message,
-        ))],
-        true,
-        clock.now_ms(),
-    )
-}
-
-enum DecodedToolItem {
-    Delta {
-        stream: ToolOutputStreamKind,
-        delta: String,
-    },
-    Final(ToolExecutionOutput),
-}
-
-fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
-    if matches!(
-        item.get("kind").and_then(Value::as_str),
-        Some("delta" | "final")
-    ) {
-        match serde_json::from_value::<ToolStreamFrame>(item).ok()? {
-            ToolStreamFrame::Delta { stream, delta } => {
-                Some(DecodedToolItem::Delta { stream, delta })
-            }
-            ToolStreamFrame::Final { output } => Some(DecodedToolItem::Final(output)),
-        }
-    } else {
-        serde_json::from_value::<ToolExecutionOutput>(item)
-            .ok()
-            .map(DecodedToolItem::Final)
     }
 }
 

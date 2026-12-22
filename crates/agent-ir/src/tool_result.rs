@@ -5,6 +5,7 @@
 //! while allowing frontends (CLI/TUI, Web UI, IDE plugins, eval harnesses) to render rich diffs,
 //! search summaries, and command statuses without regex-parsing human prose.
 
+use crate::error::ToolErrorKind;
 use crate::sandbox_types::SandboxBlockInfo;
 use crate::types::{CheckObservation, Message, UserContent};
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,24 @@ impl ToolExecutionOutput {
         }
     }
 
+    pub fn skill_load_receipt(&self) -> Option<crate::skills::SkillLoadReceipt> {
+        match ToolResultDetails::from_metadata(self.metadata.as_ref())? {
+            ToolResultDetails::SkillLoaded {
+                skill_id,
+                name,
+                scope,
+                content_sha256,
+                ..
+            } => Some(crate::skills::SkillLoadReceipt {
+                skill_id,
+                name,
+                scope,
+                content_sha256,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn sandbox_blocked(&self) -> Option<SandboxBlockInfo> {
         let value = self.metadata.as_ref()?.get("sandbox_blocked")?;
         serde_json::from_value(value.clone()).ok()
@@ -157,6 +176,23 @@ impl ToolExecutionOutput {
 
     pub fn err_text(text: impl Into<String>) -> Self {
         Self::new(vec![UserContent::text(text)], true)
+    }
+
+    /// Construct a structured schema/argument validation failure output (`is_error = true`,
+    /// `metadata = {"kind": "invalid_arguments"}`).
+    pub fn invalid_args_text(text: impl Into<String>) -> Self {
+        Self::err_text(text).with_details(&ToolResultDetails::InvalidArguments)
+    }
+
+    /// Structured error classification carried inside `metadata`, if any.
+    pub fn error_kind(&self) -> Option<ToolErrorKind> {
+        if !self.is_error {
+            return None;
+        }
+        match ToolResultDetails::from_metadata(self.metadata.as_ref())? {
+            ToolResultDetails::InvalidArguments => Some(ToolErrorKind::InvalidArguments),
+            _ => None,
+        }
     }
 
     pub fn with_metadata(mut self, metadata: Value) -> Self {
@@ -253,6 +289,8 @@ pub enum ToolResultDetails {
     ContextRequired,
     /// The batch was rejected before any call was scheduled.
     BudgetRejected,
+    /// Tool arguments failed JSON parsing, duplicate-key checking, or schema/shape validation.
+    InvalidArguments,
     ReadFile {
         path: String,
         offset: usize,
@@ -360,10 +398,19 @@ pub enum ToolResultDetails {
         stdout_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stderr_bytes: Option<usize>,
+        /// True ONLY when unread output bytes remain buffered and can be read via another
+        /// `proc_poll` call (never true after a terminal `proc_kill` or one-shot bounded exit drain).
         #[serde(default, skip_serializing_if = "is_false")]
         has_more_output: bool,
+        /// True when the returned output payload was head+tail clipped to fit `max_output_bytes`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         disk_cap_exceeded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_signal: Option<TestOutputSignal>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        promoted_from_shell: bool,
     },
     ReadArtifact {
         artifact_id: String,
@@ -398,6 +445,30 @@ pub enum ToolResultDetails {
         cache_hit: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         redirect_to: Option<String>,
+    },
+    SkillLoaded {
+        skill_id: String,
+        name: String,
+        scope: crate::skills::SkillScope,
+        content_sha256: String,
+        body_bytes: usize,
+        #[serde(default)]
+        resource_count: usize,
+        #[serde(default)]
+        truncated: bool,
+    },
+    SkillResourceRead {
+        skill_id: String,
+        name: String,
+        relative_path: String,
+        bytes: usize,
+        #[serde(default)]
+        truncated: bool,
+    },
+    SkillSearch {
+        query: String,
+        hits: usize,
+        total_available: usize,
     },
 }
 

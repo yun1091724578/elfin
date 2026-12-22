@@ -10,7 +10,7 @@
 //!    rejected unless liveness-pinned in `ADVANCED_CORIN_API_ALLOWLIST`.
 
 use super::governance::{is_test_context_attrs, item_attrs};
-use super::ParsedCrateSources;
+use super::model::ParsedCrateSources;
 use std::collections::BTreeMap;
 use syn::visit::{self, Visit};
 

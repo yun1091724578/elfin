@@ -284,6 +284,7 @@ pub fn resolve_mcp_tool_annotations(
                 destructive: true,
                 idempotent: false,
                 open_world: true,
+                steer_interruptible: false,
                 source,
             },
         );
@@ -316,6 +317,7 @@ pub fn resolve_mcp_tool_annotations(
             destructive,
             idempotent,
             open_world,
+            steer_interruptible: false,
             source,
         },
     )

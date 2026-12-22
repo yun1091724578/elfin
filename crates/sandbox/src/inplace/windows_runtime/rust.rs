@@ -1,7 +1,17 @@
 //! Use an installed Rustup toolchain directly. Rustup's shims need a writable
 //! home and can try to install components. Neither belongs in the sandbox.
-use super::super::policy::paths_equal;
-use super::*;
+
+use super::staging::{
+    allowed, copy_bounded, fingerprint_files, plain, Snapshot, StagingEnv, MAX_RUNTIME_ENTRIES,
+};
+use crate::inplace::policy::{paths_equal, ToolchainDiscovery};
+use elfin_fs::user_home_dir;
+use elfin_ir::SensitivePathPolicy;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const PROGRAMS: &[&str] = &[
     "cargo.exe",
@@ -101,12 +111,16 @@ fn sysroot(name: &str) -> bool {
             .any(|suffix| hashed(name, &format!("{stem}-"), suffix))
 }
 
-fn stage_rust(rt: &Runtime<'_>) -> io::Result<Option<Snapshot>> {
-    let Some(home) = home("RUSTUP_HOME", ".rustup") else {
+fn stage_rust(rt: &StagingEnv<'_>) -> io::Result<Option<Snapshot>> {
+    let Some(rustup_home) = home("RUSTUP_HOME", ".rustup") else {
         return Ok(None);
     };
-    let default =
-        setting(&home.join("settings.toml"), "default_toolchain", rt.policy).unwrap_or_default();
+    let default = setting(
+        &rustup_home.join("settings.toml"),
+        "default_toolchain",
+        rt.policy,
+    )
+    .unwrap_or_default();
     let selected = std::env::var("RUSTUP_TOOLCHAIN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -121,7 +135,7 @@ fn stage_rust(rt: &Runtime<'_>) -> io::Result<Option<Snapshot>> {
     let Some((name, target)) = toolchain(&selected, &default) else {
         return Ok(None);
     };
-    let src = home.join("toolchains").join(name);
+    let src = rustup_home.join("toolchains").join(name);
     let Some(root) = ToolchainDiscovery::sanitize_extra_read_dirs(
         rt.workspace,
         std::slice::from_ref(&src),
@@ -170,7 +184,7 @@ fn stage_rust(rt: &Runtime<'_>) -> io::Result<Option<Snapshot>> {
     if let Some(shims) = user_home_dir().map(|h| h.join(".cargo/bin")) {
         dirs.push(shims);
     }
-    if let Some(cargo) = rust::home("CARGO_HOME", ".cargo").map(|d| d.join("bin")) {
+    if let Some(cargo) = home("CARGO_HOME", ".cargo").map(|d| d.join("bin")) {
         if !dirs.contains(&cargo) {
             dirs.push(cargo);
         }
@@ -213,14 +227,11 @@ fn stage_rust(rt: &Runtime<'_>) -> io::Result<Option<Snapshot>> {
 }
 
 pub(super) fn rust_aliases(
-    rt: &Runtime<'_>,
+    rt: &StagingEnv<'_>,
+    slot: &OnceLock<Option<Snapshot>>,
     env: &mut Vec<(OsString, OsString)>,
 ) -> Vec<(PathBuf, PathBuf)> {
-    let Some(snap) = rt
-        .snapshots
-        .rust
-        .get_or_init(|| stage_rust(rt).ok().flatten())
-    else {
+    let Some(snap) = slot.get_or_init(|| stage_rust(rt).ok().flatten()) else {
         return Vec::new();
     };
     // Do not expose the user's credentials, package cache or global build output.

@@ -1411,6 +1411,7 @@ async fn auto_mode_web_search_fast_paths_benign_queries_and_escalates_suspicious
         open_world: true,
         destructive: false,
         idempotent: true,
+        ..Default::default()
     };
     let make_req =
         |tool: &str, args: serde_json::Value, ann: ToolAnnotations| PermissionCheckRequest {

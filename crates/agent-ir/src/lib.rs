@@ -26,6 +26,7 @@ pub mod sandbox_types;
 pub mod sanitize;
 pub mod secret;
 pub mod session_summary;
+pub mod skills;
 pub mod tool_result;
 pub mod types;
 pub mod web;
@@ -38,11 +39,12 @@ pub use catalog::{
     ProviderPresetSpec,
 };
 pub use context::{
-    compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,
-    opaque_session_cache_key, sanitize_messages_for_recovery, CompactionDecision, CompactionStage,
+    compute_artifact_id, context_request_fingerprint, derive_model_compaction_lines,
+    messages_prefix_fingerprint, opaque_session_cache_key, sanitize_messages_for_recovery,
+    CheckpointOverlay, CompactionDecision, CompactionStage, CompactionThresholds,
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
     ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse, ContextWireProfile,
-    PromptCacheMissCause, UsageCheckpoint, CONTEXT_SERVICE_KEY,
+    ModelCompactionLines, PromptCacheMissCause, UsageCheckpoint, CONTEXT_SERVICE_KEY,
 };
 pub use engine::{
     validate_safe_session_prefix, AgentEvent, AgentEventEnvelope, BudgetExceededReason,
@@ -60,7 +62,9 @@ pub use engine::{
     ENGINE_SERVICE_KEY, MAX_ARTIFACT_BYTES, MAX_SAFE_TIMEOUT_MS, PROVIDER_SERVICE_KEY,
     SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
-pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
+pub use error::{
+    EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase, ToolErrorKind,
+};
 pub use hooks::{
     HookDecision, HookEvent, HookExecutionRecord, HookFailurePolicy, HookRuleSummary,
     HookRunOutcome, HookRunRequest, HookScope, HookStatus, HookTrustResult, HOOKS_SERVICE_KEY,
@@ -95,6 +99,13 @@ pub use sandbox_types::{
 pub use sanitize::escape_xml_tags;
 pub use secret::{serialize_wire_opt, SecretString};
 pub use session_summary::{extract_session_preview, SessionSummary};
+pub use skills::{
+    escape_skill_xml_tags, escape_xml_attr, parse_active_skills_section, SkillCapabilities,
+    SkillCatalogEntry, SkillCatalogResponse, SkillLoadReceipt, SkillLoadRequest, SkillLoadResponse,
+    SkillResourceRequest, SkillResourceResponse, SkillScope, SkillSearchRequest,
+    SkillSearchResponse, SkillStatusEntry, SkillStatusReport, SkillTrustOutcome,
+    SKILLS_SERVICE_KEY, SKILL_XML_BLOCKED_TAGS,
+};
 pub use tool_result::{ContractVerdict, DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
     message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
@@ -124,10 +135,12 @@ mod tests {
                     Message::user_text(&block),
                     Message::ToolResult(ToolResultMessage {
                         check: None,
+                        error_kind: None,
                         tool_call_id: "call".into(),
                         tool_name: "read_file".into(),
                         content: vec![UserContent::text(content_body)],
                         context_blocks: ctx_blocks,
+                        skill: None,
                         is_error: false,
                         timestamp: 1,
                     }),
@@ -236,11 +249,13 @@ mod tests {
                     summary: "compact summary".to_string(),
                     created_at_ms: 123,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 set_usage_checkpoint: None,
                 set_recovery: Some(SessionRecoveryState {
                     strip_images_for: Some("openai:gpt-4o".to_string()),
                     strip_reasoning_for: None,
+                    ..SessionRecoveryState::default()
                 }),
             },
         ] {

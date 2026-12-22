@@ -511,6 +511,25 @@ async fn bootstrap_app_inner(
         None
     };
 
+    let skills_config = match offline::skills_config(args, tools_config.is_some()) {
+        Some(mut candidate) => {
+            if candidate.workspace_root.is_none() {
+                candidate.workspace_root = canonical_workspace_str.clone();
+            }
+            match crate::skills::preflight_skills_config(&candidate, cancel.clone()).await {
+                Ok(()) => Some(candidate),
+                Err(err) => {
+                    io.write_err_sanitized(&format!(
+                        "  [skills warning] Skills unavailable and disabled for this session: {err}\n"
+                    ));
+                    io.flush();
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     let permission_config = args.permission_config(canonical_workspace_str.clone());
     let approval_provider = Arc::new(
         TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output)
@@ -538,6 +557,7 @@ async fn bootstrap_app_inner(
             mcp_servers,
             mcp_pin_store_path: None,
             web_config,
+            skills_config,
             mount_context: true,
             context_config: json!({}),
             hooks_config: offline::hook_config(args),

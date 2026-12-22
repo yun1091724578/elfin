@@ -1,4 +1,4 @@
-use crate::adapters::{
+use crate::adapters::common::{
     build_request_headers, clean_cache_key, is_header_value_safe, is_reserved_transport_header,
     join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme, BuiltRequest, DecoderSink,
     SseDecoder,
@@ -565,7 +565,10 @@ impl OpenAiCompletionsDecoder {
                 // incomplete (never emit `ToolCallEnd` or set `incomplete = false`) so callers and
                 // history replay never treat truncated arguments as valid tool invocations.
                 if !self.closed_tool_slots.get(&idx).copied().unwrap_or(false) {
-                    super::mark_tool_call_truncated(&mut self.message.content, idx);
+                    crate::adapters::common::mark_tool_call_truncated(
+                        &mut self.message.content,
+                        idx,
+                    );
                 }
             } else {
                 self.finalize_tool_call(idx, sink);
@@ -1004,7 +1007,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
     }
 
     fn accumulated_bytes(&self) -> usize {
-        crate::adapters::message_content_bytes(&self.message)
+        crate::adapters::common::message_content_bytes(&self.message)
     }
 
     fn block_count(&self) -> usize {

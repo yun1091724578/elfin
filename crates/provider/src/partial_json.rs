@@ -179,18 +179,108 @@ pub fn maybe_parse_partial_json(raw: &str, _delta: &str) -> Option<Value> {
     }
 }
 
+struct UniqueKeyValue;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UniqueKeyValue {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueKeyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueKeyVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Value::Number(v.into()))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Value::Number(v.into()))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element_seed(UniqueKeyValue)? {
+                    vec.push(elem);
+                }
+                Ok(Value::Array(vec))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON key `{key}` in tool arguments; each parameter may appear only once"
+                        )));
+                    }
+                    let val = map.next_value_seed(UniqueKeyValue)?;
+                    obj.insert(key, val);
+                }
+                Ok(Value::Object(obj))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueKeyVisitor)
+    }
+}
+
 /// Parse the finalized raw tool call argument string.
 ///
 /// - Empty / whitespace-only string -> `{}` (valid 0-argument tool call, `parse_error = None`).
-/// - Valid JSON -> `(value, None)`.
-/// - Malformed / truncated JSON -> `(Value::Null, Some(err_msg))` while caller preserves `raw_arguments`.
+/// - Valid JSON with unique object keys -> `(value, None)`.
+/// - Malformed / truncated JSON or duplicate object keys -> `(Value::Null, Some(err_msg))`
+///   while caller preserves `raw_arguments`.
 pub fn parse_final_tool_args(raw: &str) -> (Value, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return (Value::Object(serde_json::Map::new()), None);
     }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(value) => (value, None),
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    match serde::de::DeserializeSeed::deserialize(UniqueKeyValue, &mut de) {
+        Ok(value) => match de.end() {
+            Ok(()) => (value, None),
+            Err(err) => (Value::Null, Some(err.to_string())),
+        },
         Err(err) => (Value::Null, Some(err.to_string())),
     }
 }

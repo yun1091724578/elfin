@@ -41,17 +41,31 @@ pub(crate) fn classify(out: &ToolExecutionOutput) -> Option<elfin_ir::CheckObser
             running,
             killed,
             has_more_output,
+            truncated,
             disk_cap_exceeded,
             exit_code,
+            test_signal,
+            shell_program,
             ..
         } => Some(if running {
             C::Pending
-        } else if killed || disk_cap_exceeded || has_more_output || exit_code.is_none() {
-            C::Incomplete
-        } else if out.is_error || exit_code != Some(0) {
-            C::Failed
         } else {
-            C::Unverified
+            match test_signal {
+                Some(T::FailureSummary) => C::Failed,
+                _ if killed
+                    || disk_cap_exceeded
+                    || has_more_output
+                    || truncated
+                    || exit_code.is_none() =>
+                {
+                    C::Incomplete
+                }
+                Some(T::NoTests) => C::Empty,
+                _ if out.is_error || exit_code != Some(0) => C::Failed,
+                Some(T::TestsReported) if shell_program.as_deref() == Some("direct") => C::Reported,
+                Some(T::TestsReported) => C::Incomplete,
+                None => C::Unverified,
+            }
         }),
         _ => None,
     }
@@ -74,12 +88,22 @@ const MAX_SCOPES: usize = 128;
 #[derive(Default)]
 pub(crate) struct CheckHistory(Mutex<BTreeMap<(String, String), Observation>>);
 
+#[derive(Clone, Copy)]
+struct PendingProc {
+    scope: u64,
+    started_revision: u64,
+}
+
 #[derive(Default)]
 struct Observation {
     revision: u64,
     fresh: bool,
     unresolved: BTreeSet<u64>,
     pending: BTreeSet<String>,
+    /// Maps each active `proc_id` back to its originating `shell`/`proc_start` `scope_key` and
+    /// workspace `revision` so settling via `proc_poll` reconciles `unresolved` accurately and
+    /// never marks pre-edit background test results as fresh after subsequent edits.
+    pending_procs: BTreeMap<String, PendingProc>,
     overflow: bool,
     checks_changed: bool,
     edited_check_files: BTreeSet<String>,
@@ -139,6 +163,66 @@ fn delivery_action(state: &DeliverySnapshot) -> Option<&'static str> {
     } else {
         "[Requested commit pending. Confirm the requested diff before committing scoped changes. Preserve user edits and do not create an empty commit.]\n"
     })
+}
+
+fn apply_completed_test_evidence_guards(
+    state: &mut Observation,
+    scope: u64,
+    observed: Option<C>,
+    test_signal: Option<T>,
+    out: &mut ToolExecutionOutput,
+) {
+    if test_signal.is_some() {
+        state.fresh = true;
+        if observed == Some(C::Reported) {
+            state.unresolved.remove(&scope);
+        } else if state.unresolved.len() < MAX_SCOPES {
+            state.unresolved.insert(scope);
+        } else {
+            state.overflow = true;
+        }
+    }
+    if observed == Some(C::Incomplete) && test_signal.is_some() {
+        note(
+            out,
+            "[Incomplete evidence. Use a direct, complete check before relying on this summary.]\n",
+        );
+    }
+    let has_unresolved =
+        !state.unresolved.is_empty() || !state.pending.is_empty() || state.overflow;
+    if observed == Some(C::Reported) && has_unresolved {
+        out.set_check_observation(C::Partial);
+        note(
+            out,
+            "[Other checks remain unresolved or running. Reconcile earlier failures and outstanding work before claiming completion.]\n",
+        );
+    }
+    if state.checks_changed
+        && state.contract_preserved_revision != Some(state.revision)
+        && ((observed == Some(C::Reported) && !has_unresolved)
+            || (observed == Some(C::Incomplete) && test_signal == Some(T::TestsReported)))
+    {
+        let edited_list = state
+            .edited_check_files
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if edited_list.is_empty() {
+            note(
+                out,
+                "[Reported tests include only the executed scope. Edited checks alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n",
+            );
+        } else {
+            note(
+                out,
+                &format!(
+                    "[Reported tests include only the executed scope. Edited verification files ({edited_list}) alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n"
+                ),
+            );
+        }
+    }
 }
 
 impl CheckHistory {
@@ -212,19 +296,60 @@ impl CheckHistory {
         } else if let BackgroundProcess {
             proc_id,
             running,
+            killed,
             has_more_output,
+            disk_cap_exceeded,
+            test_signal,
             ..
         } = &details
         {
-            state.fresh = false;
-            if *running || *has_more_output {
-                if state.pending.len() < MAX_SCOPES {
+            let still_pending = *running || (*has_more_output && !*killed && !*disk_cap_exceeded);
+            if still_pending {
+                state.fresh = false;
+                if state.pending.contains(proc_id) {
+                    state
+                        .pending_procs
+                        .entry(proc_id.clone())
+                        .or_insert(PendingProc {
+                            scope,
+                            started_revision: state.revision,
+                        });
+                } else if state.pending.len() < MAX_SCOPES {
                     state.pending.insert(proc_id.clone());
+                    state
+                        .pending_procs
+                        .entry(proc_id.clone())
+                        .or_insert(PendingProc {
+                            scope,
+                            started_revision: state.revision,
+                        });
                 } else {
                     state.overflow = true;
                 }
             } else {
                 state.pending.remove(proc_id);
+                let pending_meta = state.pending_procs.remove(proc_id);
+                let effective_scope = pending_meta.map_or(scope, |p| p.scope);
+                let started_revision = pending_meta.map_or(state.revision, |p| p.started_revision);
+                if started_revision < state.revision {
+                    state.fresh = false;
+                    if test_signal.is_some() {
+                        note(
+                            out,
+                            "[workspace changed while this background command was running. These results predate the latest edit. Recheck affected behavior before reporting it as verified.]\n",
+                        );
+                    }
+                } else if test_signal.is_some() {
+                    apply_completed_test_evidence_guards(
+                        state,
+                        effective_scope,
+                        observed,
+                        *test_signal,
+                        out,
+                    );
+                } else {
+                    state.fresh = false;
+                }
             }
         } else if let Shell { test_signal, .. } = details {
             let verdict = comparison_verdict(out);
@@ -241,47 +366,10 @@ impl CheckHistory {
                 }
                 _ => {}
             }
-            if test_signal.is_some() {
-                state.fresh = true;
-                if observed == Some(C::Reported) {
-                    state.unresolved.remove(&scope);
-                } else if state.unresolved.len() < MAX_SCOPES {
-                    state.unresolved.insert(scope);
-                } else {
-                    state.overflow = true;
-                }
-            } else if std::mem::take(&mut state.fresh) {
+            if test_signal.is_none() && std::mem::take(&mut state.fresh) {
                 note(out, "[Command effects unknown. Earlier test output only applies to the state checked. Recheck if this command changed it.]\n");
             }
-            if observed == Some(C::Incomplete) && test_signal.is_some() {
-                note(out,"[Incomplete evidence. Use a direct, complete check before relying on this summary.]\n");
-            }
-            let has_unresolved =
-                !state.unresolved.is_empty() || !state.pending.is_empty() || state.overflow;
-            if observed == Some(C::Reported) && has_unresolved {
-                out.set_check_observation(C::Partial);
-                note(out, "[Other checks remain unresolved or running. Reconcile earlier failures and outstanding work before claiming completion.]\n");
-            }
-            if state.checks_changed
-                && state.contract_preserved_revision != Some(state.revision)
-                && ((observed == Some(C::Reported) && !has_unresolved)
-                    || (observed == Some(C::Incomplete) && test_signal == Some(T::TestsReported)))
-            {
-                let edited_list = state
-                    .edited_check_files
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if edited_list.is_empty() {
-                    note(out,"[Reported tests include only the executed scope. Edited checks alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n");
-                } else {
-                    note(out, &format!(
-                        "[Reported tests include only the executed scope. Edited verification files ({edited_list}) alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n"
-                    ));
-                }
-            }
+            apply_completed_test_evidence_guards(state, scope, observed, test_signal, out);
             if observed == Some(C::Reported) {
                 let delivery = out
                     .metadata
@@ -543,6 +631,312 @@ mod tests {
         assert!(
             body.contains("tests/test_config.py") && body.contains("compare_commit"),
             "shell-mode passing test run must warn about edited verification files: {body}"
+        );
+    }
+
+    #[test]
+    fn background_direct_tests_enforce_partial_checks_changed_and_scope_reconciliation() {
+        use elfin_ir::TestOutputSignal;
+        let state = CheckHistory::default();
+        let owner = ownership::key("s-bg-checks", Some(1));
+        let test_scope = scope_key(&json!({"command": "pytest", "argv": ["tests/test_a.py"]}));
+        let other_scope = scope_key(&json!({"command": "pytest", "argv": ["tests/test_b.py"]}));
+
+        // 1. Edit verification file and record an unrelated failing foreground check.
+        let mut edit =
+            ToolExecutionOutput::ok_text("edited").with_details(&ToolResultDetails::EditFile {
+                path: "tests/test_a.py".into(),
+                hunks_applied: 1,
+                created: false,
+                overwrote: false,
+                old_lines: 5,
+                new_lines: 6,
+                diff_lines: vec![],
+            });
+        state.observe(owner.clone(), "r1".into(), 0, &mut edit);
+
+        let mut fail_other =
+            ToolExecutionOutput::err_text("1 failed").with_details(&ToolResultDetails::Shell {
+                exit_code: Some(1),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 10,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::FailureSummary),
+            });
+        fail_other.set_check_observation(C::Failed);
+        state.observe(owner.clone(), "r1".into(), other_scope, &mut fail_other);
+
+        // 2. Foreground test_a fails once, then is re-run and auto-promoted to background `proc_1`.
+        let mut fail_a =
+            ToolExecutionOutput::err_text("1 failed").with_details(&ToolResultDetails::Shell {
+                exit_code: Some(1),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 10,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::FailureSummary),
+            });
+        fail_a.set_check_observation(C::Failed);
+        state.observe(owner.clone(), "r1".into(), test_scope, &mut fail_a);
+
+        let mut promoted = ToolExecutionOutput::ok_text("moved to background as proc_1")
+            .with_details(&ToolResultDetails::BackgroundProcess {
+                proc_id: "proc_1".into(),
+                running: true,
+                killed: false,
+                was_running: None,
+                exit_code: None,
+                duration_ms: Some(100),
+                cwd: None,
+                shell_program: Some("direct".into()),
+                command_preview: Some("pytest".into()),
+                stdout_bytes: Some(0),
+                stderr_bytes: Some(0),
+                has_more_output: false,
+                truncated: false,
+                disk_cap_exceeded: false,
+                test_signal: None,
+                promoted_from_shell: true,
+            });
+        promoted.set_check_observation(C::Pending);
+        state.observe(owner.clone(), "r1".into(), test_scope, &mut promoted);
+
+        // 3. `proc_1` finishes cleanly via `proc_poll` (empty command/argv scope_key):
+        //    - must reconcile `test_scope` out of `unresolved` (leaving only `other_scope`);
+        //    - must STILL downgrade to `CheckObservation::Partial` because `other_scope` is unresolved!
+        let poll_empty_scope = scope_key(&json!({"proc_id": "proc_1", "wait_for_exit": true}));
+        let mut bg_pass_a = ToolExecutionOutput::ok_text("3 passed in 0.2s").with_details(
+            &ToolResultDetails::BackgroundProcess {
+                proc_id: "proc_1".into(),
+                running: false,
+                killed: false,
+                was_running: Some(true),
+                exit_code: Some(0),
+                duration_ms: Some(200),
+                cwd: None,
+                shell_program: Some("direct".into()),
+                command_preview: Some("pytest".into()),
+                stdout_bytes: Some(16),
+                stderr_bytes: Some(0),
+                has_more_output: false,
+                truncated: false,
+                disk_cap_exceeded: false,
+                test_signal: Some(TestOutputSignal::TestsReported),
+                promoted_from_shell: false,
+            },
+        );
+        bg_pass_a.set_check_observation(C::Reported);
+        state.observe(owner.clone(), "r1".into(), poll_empty_scope, &mut bg_pass_a);
+        assert_eq!(
+            bg_pass_a.check_observation(),
+            Some(C::Partial),
+            "background direct pass must downgrade to Partial while another check remains unresolved"
+        );
+        assert_eq!(
+            bg_pass_a.metadata.as_ref().unwrap()["evidence"]["unresolved_scopes"],
+            1,
+            "proc_poll must clear the originating test_scope from unresolved (only other_scope left)"
+        );
+
+        // 4. Now resolve `other_scope` via background `proc_2` -> must emit `checks_changed` notice!
+        let mut start_b = ToolExecutionOutput::ok_text("started proc_2").with_details(
+            &ToolResultDetails::BackgroundProcess {
+                proc_id: "proc_2".into(),
+                running: true,
+                killed: false,
+                was_running: None,
+                exit_code: None,
+                duration_ms: None,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                command_preview: Some("pytest".into()),
+                stdout_bytes: None,
+                stderr_bytes: None,
+                has_more_output: false,
+                truncated: false,
+                disk_cap_exceeded: false,
+                test_signal: None,
+                promoted_from_shell: false,
+            },
+        );
+        start_b.set_check_observation(C::Pending);
+        state.observe(owner.clone(), "r1".into(), other_scope, &mut start_b);
+
+        let mut bg_pass_b = ToolExecutionOutput::ok_text("2 passed in 0.1s").with_details(
+            &ToolResultDetails::BackgroundProcess {
+                proc_id: "proc_2".into(),
+                running: false,
+                killed: false,
+                was_running: Some(true),
+                exit_code: Some(0),
+                duration_ms: Some(100),
+                cwd: None,
+                shell_program: Some("direct".into()),
+                command_preview: Some("pytest".into()),
+                stdout_bytes: Some(16),
+                stderr_bytes: Some(0),
+                has_more_output: false,
+                truncated: false,
+                disk_cap_exceeded: false,
+                test_signal: Some(TestOutputSignal::TestsReported),
+                promoted_from_shell: false,
+            },
+        );
+        bg_pass_b.set_check_observation(C::Reported);
+        state.observe(owner, "r1".into(), poll_empty_scope, &mut bg_pass_b);
+        assert_eq!(bg_pass_b.check_observation(), Some(C::Reported));
+        assert_eq!(
+            bg_pass_b.metadata.as_ref().unwrap()["evidence"]["unresolved_scopes"],
+            0
+        );
+        let body = match &bg_pass_b.content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            body.contains("tests/test_a.py") && body.contains("compare_commit"),
+            "background direct pass after editing check files must still warn about baseline probe: {body}"
+        );
+    }
+
+    #[test]
+    fn truncated_exit_drain_killed_proc_and_pre_edit_bg_test_never_poison_check_history() {
+        let state = CheckHistory::default();
+        let owner = "session:s-bg-edge".to_string();
+        let scope_a = scope_key(&json!({"command": "pytest", "argv": ["tests/a.py"]}));
+        let scope_b = scope_key(&json!({"command": "pytest", "argv": ["tests/b.py"]}));
+        let poll_scope = scope_key(&json!({"proc_id": "proc_1", "wait_for_exit": true}));
+
+        let mk_bg = |proc_id: &str,
+                     running: bool,
+                     killed: bool,
+                     exit_code: Option<i32>,
+                     has_more_output: bool,
+                     truncated: bool,
+                     test_signal: Option<TestOutputSignal>| {
+            ToolExecutionOutput::ok_text("bg output").with_details(
+                &ToolResultDetails::BackgroundProcess {
+                    proc_id: proc_id.into(),
+                    running,
+                    killed,
+                    was_running: Some(!running),
+                    exit_code,
+                    duration_ms: Some(100),
+                    cwd: None,
+                    shell_program: Some("direct".into()),
+                    command_preview: Some("pytest".into()),
+                    stdout_bytes: Some(1024),
+                    stderr_bytes: Some(0),
+                    has_more_output,
+                    truncated,
+                    disk_cap_exceeded: false,
+                    test_signal,
+                    promoted_from_shell: false,
+                },
+            )
+        };
+
+        // 1. Start `proc_1`, then finish via bounded exit drain (`running=false`, `has_more_output=false`,
+        //    `truncated=true`): must classify as Incomplete AND clear `proc_1` from `pending`.
+        let mut start_1 = mk_bg("proc_1", true, false, None, false, false, None);
+        state.observe(owner.clone(), "r1".into(), scope_a, &mut start_1);
+        let mut trunc_exit_1 = mk_bg(
+            "proc_1",
+            false,
+            false,
+            Some(0),
+            false,
+            true,
+            Some(TestOutputSignal::TestsReported),
+        );
+        assert_eq!(classify(&trunc_exit_1), Some(C::Incomplete));
+        state.observe(owner.clone(), "r1".into(), poll_scope, &mut trunc_exit_1);
+        assert_eq!(
+            trunc_exit_1.metadata.as_ref().unwrap()["evidence"]["pending_processes"],
+            0,
+            "bounded truncated exit drain must remove proc_1 from pending"
+        );
+
+        // 2. Start `proc_2` and kill it with truncated final drain (`killed=true`, `truncated=true`,
+        //    `has_more_output=false`): must NEVER leave `proc_2` wedged in `pending`.
+        let mut start_2 = mk_bg("proc_2", true, false, None, false, false, None);
+        state.observe(owner.clone(), "r1".into(), scope_b, &mut start_2);
+        let mut kill_2 = mk_bg("proc_2", false, true, None, false, true, None);
+        state.observe(owner.clone(), "r1".into(), poll_scope, &mut kill_2);
+        assert_eq!(
+            kill_2.metadata.as_ref().unwrap()["evidence"]["pending_processes"],
+            0,
+            "proc_kill with truncated output must clear proc_2 from pending"
+        );
+
+        // 3. Re-polling an already-pending process at `MAX_SCOPES` must not trip `overflow`.
+        for idx in 0..MAX_SCOPES {
+            let mut p = mk_bg(&format!("cap_{idx}"), true, false, None, false, false, None);
+            state.observe(owner.clone(), "r2".into(), scope_a, &mut p);
+        }
+        let mut repoll = mk_bg("cap_0", true, false, None, false, false, None);
+        state.observe(owner.clone(), "r2".into(), poll_scope, &mut repoll);
+        assert_eq!(
+            repoll.metadata.as_ref().unwrap()["evidence"]["tracking_incomplete"],
+            false,
+            "re-polling an already-pending proc_id at MAX_SCOPES must not trip overflow"
+        );
+
+        // 4. Pre-edit promoted background test (`proc_3` started before an edit) exiting AFTER
+        //    an edit must NOT mark `fresh = true` or resolve `unresolved`, and must warn stale.
+        let mut fail_a =
+            ToolExecutionOutput::err_text("1 failed").with_details(&ToolResultDetails::Shell {
+                exit_code: Some(1),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 10,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::FailureSummary),
+            });
+        state.observe(owner.clone(), "r3".into(), scope_a, &mut fail_a);
+        let mut start_3 = mk_bg("proc_3", true, false, None, false, false, None);
+        state.observe(owner.clone(), "r3".into(), scope_a, &mut start_3);
+        let mut edit_src = ToolExecutionOutput::ok_text("edited src/lib.rs").with_details(
+            &ToolResultDetails::EditFile {
+                path: "src/lib.rs".into(),
+                hunks_applied: 1,
+                created: false,
+                overwrote: false,
+                old_lines: 10,
+                new_lines: 11,
+                diff_lines: vec![],
+            },
+        );
+        state.observe(owner.clone(), "r3".into(), 0, &mut edit_src);
+        let mut stale_pass = mk_bg(
+            "proc_3",
+            false,
+            false,
+            Some(0),
+            false,
+            false,
+            Some(TestOutputSignal::TestsReported),
+        );
+        state.observe(owner, "r3".into(), poll_scope, &mut stale_pass);
+        assert_eq!(
+            stale_pass.metadata.as_ref().unwrap()["evidence"]["unresolved_scopes"],
+            1,
+            "pre-edit background test exiting after an edit must not clear unresolved scope"
+        );
+        let stale_body = match &stale_pass.content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            stale_body.contains("predate the latest edit"),
+            "stale pre-edit background test must warn caller: {stale_body}"
         );
     }
 }

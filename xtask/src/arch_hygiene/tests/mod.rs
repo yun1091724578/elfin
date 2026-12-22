@@ -1,6 +1,11 @@
+mod dag;
+
 use super::async_io::*;
+use super::model::{ParsedCrateSources, ParsedSrcFile};
 use super::tiers::*;
-use super::*;
+use crate::ast_util::module_parts_for_src_file;
+use crate::rules::*;
+use std::path::{Path, PathBuf};
 
 fn synthetic_crate(
     dir_name: &'static str,
@@ -706,7 +711,8 @@ fn corin_service_contract_guard_enforces_object_envelope_and_error_payload() {
 #[test]
 fn corin_mental_model_bypass_guard_catches_unregistered_and_stale_bypasses() {
     use super::mental_model::{check_corin_mental_model_bypasses_with, MentalModelAllowEntry};
-    use super::{ParsedCrateSources, ParsedSrcFile, WorkspaceCrateSpec};
+    use super::model::{ParsedCrateSources, ParsedSrcFile};
+    use crate::rules::WorkspaceCrateSpec;
 
     let bad_file = ParsedSrcFile {
         rel_posix: "crates/demo/src/a.rs".to_string(),
@@ -994,5 +1000,70 @@ fn inline_pub_mod_guard_rejects_production_inline_pub_mod_and_allows_file_privat
     assert!(
         v_ok.is_empty(),
         "file-backed, private, pub(crate), and #[cfg(test)] inline mods must pass: {v_ok:?}"
+    );
+}
+
+#[test]
+fn streaming_log_io_guard_rejects_whole_file_reads_and_allows_bufreader() {
+    let bad = vec![
+        synthetic_crate(
+            "session",
+            "elfin_session",
+            &[
+                (
+                    "jsonl/reader.rs",
+                    "pub fn load(p: &std::path::Path) { let _ = std::fs::read(p); }",
+                ),
+                (
+                    "jsonl/upgrade.rs",
+                    "use std::fs::{self, read_to_string as slurp};\n\
+                     pub fn up(p: &std::path::Path) { let _ = fs::read(p); let _ = slurp(p); }",
+                ),
+            ],
+        ),
+        synthetic_crate(
+            "cli",
+            "elfin_cli",
+            &[(
+                "editor/state.rs",
+                "pub fn hist(p: &std::path::Path) { let _ = std::fs::read_to_string(p); }",
+            )],
+        ),
+    ];
+    let v = check_streaming_log_io_hygiene(&bad);
+    assert_eq!(
+        v.len(),
+        4,
+        "must catch all 4 whole-file reads across session/jsonl and cli editor history: {v:?}"
+    );
+    assert!(v.iter().any(|m| m.contains("jsonl/reader.rs")));
+    assert!(v.iter().any(|m| m.contains("jsonl/upgrade.rs")));
+    assert!(v.iter().any(|m| m.contains("editor/state.rs")));
+
+    let good = vec![
+        synthetic_crate(
+            "session",
+            "elfin_session",
+            &[(
+                "jsonl/reader.rs",
+                "use std::io::BufReader;\n\
+                 pub fn load(p: &std::path::Path) { let _ = std::fs::File::open(p).map(BufReader::new); }\n\
+                 #[cfg(test)]\n\
+                 mod tests { fn check(p: &std::path::Path) { let _ = std::fs::read(p); } }",
+            )],
+        ),
+        synthetic_crate(
+            "cli",
+            "elfin_cli",
+            &[(
+                "editor/state.rs",
+                "pub fn hist(p: &std::path::Path) { let _ = std::fs::File::open(p); }",
+            )],
+        ),
+    ];
+    let v_ok = check_streaming_log_io_hygiene(&good);
+    assert!(
+        v_ok.is_empty(),
+        "streaming File::open/BufReader and #[cfg(test)] reads must pass: {v_ok:?}"
     );
 }

@@ -25,8 +25,9 @@ pub mod sha256;
 
 pub use atomic::{
     atomic_rename, atomic_rename_with_cancel, atomic_rename_with_policy, atomic_write_bytes,
-    atomic_write_preserving_permissions, atomic_write_with_cancel, create_exclusive_file_atomic,
-    sync_parent_dir, AtomicWriteOptions, RenameRetryPolicy,
+    atomic_write_preserving_permissions, atomic_write_stream_with_cancel, atomic_write_with_cancel,
+    create_exclusive_file_atomic, sync_parent_dir, AtomicStreamOutcome, AtomicWriteOptions,
+    RenameRetryPolicy,
 };
 pub use env_path::{
     create_unique_private_dir, create_unique_private_dir_with_rng, is_strict_absolute_path_entry,
@@ -34,8 +35,9 @@ pub use env_path::{
 };
 pub use lock::{FileLockGuard, LockAcquireError};
 pub use path::{
-    canonical_stays_within_root, is_path_inside_root, resolve_path_with_ancestors,
-    sidecar_lock_path, strip_verbatim_prefix, strip_verbatim_prefix_str, DEFAULT_MAX_SYMLINK_HOPS,
+    canonical_stays_within_root, ensure_path_strictly_outside_root, is_path_inside_root,
+    is_reparse_link, resolve_path_with_ancestors, sidecar_lock_path, strip_prefix_platform,
+    strip_verbatim_prefix, strip_verbatim_prefix_str, DEFAULT_MAX_SYMLINK_HOPS,
 };
 pub use private::{
     create_private_dir_all, create_private_temp_file, open_private_append, open_private_create_new,
@@ -153,6 +155,33 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}\n");
+        let skipped = atomic_write_stream_with_cancel(
+            &target,
+            AtomicWriteOptions::fast(),
+            || false,
+            |stage| {
+                stage.write_all(b"should-not-replace")?;
+                Ok(AtomicStreamOutcome::Skip)
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped, AtomicStreamOutcome::Skip);
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}\n");
+        let committed = atomic_write_stream_with_cancel(
+            &target,
+            AtomicWriteOptions {
+                fsync: true,
+                preserve_mtime: Some(mtime),
+            },
+            || false,
+            |stage| {
+                stage.write_all(b"{\"v\":1}\n")?;
+                Ok(AtomicStreamOutcome::Commit)
+            },
+        )
+        .unwrap();
+        assert_eq!(committed, AtomicStreamOutcome::Commit);
         assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}\n");
         let recorded = std::fs::metadata(&target).unwrap().modified().unwrap();
         assert_eq!(

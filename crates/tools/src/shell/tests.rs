@@ -148,7 +148,7 @@ fn windows_shell_commands_inject_utf8_python_defaults_unless_overridden() {
         shell_env_allowlist: vec!["PATH".to_string(), "PYTHONUTF8".to_string()],
         ..Default::default()
     };
-    let cmd_default = platform::build_direct_command(
+    let cmd_default = command::build_direct_command(
         "python",
         &["-c".to_string(), "print('ok')".to_string()],
         &std::env::temp_dir(),
@@ -171,7 +171,7 @@ fn windows_shell_commands_inject_utf8_python_defaults_unless_overridden() {
     override_env.insert("PYTHONUTF8".to_string(), "0".to_string());
     override_env.insert("PSModulePath".to_string(), r"C:\CustomMods".to_string());
     let cmd_override =
-        platform::build_shell_command("echo ok", &std::env::temp_dir(), &cfg, &override_env);
+        command::build_shell_command("echo ok", &std::env::temp_dir(), &cfg, &override_env);
     assert_eq!(get_env(&cmd_override, "PYTHONUTF8").as_deref(), Some("0"));
     assert_eq!(
         get_env(&cmd_override, "PSModulePath").as_deref(),
@@ -278,7 +278,7 @@ fn h2_path_sanitizer_strips_all_relative_entries_for_direct_and_shell_commands()
         "",
     ]
     .join(sep);
-    let cleaned = platform::sanitize_path_env_value(std::ffi::OsStr::new(&dirty));
+    let cleaned = command::sanitize_path_env_value(std::ffi::OsStr::new(&dirty));
     let entries: Vec<std::path::PathBuf> = std::env::split_paths(&cleaned).collect();
     let expected = vec![
         std::path::PathBuf::from(good_a),
@@ -293,7 +293,7 @@ fn h2_path_sanitizer_strips_all_relative_entries_for_direct_and_shell_commands()
     let mut extra_env = BTreeMap::new();
     extra_env.insert("PATH".to_string(), dirty);
 
-    let direct_cmd = platform::build_direct_command(
+    let direct_cmd = command::build_direct_command(
         "git",
         &["--version".to_string()],
         &std::env::temp_dir(),
@@ -301,7 +301,7 @@ fn h2_path_sanitizer_strips_all_relative_entries_for_direct_and_shell_commands()
         &extra_env,
     );
     let shell_cmd =
-        platform::build_shell_command("echo ok", &std::env::temp_dir(), &cfg, &extra_env);
+        command::build_shell_command("echo ok", &std::env::temp_dir(), &cfg, &extra_env);
 
     for (label, cmd) in [("direct", direct_cmd), ("shell", shell_cmd)] {
         let child_path = cmd

@@ -98,6 +98,7 @@ struct ToolPhaseOutcome {
 /// tool progress from `mpsc` event channel backpressure and cancelling the child token on drop.
 struct InFlightTool {
     idx: usize,
+    steer_interruptible: bool,
     cancel: CancelToken,
     rx: oneshot::Receiver<(usize, Option<ExecutedToolResult>)>,
     completed: bool,
@@ -329,6 +330,7 @@ pub(crate) async fn run_tool_phase(
             {
                 Ok(appended) => {
                     if !appended.is_empty() {
+                        state.book_boundary_compaction_if_needed();
                         state
                             .sink
                             .emit(
@@ -459,6 +461,8 @@ async fn execute_barrier_segment(
         tokio::sync::mpsc::channel::<(String, String, ToolOutputStreamKind, String)>(128);
     let mut next_idx = 0usize;
     let mut interrupted: Option<ToolInterrupt> = None;
+    let mut steer_woken: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let steer_notify = env.coordinator.steer_notify(env.cfg.session_id);
 
     while next_idx < seg.calls.len() || !in_flight.is_empty() {
         fill_dispatch_window(
@@ -508,11 +512,37 @@ async fn execute_barrier_segment(
             break;
         }
 
-        // Race in-flight tool completions against live tool output deltas, hard cancel, and wall-time deadline.
-        // Steer intentionally lets already in-flight calls in the active barrier segment
-        // settle without tearing half-executed side effects.
+        // Race in-flight tool completions against live tool output deltas, hard cancel, wall-time
+        // deadline, and (ONLY when at least one in-flight tool is `steer_interruptible`) live
+        // user steer wakeups. Non-interruptible tools always settle without tearing side effects.
+        let watch_steer = in_flight
+            .iter()
+            .any(|t| t.steer_interruptible && !steer_woken.contains(&t.idx));
+        let steer_notified = watch_steer
+            .then(|| steer_notify.as_ref().map(|n| n.notified()))
+            .flatten();
+        tokio::pin!(steer_notified);
+        if let Some(n) = steer_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        if watch_steer
+            && !state.budget.is_aborted()
+            && env.coordinator.has_pending_steer(env.cfg.session_id)
+        {
+            interrupted = Some(ToolInterrupt::Steer);
+            for tool in in_flight.iter() {
+                if tool.steer_interruptible && steer_woken.insert(tool.idx) {
+                    tool.cancel.cancel();
+                }
+            }
+        }
+        let still_watching_steer = in_flight
+            .iter()
+            .any(|t| t.steer_interruptible && !steer_woken.contains(&t.idx));
+
         enum SegmentSelect {
             Abort(ToolInterrupt),
+            SteerWake,
             Delta(Option<(String, String, ToolOutputStreamKind, String)>),
             Done(Option<(usize, Option<ExecutedToolResult>)>),
         }
@@ -520,10 +550,32 @@ async fn execute_barrier_segment(
             biased;
             _ = state.budget.cancelled() => SegmentSelect::Abort(ToolInterrupt::Cancelled),
             _ = state.budget.wait_wall_deadline() => SegmentSelect::Abort(ToolInterrupt::WallTime),
+            _ = async {
+                if still_watching_steer {
+                    if let Some(n) = steer_notified.as_mut().as_pin_mut() {
+                        n.await;
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await
+            } => SegmentSelect::SteerWake,
             maybe_delta = delta_rx.recv() => SegmentSelect::Delta(maybe_delta),
             item = in_flight.next() => SegmentSelect::Done(item),
         };
         let mapped = match selected {
+            SegmentSelect::SteerWake => {
+                if !state.budget.is_aborted()
+                    && env.coordinator.has_pending_steer(env.cfg.session_id)
+                {
+                    interrupted = Some(ToolInterrupt::Steer);
+                    for tool in in_flight.iter() {
+                        if tool.steer_interruptible && steer_woken.insert(tool.idx) {
+                            tool.cancel.cancel();
+                        }
+                    }
+                }
+                continue;
+            }
             SegmentSelect::Delta(Some((tool_call_id, name, stream, delta))) => {
                 state
                     .sink
@@ -565,9 +617,12 @@ async fn execute_barrier_segment(
             env,
             turn,
             mapped,
-            complete_calls,
-            &mut in_flight,
-            results,
+            &mut SegmentRunState {
+                complete_calls,
+                in_flight: &mut in_flight,
+                results,
+                steer_woken: &steer_woken,
+            },
             state,
         )
         .await
@@ -648,21 +703,49 @@ async fn fill_dispatch_window(
     }
 }
 
+struct SegmentRunState<'a> {
+    complete_calls: &'a [PendingCall],
+    in_flight: &'a mut FuturesUnordered<InFlightTool>,
+    results: &'a mut [Option<ToolResultMessage>],
+    steer_woken: &'a std::collections::HashSet<usize>,
+}
+
+fn make_steer_wait_interrupted_result(call: &PendingCall, clock: &dyn Clock) -> ToolResultMessage {
+    ToolResultMessage::new(
+        call.id.clone(),
+        call.name.clone(),
+        vec![UserContent::text(
+            "[wait interrupted early by new user message; any background process remains running — read and respond to the user's message directly before resuming polling]",
+        )],
+        false,
+        clock.now_ms(),
+    )
+}
+
 async fn handle_segment_selection(
     env: &ToolPhaseContext<'_>,
     turn: u32,
     selected: std::result::Result<Option<(usize, Option<ExecutedToolResult>)>, ToolInterrupt>,
-    complete_calls: &[PendingCall],
-    in_flight: &mut FuturesUnordered<InFlightTool>,
-    results: &mut [Option<ToolResultMessage>],
+    seg_state: &mut SegmentRunState<'_>,
     state: &mut RunState,
 ) -> Option<ToolInterrupt> {
+    let SegmentRunState {
+        complete_calls,
+        in_flight,
+        results,
+        steer_woken,
+    } = seg_state;
     match selected {
         Err(reason) => {
             drain_in_flight_on_abort(in_flight, env.cfg.cancel_grace, turn, results, state).await;
             Some(reason)
         }
-        Ok(Some((idx, Some(exec)))) => {
+        Ok(Some((idx, Some(mut exec)))) => {
+            if exec.cancelled && steer_woken.contains(&idx) && !state.budget.is_aborted() {
+                exec.message =
+                    make_steer_wait_interrupted_result(&complete_calls[idx], env.clock.as_ref());
+                exec.metadata = None;
+            }
             let is_context_required = matches!(
                 elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
                 Some(elfin_ir::ToolResultDetails::ContextRequired)
@@ -708,16 +791,20 @@ async fn handle_segment_selection(
                 return Some(abort.into());
             }
             let call = &complete_calls[idx];
-            let fallback = ToolResultMessage::new(
-                call.id.clone(),
-                call.name.clone(),
-                vec![UserContent::text(format!(
-                    "tool `{}` execution task terminated unexpectedly",
-                    call.name
-                ))],
-                true,
-                env.clock.now_ms(),
-            );
+            let fallback = if steer_woken.contains(&idx) {
+                make_steer_wait_interrupted_result(call, env.clock.as_ref())
+            } else {
+                ToolResultMessage::new(
+                    call.id.clone(),
+                    call.name.clone(),
+                    vec![UserContent::text(format!(
+                        "tool `{}` execution task terminated unexpectedly",
+                        call.name
+                    ))],
+                    true,
+                    env.clock.now_ms(),
+                )
+            };
             state
                 .sink
                 .emit(
@@ -736,12 +823,12 @@ async fn handle_segment_selection(
     }
 }
 
-fn retain_grace_result(res: &ToolResultMessage) -> bool {
-    if !res.is_error {
+fn retain_grace_result(exec: &ExecutedToolResult) -> bool {
+    if !exec.cancelled {
         return true;
     }
     matches!(
-        res.content.first(),
+        exec.message.content.first(),
         Some(UserContent::Text { text })
             if text.starts_with(TOOL_NOT_STARTED_PREFIX) || text.starts_with(TOOL_DENIED_PREFIX)
     )
@@ -833,7 +920,7 @@ fn spawn_tool_call(
                     // so finished side effects are never misreported as TOOL_OUTCOME_UNKNOWN.
                     let grace_res = if !cancel_grace.is_zero() {
                         match tokio::time::timeout(cancel_grace, &mut fut).await {
-                            Ok(exec) if retain_grace_result(&exec.message) => Some(exec),
+                            Ok(exec) if retain_grace_result(&exec) => Some(exec),
                             _ => None,
                         }
                     } else {
@@ -845,8 +932,14 @@ fn spawn_tool_call(
         }
     })?;
 
+    let steer_interruptible = env
+        .catalog
+        .get(&call.name)
+        .is_some_and(elfin_ir::ToolSpec::is_steer_interruptible);
+
     Ok(InFlightTool {
         idx,
+        steer_interruptible,
         cancel: tool_cancel,
         rx: res_rx,
         completed: false,
@@ -871,7 +964,7 @@ async fn drain_in_flight_on_abort(
     }
     if grace.is_zero() {
         while let Some(Some((idx, maybe_exec))) = in_flight.next().now_or_never() {
-            if let Some(exec) = maybe_exec.filter(|e| retain_grace_result(&e.message)) {
+            if let Some(exec) = maybe_exec.filter(retain_grace_result) {
                 let is_context_required = matches!(
                     elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
                     Some(elfin_ir::ToolResultDetails::ContextRequired)
@@ -900,7 +993,7 @@ async fn drain_in_flight_on_abort(
     } else {
         let _ = tokio::time::timeout(grace, async {
             while let Some((idx, maybe_exec)) = in_flight.next().await {
-                if let Some(exec) = maybe_exec.filter(|e| retain_grace_result(&e.message)) {
+                if let Some(exec) = maybe_exec.filter(retain_grace_result) {
                     let is_context_required = matches!(
                         elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
                         Some(elfin_ir::ToolResultDetails::ContextRequired)

@@ -659,15 +659,15 @@ mod tests {
 
         let default_cfg = crate::ToolsPluginConfig::default();
         assert_eq!(
-            super::super::platform::resolve_shell_program_with(&default_cfg, false, "bash"),
+            super::super::command::resolve_shell_program_with(&default_cfg, false, "bash"),
             "bash"
         );
         assert_eq!(
-            super::super::platform::resolve_shell_program_with(&default_cfg, false, "sh"),
+            super::super::command::resolve_shell_program_with(&default_cfg, false, "sh"),
             "sh"
         );
         assert_eq!(
-            super::super::platform::resolve_shell_program_with(&default_cfg, true, "bash"),
+            super::super::command::resolve_shell_program_with(&default_cfg, true, "bash"),
             "cmd"
         );
         let explicit_sh = crate::ToolsPluginConfig {
@@ -675,7 +675,7 @@ mod tests {
             ..crate::ToolsPluginConfig::default()
         };
         assert_eq!(
-            super::super::platform::resolve_shell_program_with(&explicit_sh, false, "bash"),
+            super::super::command::resolve_shell_program_with(&explicit_sh, false, "bash"),
             "sh"
         );
     }

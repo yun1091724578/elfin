@@ -375,6 +375,7 @@ mod tests {
                         idempotent: false,
                         open_world: true,
                         source: Some("builtin".to_string()),
+                        ..Default::default()
                     },
                     consecutive_identical_calls: 0,
                     suggested_rules: Vec::new(),

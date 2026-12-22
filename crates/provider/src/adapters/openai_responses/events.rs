@@ -1,5 +1,5 @@
 use super::decoder::OpenAiResponsesDecoder;
-use crate::adapters::{mark_tool_call_truncated, DecoderSink, SseDecoder};
+use crate::adapters::common::{mark_tool_call_truncated, DecoderSink, SseDecoder};
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::maybe_parse_partial_json;
 use crate::sse::SseEvent;
@@ -824,7 +824,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .saturating_add(64)
             })
             .fold(0usize, usize::saturating_add);
-        crate::adapters::message_content_bytes(&self.message).saturating_add(meta_bytes)
+        crate::adapters::common::message_content_bytes(&self.message).saturating_add(meta_bytes)
     }
 
     fn block_count(&self) -> usize {

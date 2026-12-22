@@ -366,7 +366,9 @@ fn is_drive_relative_path(path: &Path) -> bool {
     false
 }
 
-fn is_reparse_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+/// Returns `true` if `path` is a symlink or (on Windows) a reparse-point link such as an NTFS
+/// directory junction (`mklink /J`) whose target resolves via `read_link`.
+pub fn is_reparse_link(path: &Path, meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -380,6 +382,85 @@ fn is_reparse_link(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
     let _ = path;
     false
+}
+
+/// Strip `root` prefix from `candidate` using platform-appropriate component matching
+/// (case-insensitive on Windows, exact on Unix). Returns `None` if `candidate` is not under `root`.
+pub fn strip_prefix_platform(candidate: &Path, root: &Path) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        candidate.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+    #[cfg(windows)]
+    {
+        let mut root_it = root.components();
+        let mut cand_it = candidate.components();
+        loop {
+            match root_it.next() {
+                None => {
+                    let mut rest = PathBuf::new();
+                    for comp in cand_it {
+                        rest.push(comp.as_os_str());
+                    }
+                    return Some(rest);
+                }
+                Some(r) => {
+                    let c = cand_it.next()?;
+                    if !component_eq_windows_ci(r, c) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fail-closed check verifying that `candidate` resolves cleanly AND strictly outside `root`.
+///
+/// Unlike `!is_path_inside_root(root, candidate)` (which fails open on tilde paths, Windows
+/// drive-relative paths, NUL bytes, or >8-hop symlink chains), this helper rejects any path that
+/// cannot be safely resolved or that resolves inside/equal to `root`.
+pub fn ensure_path_strictly_outside_root(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    if root.as_os_str().is_empty() || candidate.as_os_str().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    if has_nul_byte(root) || has_nul_byte(candidate) {
+        return Err("path must not contain NUL bytes".to_string());
+    }
+    if is_home_tilde_path(root) || is_home_tilde_path(candidate) {
+        return Err(format!(
+            "unexpanded home-tilde path `{}` is not permitted for trust boundary checks",
+            candidate.display()
+        ));
+    }
+    if is_drive_relative_path(root) || is_drive_relative_path(candidate) {
+        return Err(format!(
+            "drive-relative path `{}` is not permitted for trust boundary checks",
+            candidate.display()
+        ));
+    }
+    let Some(canonical_root) = resolve_path_with_ancestors(root, DEFAULT_MAX_SYMLINK_HOPS) else {
+        return Err(format!(
+            "unable to safely resolve workspace root `{}`",
+            root.display()
+        ));
+    };
+    let Some(canonical_candidate) =
+        resolve_path_with_ancestors(candidate, DEFAULT_MAX_SYMLINK_HOPS)
+    else {
+        return Err(format!(
+            "unable to safely resolve path `{}` (check symlinks and permissions)",
+            candidate.display()
+        ));
+    };
+    if path_starts_with_platform(&canonical_candidate, &canonical_root) {
+        return Err(format!(
+            "path `{}` must reside strictly outside workspace root `{}`",
+            candidate.display(),
+            root.display()
+        ));
+    }
+    Ok(canonical_candidate)
 }
 
 fn path_starts_with_platform(candidate: &Path, root: &Path) -> bool {

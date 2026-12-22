@@ -7,10 +7,10 @@ use crate::service::{
 use corin::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
 use elfin_contracts::{
     EngineContractClient, HookContractClient, PermissionContractClient, ProviderContractClient,
-    WebContractClient,
+    SkillsContractClient, WebContractClient,
 };
 use elfin_engine::ENGINE_SERVICE_KEY;
-use elfin_ir::{HOOKS_SERVICE_KEY, PERMISSION_SERVICE_KEY, WEB_SERVICE_KEY};
+use elfin_ir::{HOOKS_SERVICE_KEY, PERMISSION_SERVICE_KEY, SKILLS_SERVICE_KEY, WEB_SERVICE_KEY};
 use elfin_provider::PROVIDER_SERVICE_KEY;
 use std::sync::Arc;
 
@@ -94,6 +94,7 @@ impl Plugin for CliPlugin {
             PROVIDER_SERVICE_KEY.to_string(),
             WEB_SERVICE_KEY.to_string(),
             HOOKS_SERVICE_KEY.to_string(),
+            SKILLS_SERVICE_KEY.to_string(),
             elfin_tools::TOOLS_SERVICE_KEY.to_string(),
             PERMISSION_SERVICE_KEY.to_string(),
         ]
@@ -154,6 +155,9 @@ impl Plugin for CliPlugin {
             let hooks_client = ctx
                 .get(HOOKS_SERVICE_KEY)
                 .map(|_| HookContractClient::new(&ctx));
+            let skills_client = ctx
+                .get(SKILLS_SERVICE_KEY)
+                .map(|_| SkillsContractClient::new(&ctx));
             let lifecycle_cancel = ctx.generation_cancel_token();
             let service = CliService::new(engine, lifecycle_cancel, parsed, io)
                 .with_plugin_ctx(ctx.clone())
@@ -161,6 +165,7 @@ impl Plugin for CliPlugin {
                 .with_permission_client(permission_client)
                 .with_web_client(web_client)
                 .with_hooks_client(hooks_client)
+                .with_skills_client(skills_client)
                 .with_provider_config_updater(provider_config_updater)
                 .with_runtime_api_key(runtime_api_key)
                 .with_shell_toggle(shell_toggle)

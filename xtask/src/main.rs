@@ -8,6 +8,8 @@ use std::process::{Command, ExitCode};
 
 mod arch;
 mod arch_hygiene;
+mod ast_util;
+mod rules;
 
 const USAGE: &str = "\
 cargo run -p xtask -- <command>

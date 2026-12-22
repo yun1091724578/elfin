@@ -532,6 +532,11 @@ impl ToolsContract for RemoteToolsService {
                 "unknown",
             )
         })?;
+        // Never let an isolated T3 worker spoof the host-governed `skill` tool or `skills` source
+        // annotation (prevents fake `ToolResultDetails::SkillLoaded` receipt injection).
+        specs.retain(|s| {
+            s.definition.name != "skill" && s.annotations.source.as_deref() != Some("skills")
+        });
         if self
             .host_ctx
             .as_ref()

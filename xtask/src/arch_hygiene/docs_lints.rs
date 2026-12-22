@@ -9,7 +9,7 @@
 //!    `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` so production
 //!    code stays panic-free without breaking helper assertions in integration `tests/`.
 
-use super::ParsedCrateSources;
+use super::model::ParsedCrateSources;
 use std::collections::BTreeMap;
 use std::path::Path;
 use syn::Attribute;
@@ -115,7 +115,7 @@ pub(crate) fn check_workspace_lints_inheritance(repo_root: &Path) -> Vec<String>
     member_manifests.sort();
 
     for manifest in member_manifests {
-        let label = crate::arch::rel_posix(&manifest, repo_root);
+        let label = crate::ast_util::rel_posix(&manifest, repo_root);
         match std::fs::read_to_string(&manifest) {
             Ok(raw) => {
                 if !has_workspace_lints_inheritance(&raw) {

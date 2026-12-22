@@ -110,7 +110,7 @@ fn exec_read_file_inner(
     let parsed: ReadFileArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid read_file arguments: {e}"
             )));
         }
@@ -733,7 +733,9 @@ pub(crate) fn exec_read_image(
 ) -> ToolExecutionOutput {
     let parsed: ReadImageArgs = match serde_json::from_value(args) {
         Ok(a) => a,
-        Err(e) => return ToolExecutionOutput::err_text(format!("invalid read_image args: {e}")),
+        Err(e) => {
+            return ToolExecutionOutput::invalid_args_text(format!("invalid read_image args: {e}"));
+        }
     };
     let canonical = match sandbox.resolve_existing_for_read(&parsed.path) {
         Ok(p) => p,
@@ -838,7 +840,7 @@ pub(crate) fn exec_list_dir(
     let parsed: ListDirArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid list_dir arguments: {e}"
             )));
         }

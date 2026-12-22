@@ -8,7 +8,7 @@ use super::codec::{
     has_valid_dropped_prefix_compaction, validate_session_id, JournalLineRef, JSONL_SCHEMA_VERSION,
 };
 use super::meta_cache::{CacheWriteUpdate, SessionMetaCache};
-use super::reader::read_journal_locked;
+use super::reader::{read_journal_locked, JournalReadMode};
 use super::upgrade;
 use super::vacuum::{build_snapshot_journal_bytes, SnapshotPayload};
 use crate::error::{SessionStoreError, SessionStoreResult};
@@ -75,6 +75,7 @@ pub(super) fn fork_session_with_cancel(
         source_session_id,
         ctx.max_file_bytes,
         ctx.salvage_truncated_tail,
+        JournalReadMode::FullHistory,
         cancel,
     )?
     .ok_or_else(|| {
@@ -161,6 +162,7 @@ pub(super) fn fork_session_with_cancel(
             system_prompt: parsed_src.record.system_prompt.as_deref(),
             dropped_prefix_messages: target_dropped,
             surviving_messages: &messages[target_dropped..],
+            extra_messages: &[],
             compaction: kept_compaction.as_ref(),
             usage_checkpoint: None,
             recovery: Some(&parsed_src.record.recovery),

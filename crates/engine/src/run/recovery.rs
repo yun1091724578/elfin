@@ -497,6 +497,7 @@ mod tests {
                 summary: "sum".into(),
                 created_at_ms: 1,
                 folded_min_bytes: None,
+                preserved_skills_frozen: None,
             }),
             decision: CompactionDecision {
                 stage: CompactionStage::HardCompact,
@@ -506,6 +507,8 @@ mod tests {
                 heuristic_tokens_after: 10,
                 compaction_level: 1,
                 summarizer_degraded: false,
+                thresholds: None,
+                boundary_deferred: false,
             },
             summarizer_usage: None,
         };

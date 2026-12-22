@@ -1446,6 +1446,7 @@ async fn scenario4_recovery_persistence_strip_aware_checkpoint_and_midstream_ste
                 true,
             ),
             prefix_fingerprint: messages_prefix_fingerprint(&prefix),
+            overlay_fingerprint: None,
         };
         let prep_stripped = ctx_client
             .prepare(ContextPrepareRequest {
@@ -1467,6 +1468,8 @@ async fn scenario4_recovery_persistence_strip_aware_checkpoint_and_midstream_ste
                 strip_images: true,
                 strip_reasoning: true,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
             })
             .await
             .expect("strip-aware prepare");

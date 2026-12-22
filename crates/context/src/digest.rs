@@ -2,7 +2,29 @@
 
 use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::file_ops::strip_file_tracking_tags;
+use crate::skill_ops::strip_active_skills_tags;
 use elfin_ir::{ContentBlock, Message, UserContent};
+
+/// Returns `true` when `msg` is a synthetic harness preamble message (such as the frozen Turn-0
+/// `<available_skills>` catalog or a `[SessionStart hook]` notice) rather than a real user goal.
+pub(crate) fn is_synthetic_harness_preamble(msg: &Message) -> bool {
+    let Message::User {
+        content, synthetic, ..
+    } = msg
+    else {
+        return false;
+    };
+    if !*synthetic {
+        return false;
+    }
+    let Some(first_text) = content.iter().find_map(|c| match c {
+        UserContent::Text { text } => Some(text.trim_start()),
+        UserContent::Image(_) => None,
+    }) else {
+        return false;
+    };
+    first_text.starts_with("<available_skills>") || first_text.starts_with("[SessionStart hook")
+}
 
 const SUMMARY_TOOL_RESULT_HEAD_BYTES: usize = 300;
 const SUMMARY_TOOL_RESULT_TAIL_BYTES: usize = 900;
@@ -21,6 +43,11 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
             Message::User {
                 content, synthetic, ..
             } => {
+                if is_synthetic_harness_preamble(msg) {
+                    // Never let harness boilerplate (`<available_skills>` / `[SessionStart hook]`)
+                    // consume `head_count` slots and evict the user's real initial goal.
+                    continue;
+                }
                 let text = content
                     .iter()
                     .filter_map(|c| match c {
@@ -33,11 +60,13 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
                 let is_prior_cp = *synthetic && trimmed.starts_with("<context_summary");
                 let cleaned_owned;
                 let (body, limit) = if is_prior_cp {
-                    // Strip outer `<context_summary ...>...</context_summary>` and deterministic
-                    // `<read-files>` / `<modified-files>` tags so repeated deterministic fallback
-                    // never re-nests wrappers or duplicates file tracking sections.
+                    // Strip outer `<context_summary ...>...</context_summary>`, any attached
+                    // checkpoint overlay sections, `<read-files>` / `<modified-files>`, and
+                    // `<active-skills>` so deterministic fallback never re-nests wrappers or
+                    // truncates mid-tag.
                     let unwrapped = unwrap_context_summary_tag(trimmed);
-                    cleaned_owned = strip_file_tracking_tags(unwrapped);
+                    let no_files = strip_file_tracking_tags(unwrapped);
+                    cleaned_owned = strip_active_skills_tags(&no_files);
                     (cleaned_owned.trim(), 2_048)
                 } else {
                     (trimmed, 160)
@@ -94,10 +123,13 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
 
 fn unwrap_context_summary_tag(s: &str) -> &str {
     let after_open = s.find('>').map(|idx| &s[idx + 1..]).unwrap_or(s);
-    after_open
-        .strip_suffix("</context_summary>")
-        .unwrap_or(after_open)
-        .trim()
+    // Use `find("</context_summary>")` rather than `strip_suffix` so any post-compaction
+    // `CheckpointOverlay` appended after `</context_summary>` is cleanly excluded as well.
+    let inner = match after_open.find("</context_summary>") {
+        Some(end) => &after_open[..end],
+        None => after_open,
+    };
+    inner.trim()
 }
 
 fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -142,6 +174,9 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
         Message::User {
             content, synthetic, ..
         } => {
+            if is_synthetic_harness_preamble(msg) {
+                return Some("USER [harness preamble omitted]\n".to_string());
+            }
             let text = content
                 .iter()
                 .filter_map(|c| match c {

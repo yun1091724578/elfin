@@ -95,6 +95,7 @@ async fn large_window_400k_stays_verbatim_past_160k_and_240k_and_triggers_above_
             compaction_level: 0,
             request_fingerprint: req_fp,
             prefix_fingerprint: prefix_fp,
+            overlay_fingerprint: None,
         };
         let res = policy
             .prepare_context(ContextView {
@@ -116,6 +117,8 @@ async fn large_window_400k_stays_verbatim_past_160k_and_240k_and_triggers_above_
                 strip_images: false,
                 strip_reasoning: false,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
                 ctx: &app.root,
                 cancel: &cancel,
             })
@@ -140,6 +143,7 @@ async fn large_window_400k_stays_verbatim_past_160k_and_240k_and_triggers_above_
         compaction_level: 0,
         request_fingerprint: req_fp,
         prefix_fingerprint: prefix_fp,
+        overlay_fingerprint: None,
     };
     let compacted = policy
         .prepare_context(ContextView {
@@ -161,6 +165,8 @@ async fn large_window_400k_stays_verbatim_past_160k_and_240k_and_triggers_above_
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -248,6 +254,8 @@ async fn gentle_pruning_preserves_under_8kib_keeps_generous_preview_and_protects
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -560,6 +568,7 @@ async fn hard_compact_enforces_strict_shrink_gate_and_tracks_deterministic_file_
         keep_recent_messages: 2,
         folded_result_min_bytes: 8_192,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     };
 
     // Prefix exceeds 1024 tokens and exercises read_file, edit_file, write_file, and apply_patch
@@ -613,6 +622,8 @@ async fn hard_compact_enforces_strict_shrink_gate_and_tracks_deterministic_file_
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -672,6 +683,8 @@ async fn hard_compact_enforces_strict_shrink_gate_and_tracks_deterministic_file_
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -697,6 +710,7 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
         keep_recent_messages: 2,
         folded_result_min_bytes: 8_192,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -712,6 +726,7 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
         summary: "prior summary".to_string(),
         created_at_ms: 100,
         folded_min_bytes: None,
+        preserved_skills_frozen: None,
     };
     let req_fp = context_request_fingerprint(Some("m"), Some("sys"), &[], false, false);
 
@@ -736,6 +751,8 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -756,6 +773,7 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
         compaction_level: 0,
         request_fingerprint: req_fp,
         prefix_fingerprint: 999,
+        overlay_fingerprint: None,
     };
     let scaled = policy
         .prepare_context(ContextView {
@@ -777,6 +795,8 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -813,6 +833,8 @@ async fn post_compaction_tier2_drift_calibration_scales_only_under_matching_fing
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -842,6 +864,7 @@ async fn cache_safe_fork_preserves_unpruned_live_prefix_wire_profile_and_recover
         keep_recent_messages: 2,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     })
     .with_summarizer(Arc::new(PrefixCapturingSummarizer(Arc::clone(
         &seen_prefix,
@@ -882,6 +905,8 @@ async fn cache_safe_fork_preserves_unpruned_live_prefix_wire_profile_and_recover
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -976,6 +1001,7 @@ async fn cache_safe_fork_preserves_unpruned_live_prefix_wire_profile_and_recover
         temperature: Some(0.25),
         cache_retention: CacheRetention::Long,
         cache_key: Some("elfin-pinned-live-key".to_string()),
+        ..ContextWireProfile::default()
     };
     let media_prefix = vec![
         Message::User {
@@ -1163,6 +1189,7 @@ async fn file_ops_ignores_failed_or_denied_tool_calls_directories_and_xml_tag_in
         keep_recent_messages: 2,
         folded_result_min_bytes: 8_192,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     })
     .with_summarizer(Arc::new(FixedSummarizer));
     let app = App::new();
@@ -1187,6 +1214,8 @@ async fn file_ops_ignores_failed_or_denied_tool_calls_directories_and_xml_tag_in
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1220,6 +1249,7 @@ async fn hard_compact_overflow_preserves_128b_tail_fold_threshold() {
         keep_recent_messages: 8,
         folded_result_min_bytes: 8_192,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -1254,6 +1284,8 @@ async fn hard_compact_overflow_preserves_128b_tail_fold_threshold() {
                 strip_images: false,
                 strip_reasoning: false,
                 live_wire_profile: None,
+                checkpoint_overlay: None,
+                boundary_compaction: false,
                 ctx: &app.root,
                 cancel: &cancel,
             },
@@ -1452,6 +1484,7 @@ async fn summarizer_double_failure_refusal_and_cache_retention_none_regressions(
         keep_recent_messages: 2,
         folded_result_min_bytes: 8_192,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     })
     .with_summarizer(Arc::new(ProviderContextSummarizer::new(None)));
     let cancel = CancelToken::new();
@@ -1489,6 +1522,8 @@ async fn summarizer_double_failure_refusal_and_cache_retention_none_regressions(
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: Some(&no_cache_profile),
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1528,6 +1563,8 @@ async fn summarizer_double_failure_refusal_and_cache_retention_none_regressions(
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: Some(&long_cache_profile),
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1563,6 +1600,8 @@ async fn summarizer_double_failure_refusal_and_cache_retention_none_regressions(
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1640,6 +1679,7 @@ async fn custom_hard_compact_tokens_alone_honored_below_large_window_auto_trigge
         compaction_level: 0,
         request_fingerprint: context_request_fingerprint(Some("m"), Some("sys"), &[], false, false),
         prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+        overlay_fingerprint: None,
     };
     let res = policy
         .prepare_context(ContextView {
@@ -1661,6 +1701,8 @@ async fn custom_hard_compact_tokens_alone_honored_below_large_window_auto_trigge
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1733,6 +1775,7 @@ async fn repeated_compaction_refuses_anti_shrinking_checkpoint_after_determinist
         summary: "摘".repeat(680),
         created_at_ms: 100,
         folded_min_bytes: None,
+        preserved_skills_frozen: None,
     };
 
     let policy = DefaultContextPolicy::new(ContextPolicyConfig {
@@ -1742,6 +1785,7 @@ async fn repeated_compaction_refuses_anti_shrinking_checkpoint_after_determinist
         keep_recent_messages: 2,
         folded_result_min_bytes: 8_192,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     })
     .with_summarizer(Arc::new(BloatedBilledSummarizer));
     let app = App::new();
@@ -1767,6 +1811,8 @@ async fn repeated_compaction_refuses_anti_shrinking_checkpoint_after_determinist
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -1792,4 +1838,105 @@ async fn repeated_compaction_refuses_anti_shrinking_checkpoint_after_determinist
             .total_tokens,
         2_000
     );
+}
+
+#[tokio::test]
+async fn hard_compact_returns_calibrated_tokens_after_matching_thresholds_unit_space() {
+    let app = App::new();
+    let cancel = CancelToken::new();
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 1_200,
+        hard_compact_tokens: 1_600,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 50_000, // skip Stage 1 folding so Stage 2 runs directly
+        max_overflow_retries: 2,
+        preserve_active_skills: true,
+    });
+    let mk_asst = |text: String| {
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text,
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            api: Api::OpenAiCompletions,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 10,
+        })
+    };
+    let msgs = vec![
+        Message::user_text("u1 ".repeat(120)),
+        mk_asst("a1 ".repeat(120)),
+        Message::user_text("u2 ".repeat(120)),
+        mk_asst("a2 ".repeat(120)),
+        Message::user_text("u3 ".repeat(120)),
+        mk_asst("a3 ".repeat(120)),
+        Message::user_text("u4 ".repeat(120)),
+    ];
+    let raw_heuristic = elfin_context::estimate_context_tokens(Some("sys"), &msgs, &[]);
+    // Simulate a 2.5x real-vs-heuristic tokenizer ratio (within the 4x plausibility bound).
+    let measured_prompt_tokens = raw_heuristic.saturating_mul(5) / 2;
+    assert!(measured_prompt_tokens > 1_600);
+    let uc = UsageCheckpoint {
+        measured_prompt_tokens,
+        heuristic_prompt_tokens: raw_heuristic,
+        authoritative_len: msgs.len(),
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: context_request_fingerprint(Some("m"), Some("sys"), &[], false, false),
+        prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+        overlay_fingerprint: None,
+    };
+    let res = policy
+        .prepare_context(ContextView {
+            session_id: "s-hc-cal",
+            run_id: "r-hc-cal",
+            turn: 4,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: Some(&uc),
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("calibrated Stage 2 hard compact");
+    assert_eq!(res.decision.stage, CompactionStage::HardCompact);
+    assert!(res.decision.heuristic_tokens_after > 0);
+    let expected_calibrated = (res.decision.heuristic_tokens_after as u128
+        * res.decision.tokens_before as u128
+        / raw_heuristic as u128) as usize;
+    assert_eq!(
+        res.decision.tokens_after, expected_calibrated,
+        "Stage 2 HardCompact must return calibrated tokens_after matching tokens_before unit space (heuristic={})",
+        res.decision.heuristic_tokens_after
+    );
+    assert!(
+        res.decision.tokens_after > res.decision.heuristic_tokens_after,
+        "calibrated tokens_after ({}) must exceed raw heuristic ({}) under 2.5x drift",
+        res.decision.tokens_after,
+        res.decision.heuristic_tokens_after
+    );
+    app.close().await;
 }

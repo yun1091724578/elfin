@@ -504,6 +504,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
         summary: "bad".into(),
         created_at_ms: 1,
         folded_min_bytes: None,
+        preserved_skills_frozen: None,
     };
     let prepared = policy
         .prepare_context(PolicyContextView {
@@ -525,6 +526,8 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &CancelToken::new(),
         })

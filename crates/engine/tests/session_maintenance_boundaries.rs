@@ -191,6 +191,7 @@ impl ContextPolicy for SharedBlockingCompactPolicy {
                     created_at_ms: 1,
                     pruned_until: 0,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 }),
                 summarizer_usage: None,
             }))

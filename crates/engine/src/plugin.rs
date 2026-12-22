@@ -136,6 +136,7 @@ const VOLATILE_PATHS: &[&str] = &[
     "enable_soft_budget_notices",
     "max_parallel_tools",
     "read_only_mode",
+    "restore_skills_after_compaction",
     "soft_budget_final_pct",
     "soft_budget_warn_pct",
     "store_timeout_ms",
@@ -162,6 +163,7 @@ impl Plugin for EnginePlugin {
             elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             PERMISSION_SERVICE_KEY.to_string(),
             elfin_ir::HOOKS_SERVICE_KEY.to_string(),
+            elfin_ir::SKILLS_SERVICE_KEY.to_string(),
             CONTEXT_SERVICE_KEY.to_string(),
         ]
     }
@@ -211,6 +213,7 @@ impl Plugin for EnginePlugin {
                     "require_context_service": { "type": "boolean" },
                     "enable_soft_budget_notices": { "type": "boolean" },
                     "enable_convergence_notices": { "type": "boolean" },
+                    "restore_skills_after_compaction": { "type": "boolean" },
                     "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
                     "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
                     "spill_dir": { "type": ["string", "null"] },

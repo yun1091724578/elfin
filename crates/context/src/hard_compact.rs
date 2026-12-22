@@ -7,20 +7,23 @@ use crate::artifacts::{persist_folded_artifacts_best_effort, strip_failed_artifa
 use crate::config::ContextPolicyConfig;
 use crate::error::ContextResult;
 use crate::estimate::{
-    measure_messages_with_options, message_len_and_tokens_with_options, message_timestamp,
-    EstimateOptions, HistoryScan,
+    calibrate_token_count, measure_messages_with_options, message_len_and_tokens_with_options,
+    message_timestamp, EstimateOptions, HistoryScan,
 };
 use crate::file_ops::{append_file_tracking_sections, TrackedFileOps};
 use crate::prune::{
-    clone_with_fold, deterministic_prefix_digest, effective_prune_preview_bytes,
-    format_checkpoint_message, prune_old_tool_results, shrink_extreme_messages, FoldedArtifact,
-    PruneOptions,
+    clone_with_fold, collect_schema_error_call_ids, deterministic_prefix_digest,
+    effective_prune_preview_bytes, format_checkpoint_message, prune_old_tool_results,
+    shrink_extreme_messages, FoldedArtifact, PruneOptions,
+};
+use crate::skill_ops::{
+    append_active_skills_section, protected_skill_fold_indices, MAX_PRESERVED_SKILL_BYTES,
 };
 use crate::summarizer::{ContextSummarizer, SummarizeRequest};
 use corin::core::{CancelToken, Ctx};
 use elfin_ir::{
-    CompactionCheckpoint, CompactionDecision, CompactionStage, ContextWireProfile, Message,
-    ToolDefinition, Usage,
+    CompactionCheckpoint, CompactionDecision, CompactionStage, CompactionThresholds,
+    ContextWireProfile, Message, SkillLoadReceipt, ToolDefinition, Usage,
 };
 
 /// Minimum replaced-prefix size before enforcing the strict-shrink gate (`cp_tokens < prefix_tokens`).
@@ -39,15 +42,22 @@ pub(crate) struct HardCompactPlan {
     pub(crate) new_pruned_until: usize,
     pub(crate) prior_frozen_fold_min_bytes: usize,
     pub(crate) frozen_fold_min_bytes: usize,
+    pub(crate) prior_preserved_skills_frozen: bool,
+    /// Protected skill indices inside `auth_tail[..untouched_fold_count]` pre-computed from the
+    /// full `[base_offset..existing_pruned_until]` range so strict-shrink fallback matches Stage 0
+    /// byte-for-byte without splitting deduplication or budgets across `new_covered_until`.
+    pub(crate) prior_protected_tail: std::collections::HashSet<usize>,
     pub(crate) orig_bytes: usize,
     pub(crate) tokens_before: usize,
     pub(crate) orig_heuristic_tokens: usize,
     pub(crate) overhead_tokens: usize,
     pub(crate) hard_tokens: usize,
+    pub(crate) thresholds: CompactionThresholds,
     pub(crate) compaction_level: u32,
     pub(crate) pending_artifacts: Vec<FoldedArtifact>,
     pub(crate) estimate_opts: EstimateOptions,
     pub(crate) file_ops: TrackedFileOps,
+    pub(crate) active_skills: Vec<SkillLoadReceipt>,
 }
 
 pub(crate) struct HardCompactEnv<'a> {
@@ -67,7 +77,7 @@ pub(crate) struct HardCompactEnv<'a> {
 }
 
 pub(crate) async fn finish_hard_compact(
-    _cfg: &ContextPolicyConfig,
+    cfg: &ContextPolicyConfig,
     summarizer: Option<&dyn ContextSummarizer>,
     plan: HardCompactPlan,
     env: HardCompactEnv<'_>,
@@ -85,15 +95,19 @@ pub(crate) async fn finish_hard_compact(
         new_pruned_until,
         prior_frozen_fold_min_bytes,
         frozen_fold_min_bytes,
+        prior_preserved_skills_frozen,
+        prior_protected_tail,
         orig_bytes,
         tokens_before,
         orig_heuristic_tokens,
         overhead_tokens,
         hard_tokens,
+        thresholds,
         compaction_level,
         mut pending_artifacts,
         estimate_opts,
         file_ops,
+        active_skills,
     } = plan;
     let prefix = live_prefix.as_slice();
     let prefix_tokens = measure_messages_with_options(prefix, estimate_opts).tokens;
@@ -132,7 +146,12 @@ pub(crate) async fn finish_hard_compact(
         }
         None => (deterministic_prefix_digest(prefix), None, false),
     };
-    let summary_text = append_file_tracking_sections(&raw_summary, &file_ops);
+    let summary_with_files = append_file_tracking_sections(&raw_summary, &file_ops);
+    let summary_text = if cfg.preserve_active_skills {
+        append_active_skills_section(&summary_with_files, &active_skills)
+    } else {
+        summary_with_files
+    };
     let summary_ts = auth_tail.first().map(message_timestamp).unwrap_or(0);
     // Preserve Stage 1's folding watermark AND effective min_fold_bytes (128B on overflow,
     // window-scaled on tiny <8K windows, pinned threshold when already pruned) so overflow tail
@@ -140,6 +159,7 @@ pub(crate) async fn finish_hard_compact(
     let mut effective_pruned_until = new_pruned_until.max(new_covered_until);
     let tail_fold_min_bytes = frozen_fold_min_bytes;
     let tail_preview_bytes = effective_prune_preview_bytes(tail_fold_min_bytes, 0);
+    let tail_preserve_skills = cfg.preserve_active_skills && compaction_level < 2;
     let mut new_cp = CompactionCheckpoint {
         covered_until: new_covered_until,
         pruned_until: effective_pruned_until,
@@ -147,6 +167,8 @@ pub(crate) async fn finish_hard_compact(
         created_at_ms: summary_ts,
         folded_min_bytes: (effective_pruned_until > new_covered_until)
             .then_some(tail_fold_min_bytes),
+        preserved_skills_frozen: (effective_pruned_until > new_covered_until)
+            .then_some(tail_preserve_skills),
     };
     let mut cp_msg = format_checkpoint_message(&new_cp);
     let (mut cp_bytes, mut cp_tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
@@ -157,8 +179,13 @@ pub(crate) async fn finish_hard_compact(
     if prefix_tokens >= STRICT_SHRINK_MIN_PREFIX_TOKENS && cp_tokens >= prefix_tokens {
         let fallback_with_files =
             append_file_tracking_sections(&deterministic_prefix_digest(prefix), &file_ops);
+        let fallback_summary = if cfg.preserve_active_skills {
+            append_active_skills_section(&fallback_with_files, &active_skills)
+        } else {
+            fallback_with_files
+        };
         let candidate_cp = CompactionCheckpoint {
-            summary: fallback_with_files,
+            summary: fallback_summary,
             ..new_cp.clone()
         };
         let candidate_msg = format_checkpoint_message(&candidate_cp);
@@ -181,15 +208,22 @@ pub(crate) async fn finish_hard_compact(
             .saturating_sub(new_covered_until)
             .min(auth_tail.len());
         let untouched_preview = effective_prune_preview_bytes(prior_frozen_fold_min_bytes, 0);
+        let untouched_schema_err_ids = if untouched_fold_count > 0 {
+            collect_schema_error_call_ids(&auth_tail[..untouched_fold_count])
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut untouched = live_prefix;
         untouched.reserve(auth_tail.len());
         for (idx, msg) in auth_tail.into_iter().enumerate() {
-            if idx < untouched_fold_count {
+            if idx < untouched_fold_count && !prior_protected_tail.contains(&idx) {
                 untouched.push(clone_with_fold(
                     &msg,
                     prior_frozen_fold_min_bytes,
                     untouched_preview,
                     env.emit_artifact_pointers,
+                    prior_preserved_skills_frozen,
+                    &untouched_schema_err_ids,
                 ));
             } else {
                 untouched.push(msg);
@@ -206,6 +240,8 @@ pub(crate) async fn finish_hard_compact(
                 heuristic_tokens_after: orig_heuristic_tokens,
                 compaction_level,
                 summarizer_degraded: true,
+                thresholds: Some(thresholds),
+                boundary_deferred: false,
             },
             summarizer_usage,
         ));
@@ -217,13 +253,25 @@ pub(crate) async fn finish_hard_compact(
     let mut compacted = Vec::with_capacity(1 + auth_tail.len());
     compacted.push(cp_msg);
     let mut tail_scan = HistoryScan::default();
+    let tail_protected = if tail_preserve_skills && fold_count > 0 {
+        protected_skill_fold_indices(&auth_tail[..fold_count], MAX_PRESERVED_SKILL_BYTES)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let tail_schema_err_ids = if fold_count > 0 {
+        collect_schema_error_call_ids(&auth_tail[..fold_count])
+    } else {
+        std::collections::HashSet::new()
+    };
     for (idx, msg) in auth_tail.into_iter().enumerate() {
-        let out_msg = if idx < fold_count {
+        let out_msg = if idx < fold_count && !tail_protected.contains(&idx) {
             clone_with_fold(
                 &msg,
                 tail_fold_min_bytes,
                 tail_preview_bytes,
                 env.emit_artifact_pointers,
+                tail_preserve_skills,
+                &tail_schema_err_ids,
             )
         } else {
             msg
@@ -237,9 +285,14 @@ pub(crate) async fn finish_hard_compact(
         compacted.push(out_msg);
     }
     let mut compacted_bytes = cp_bytes.saturating_add(tail_scan.bytes);
-    let mut compacted_tokens = cp_tokens
+    let mut compacted_heuristic_tokens = cp_tokens
         .saturating_add(tail_scan.tokens)
         .saturating_add(overhead_tokens);
+    let mut compacted_tokens = calibrate_token_count(
+        compacted_heuristic_tokens,
+        orig_heuristic_tokens,
+        tokens_before,
+    );
     let mut persist_cp = Some(new_cp);
     if compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes {
         let tail_keep_recent = if compaction_level >= 2 { 0 } else { 1 };
@@ -252,6 +305,8 @@ pub(crate) async fn finish_hard_compact(
                 min_fold_bytes: tail_fold_min_bytes,
                 preview_bytes: tail_preview_bytes,
                 emit_artifact_pointers: env.emit_artifact_pointers,
+                preserve_active_skills: cfg.preserve_active_skills,
+                compaction_level,
                 estimate_opts,
             },
         ) {
@@ -259,19 +314,25 @@ pub(crate) async fn finish_hard_compact(
                 art.message_idx = new_covered_until.saturating_add(art.message_idx);
                 art
             }));
-            let candidate_until = new_covered_until.saturating_add(pruned.last_folded_idx + 1);
+            let candidate_until = new_covered_until.saturating_add(pruned.cutoff_idx + 1);
             effective_pruned_until = effective_pruned_until.max(candidate_until);
             if let Some(cp) = persist_cp.as_mut() {
                 cp.pruned_until = effective_pruned_until;
                 cp.folded_min_bytes = Some(tail_fold_min_bytes);
+                cp.preserved_skills_frozen = Some(tail_preserve_skills);
                 compacted[0] = format_checkpoint_message(cp);
             }
             let (cp_bytes_after, cp_tokens_after) =
                 message_len_and_tokens_with_options(&compacted[0], estimate_opts);
             compacted_bytes = cp_bytes_after.saturating_add(tail_scan.bytes);
-            compacted_tokens = cp_tokens_after
+            compacted_heuristic_tokens = cp_tokens_after
                 .saturating_add(tail_scan.tokens)
                 .saturating_add(overhead_tokens);
+            compacted_tokens = calibrate_token_count(
+                compacted_heuristic_tokens,
+                orig_heuristic_tokens,
+                tokens_before,
+            );
         }
     }
     let mut stage = CompactionStage::HardCompact;
@@ -289,7 +350,9 @@ pub(crate) async fn finish_hard_compact(
                 shrink_extreme_messages(&mut compacted[..1], step_budget);
                 after_scan = measure_messages_with_options(&compacted, estimate_opts);
             }
-            let after_tokens = after_scan.tokens.saturating_add(overhead_tokens);
+            let after_heuristic = after_scan.tokens.saturating_add(overhead_tokens);
+            let after_tokens =
+                calibrate_token_count(after_heuristic, orig_heuristic_tokens, tokens_before);
             let made_byte_progress = after_scan.bytes < orig_bytes;
             let made_token_progress = after_tokens < tokens_before;
             if (made_byte_progress && made_token_progress)
@@ -297,12 +360,14 @@ pub(crate) async fn finish_hard_compact(
             {
                 stage = CompactionStage::OverflowShrink;
                 cut_at = None;
+                compacted_heuristic_tokens = after_heuristic;
                 compacted_tokens = after_tokens;
                 break;
             }
             if step_budget <= 128 {
                 stage = CompactionStage::None;
                 cut_at = None;
+                compacted_heuristic_tokens = after_heuristic;
                 compacted_tokens = after_tokens;
                 break;
             }
@@ -336,9 +401,11 @@ pub(crate) async fn finish_hard_compact(
             cut_at,
             tokens_before,
             tokens_after: compacted_tokens,
-            heuristic_tokens_after: compacted_tokens,
+            heuristic_tokens_after: compacted_heuristic_tokens,
             compaction_level,
             summarizer_degraded,
+            thresholds: Some(thresholds),
+            boundary_deferred: false,
         },
         summarizer_usage,
     ))

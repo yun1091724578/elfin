@@ -1,6 +1,6 @@
-use super::phase::{PhaseToolRecord, ProcessPhase};
-use super::review::EditPreview;
-use super::Renderer;
+use super::super::phase::{PhaseToolRecord, ProcessPhase};
+use super::super::review::EditPreview;
+use super::super::Renderer;
 use crate::config::ResolvedUiMode;
 use crate::editor::display_width;
 use crate::io::TerminalIo;
@@ -205,10 +205,12 @@ fn tui_intermediate_edit_thinking_and_shell_collapse_to_one_line_once_reply_prin
             turn: 1,
             result: elfin_ir::ToolResultMessage {
                 check: None,
+                error_kind: None,
                 tool_call_id: "tc_w1".into(),
                 tool_name: "write_file".into(),
                 content: vec![elfin_ir::UserContent::text("ok")],
                 context_blocks: vec![],
+                skill: None,
                 is_error: false,
                 timestamp: 4,
             },
@@ -288,10 +290,12 @@ fn tui_intermediate_edit_thinking_and_shell_collapse_to_one_line_once_reply_prin
             turn: 2,
             result: elfin_ir::ToolResultMessage {
                 check: None,
+                error_kind: None,
                 tool_call_id: "tc_sh1".into(),
                 tool_name: "shell".into(),
                 content: vec![elfin_ir::UserContent::text("ok")],
                 context_blocks: vec![],
+                skill: None,
                 is_error: false,
                 timestamp: 8,
             },
@@ -433,10 +437,12 @@ fn docked_steer_composer_clears_phase_preview_cleanly_and_surfaces_mid_phase_fai
             turn: 1,
             result: elfin_ir::ToolResultMessage {
                 check: None,
+                error_kind: None,
                 tool_call_id: "e1".into(),
                 tool_name: "edit_file".into(),
                 content: vec![elfin_ir::UserContent::text("ok")],
                 context_blocks: vec![],
+                skill: None,
                 is_error: false,
                 timestamp: 1,
             },
@@ -453,10 +459,12 @@ fn docked_steer_composer_clears_phase_preview_cleanly_and_surfaces_mid_phase_fai
             turn: 1,
             result: elfin_ir::ToolResultMessage {
                 check: None,
+                error_kind: None,
                 tool_call_id: "sh_fail".into(),
                 tool_name: "shell".into(),
                 content: vec![elfin_ir::UserContent::text("compile error E0425")],
                 context_blocks: vec![],
+                skill: None,
                 is_error: true,
                 timestamp: 2,
             },

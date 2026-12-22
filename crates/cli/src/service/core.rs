@@ -8,7 +8,7 @@ use corin::core::{
 };
 use elfin_contracts::{
     EngineContractClient, HookContractClient, PermissionContractClient, ProviderContractClient,
-    WebContractClient,
+    SkillsContractClient, WebContractClient,
 };
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
 use elfin_ir::{
@@ -170,6 +170,7 @@ pub struct CliService {
     pub(crate) permission_client: Option<PermissionContractClient>,
     pub(crate) web_client: Option<WebContractClient>,
     pub(crate) hooks_client: Option<HookContractClient>,
+    pub(crate) skills_client: Option<SkillsContractClient>,
     pub(crate) provider_config_updater: Option<ProviderConfigUpdater>,
     pub(crate) shell_toggle: Option<ShellToggleFn>,
     pub(crate) web_toggle: Option<WebToggleFn>,
@@ -196,6 +197,7 @@ impl CliService {
             permission_client: None,
             web_client: None,
             hooks_client: None,
+            skills_client: None,
             provider_config_updater: None,
             shell_toggle: None,
             web_toggle: None,
@@ -240,6 +242,11 @@ impl CliService {
 
     pub fn with_hooks_client(mut self, client: Option<HookContractClient>) -> Self {
         self.hooks_client = client;
+        self
+    }
+
+    pub fn with_skills_client(mut self, client: Option<SkillsContractClient>) -> Self {
+        self.skills_client = client;
         self
     }
 
@@ -891,10 +898,12 @@ mod tests {
             Message::user_text("hi"),
             Message::ToolResult(ToolResultMessage {
                 check: None,
+                error_kind: None,
                 tool_call_id: "c1".into(),
                 tool_name: "read_file".into(),
                 content: vec![UserContent::text("ok")],
                 context_blocks: Vec::new(),
+                skill: None,
                 is_error: false,
                 timestamp: 2,
             }),

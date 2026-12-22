@@ -111,6 +111,8 @@ mod tests {
             sandbox: &ws,
             cfg: &cfg,
             shell_sandbox: None,
+            bg_procs: None,
+            session_id: None,
             cancel: &cancel,
         };
         TRACE

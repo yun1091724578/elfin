@@ -284,6 +284,8 @@ impl ContextPolicy for SpyPolicy {
                     heuristic_tokens_after: 1,
                     compaction_level: 0,
                     summarizer_degraded: false,
+                    thresholds: None,
+                    boundary_deferred: false,
                 },
                 summarizer_usage: None,
             })
@@ -327,6 +329,8 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
             strip_images: true,
             strip_reasoning: true,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .expect("prepare with spy policy");
@@ -361,6 +365,7 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
         keep_recent_messages: 2,
         folded_result_min_bytes: 128,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     })
     .with_summarizer(Arc::new(CapturingSummarizer(Arc::clone(&captured_sum))));
 
@@ -427,6 +432,8 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
         strip_images: true,
         strip_reasoning: true,
         live_wire_profile: None,
+        checkpoint_overlay: None,
+        boundary_compaction: false,
         ctx: &app2.root,
         cancel: &cancel,
     };
@@ -447,6 +454,7 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
         compaction_level: 0,
         request_fingerprint: context_request_fingerprint(Some("m"), None, &[], true, true),
         prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+        overlay_fingerprint: None,
     };
     let req_compact = ContextPrepareRequest {
         session_id: "s-dp".to_string(),
@@ -467,6 +475,8 @@ async fn context_view_forwards_reasoning_summarizer_and_strip_flags_through_serv
         strip_images: true,
         strip_reasoning: true,
         live_wire_profile: None,
+        checkpoint_overlay: None,
+        boundary_compaction: false,
     };
     let res_hard = policy
         .prepare_context(ContextView::from_request(&req_compact, &app2.root, &cancel))
@@ -528,6 +538,8 @@ async fn finish_hard_compact_extreme_overflow_uses_progressive_halving_and_repor
                     strip_images: false,
                     strip_reasoning: false,
                     live_wire_profile: None,
+                    checkpoint_overlay: None,
+                    boundary_compaction: false,
                 },
                 attempt: 1,
             },

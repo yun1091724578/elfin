@@ -23,6 +23,7 @@ pub(crate) const SUMMARY_RENDER_MAX_BYTES: usize = 48_000;
 pub(crate) struct EstimateOptions {
     pub(crate) strip_images: bool,
     pub(crate) strip_reasoning: bool,
+    pub(crate) omit_prior_turn_reasoning: bool,
 }
 
 /// Running `(bytes, tokens, tool_result_count)` totals for a message slice.
@@ -42,9 +43,31 @@ pub(crate) fn measure_messages_with_options(
     messages: &[Message],
     opts: EstimateOptions,
 ) -> HistoryScan {
+    let last_real_user = opts
+        .omit_prior_turn_reasoning
+        .then(|| {
+            messages.iter().rposition(|m| {
+                matches!(
+                    m,
+                    Message::User {
+                        synthetic: false,
+                        ..
+                    }
+                )
+            })
+        })
+        .flatten();
     let mut scan = HistoryScan::default();
-    for msg in messages {
-        let (bytes, tokens) = message_len_and_tokens_with_options(msg, opts);
+    for (idx, msg) in messages.iter().enumerate() {
+        let msg_opts = if last_real_user.is_some_and(|u| idx < u) {
+            EstimateOptions {
+                strip_reasoning: true,
+                ..opts
+            }
+        } else {
+            opts
+        };
+        let (bytes, tokens) = message_len_and_tokens_with_options(msg, msg_opts);
         scan.bytes = scan.bytes.saturating_add(bytes);
         scan.tokens = scan.tokens.saturating_add(tokens);
         if matches!(msg, Message::ToolResult(_)) {
@@ -195,6 +218,7 @@ pub(crate) struct CalibrationInput<'a> {
     pub system_prompt: Option<&'a str>,
     pub tools: &'a [ToolDefinition],
     pub authoritative_messages: &'a [Message],
+    pub overlay_fingerprint: Option<&'a str>,
     pub estimate_opts: EstimateOptions,
 }
 
@@ -209,6 +233,7 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
         system_prompt,
         tools,
         authoritative_messages,
+        overlay_fingerprint,
         estimate_opts,
     } = *input;
     let Some(uc) = usage_checkpoint else {
@@ -228,14 +253,19 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
         return heuristic_total;
     }
 
-    // Tier 1: exact prefix anchor (measured prompt + heuristic delta for newly appended suffix).
+    // Tier 1: exact active-window prefix anchor (`[covered_until..uc.authoritative_len]`) so
+    // calibration stays O(active) and 100% invariant when `session@1` vacuums or `engine`
+    // releases `[0..covered_until]` into canonical tombstones.
     if uc.covered_until == covered_until
         && uc.pruned_until == pruned_until
         && uc.compaction_level == compaction_level
+        && uc.overlay_fingerprint.as_deref() == overlay_fingerprint
         && uc.authoritative_len <= authoritative_messages.len()
+        && covered_until <= uc.authoritative_len
     {
-        let prefix_fp =
-            messages_prefix_fingerprint(&authoritative_messages[..uc.authoritative_len]);
+        let prefix_fp = messages_prefix_fingerprint(
+            &authoritative_messages[covered_until..uc.authoritative_len],
+        );
         if uc.prefix_fingerprint == prefix_fp {
             let delta_tokens = authoritative_messages[uc.authoritative_len..]
                 .iter()
@@ -273,6 +303,23 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
     }
 
     heuristic_total
+}
+
+/// Scale a post-compaction heuristic token count into the same calibrated unit space as
+/// `tokens_before` (derived from upstream `UsageCheckpoint` when available), preserving
+/// unit consistency across Stage 0/1/2/3 `CompactionDecision.tokens_after` and thresholds.
+pub(crate) fn calibrate_token_count(
+    raw_tokens: usize,
+    initial_heuristic: usize,
+    tokens_before: usize,
+) -> usize {
+    if initial_heuristic > 0 && tokens_before != initial_heuristic {
+        let scaled = (raw_tokens as u128).saturating_mul(tokens_before as u128)
+            / (initial_heuristic as u128);
+        usize::try_from(scaled).unwrap_or(usize::MAX)
+    } else {
+        raw_tokens
+    }
 }
 
 pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {

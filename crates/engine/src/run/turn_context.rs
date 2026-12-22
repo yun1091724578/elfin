@@ -129,6 +129,7 @@ pub(crate) async fn prepare_run_resources(
                 state.model_max_output_tokens = Some(m.max_tokens);
             }
             state.model_reasoning = m.reasoning;
+            state.model_omit_prior_turn_reasoning = model_omits_prior_turn_reasoning(&m);
             if state.model_context_window.is_none() || state.model_max_output_tokens.is_none() {
                 if let Some(spec) = elfin_ir::catalog::lookup_known_model(&m.id) {
                     state
@@ -156,6 +157,7 @@ pub(crate) async fn prepare_run_resources(
                     state.model_max_output_tokens = Some(spec.max_tokens);
                     state.model_reasoning = spec.reasoning;
                 }
+                state.model_omit_prior_turn_reasoning = alias_omits_prior_turn_reasoning(alias);
             }
             // On transient `list_models()` failure, preserve the previously resolved
             // `provider:model` key instead of flipping to `:alias` and wiping recovery /
@@ -208,6 +210,7 @@ pub(crate) async fn prepare_run_resources(
                     state.model_max_output_tokens = Some(spec.max_tokens);
                     state.model_reasoning = spec.reasoning;
                 }
+                state.model_omit_prior_turn_reasoning = alias_omits_prior_turn_reasoning(alias);
             }
             SessionRecoveryState::model_key("", plan.model_alias.as_deref().unwrap_or("default"))
         }
@@ -243,6 +246,28 @@ enum ResolvedRunModel {
     Found(Box<elfin_ir::WireModelSummary>),
     NotFound,
     TransientError,
+}
+
+fn model_omits_prior_turn_reasoning(m: &elfin_ir::WireModelSummary) -> bool {
+    if let Some(compat) = m.compat.as_ref() {
+        return compat.thinking_format == elfin_ir::ThinkingFormat::ReasoningContent;
+    }
+    let endpoint_preset = elfin_ir::catalog::lookup_provider_preset(&m.provider);
+    elfin_ir::catalog::resolve_api_compat(endpoint_preset, m.api.as_str(), &m.base_url, &m.id)
+        .and_then(|v| serde_json::from_value::<elfin_ir::OpenAiCompat>(v).ok())
+        .is_some_and(|c| c.thinking_format == elfin_ir::ThinkingFormat::ReasoningContent)
+}
+
+fn alias_omits_prior_turn_reasoning(alias: &str) -> bool {
+    let Some(preset) = elfin_ir::catalog::lookup_provider_by_model(alias) else {
+        return false;
+    };
+    preset
+        .compat_by_api
+        .get(preset.default_api.as_str())
+        .or_else(|| preset.compat_by_api.get("openai-responses"))
+        .and_then(|v| serde_json::from_value::<elfin_ir::OpenAiCompat>(v.clone()).ok())
+        .is_some_and(|c| c.thinking_format == elfin_ir::ThinkingFormat::ReasoningContent)
 }
 
 async fn resolve_run_model(
@@ -302,8 +327,72 @@ async fn project_context_step(
 ) -> ContextStep<Option<PreparedContext>> {
     let tool_choice = effective_tool_choice(plan, state.budget.turns());
     let sys = state.journal.effective_system_prompt();
-    let live_wire_profile = elfin_ir::ContextWireProfile::from_wire_options(&plan.provider_options);
+    let mut live_wire_profile =
+        elfin_ir::ContextWireProfile::from_wire_options(&plan.provider_options);
+    live_wire_profile.omit_prior_turn_reasoning = state.model_omit_prior_turn_reasoning;
+    let boundary_compaction = state
+        .active_model_key
+        .as_deref()
+        .is_some_and(|key| state.journal.recovery().is_boundary_compaction_pending(key));
     let cancel = state.budget.child_cancel();
+    let effective_level = match overflow_attempt {
+        None => compaction_level,
+        Some(attempt) => compaction_level.saturating_add(attempt),
+    };
+    let pre_covered_until = state.journal.compaction().map_or(0, |cp| cp.covered_until);
+    let skill_tool_available =
+        env.catalog.get("skill").is_some() && env.ctx.get(elfin_ir::SKILLS_SERVICE_KEY).is_some();
+
+    // Resolve any existing checkpoint overlay BEFORE calling `context@1` so token budgeting,
+    // `UsageCheckpoint` calibration, Cache-Safe Fork `live_prefix[0]`, and extreme overflow drop
+    // (`effective_level >= 2`) stay 100% unified across both normal turns and overflow retries.
+    let pre_overlay = if pre_covered_until > 0 && effective_level < 2 && skill_tool_available {
+        let ov_fut = crate::policy::skills::resolve_post_compaction_skills_overlay(
+            crate::policy::skills::ResolveSkillsOverlayParams {
+                ctx: env.ctx,
+                correlation_id: plan.correlation_id.as_deref(),
+                authoritative_messages: state.journal.messages(),
+                covered_until: pre_covered_until,
+                compaction_summary: state.journal.compaction().map(|cp| cp.summary.as_str()),
+                cached_compacted_skills: state.journal.compacted_skill_receipts(),
+                compaction_level: effective_level,
+                restore_active_skills: plan.restore_skills_after_compaction,
+                cancel: &cancel,
+            },
+            &mut state.cached_skill_restoration,
+        );
+        tokio::select! {
+            biased;
+            _ = state.budget.cancelled() => {
+                cancel.cancel();
+                state
+                    .journal
+                    .append_turn_aborted_best_effort(
+                        AbortReason::Cancelled.turn_aborted_label(),
+                        env.clock.as_ref(),
+                    )
+                    .await;
+                return ContextStep::Stop(Box::new(TurnDirective::Cancelled { partial: None }));
+            }
+            _ = state.budget.wait_wall_deadline() => {
+                cancel.cancel();
+                state
+                    .journal
+                    .append_turn_aborted_best_effort(
+                        AbortReason::WallTime.turn_aborted_label(),
+                        env.clock.as_ref(),
+                    )
+                    .await;
+                return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
+                    BudgetExceededReason::WallTime,
+                )));
+            }
+            ov = ov_fut => ov,
+        }
+    } else {
+        None
+    };
+
     let view = ContextView {
         session_id: &plan.session_id,
         run_id: &plan.run_id,
@@ -323,6 +412,8 @@ async fn project_context_step(
         strip_images: state.strip_images,
         strip_reasoning: state.strip_reasoning,
         live_wire_profile: Some(&live_wire_profile),
+        checkpoint_overlay: pre_overlay.as_ref(),
+        boundary_compaction,
         ctx: env.ctx,
         cancel: &cancel,
     };
@@ -363,7 +454,7 @@ async fn project_context_step(
         out = fut => out,
     };
     match (overflow_attempt, res) {
-        (None, Ok(Some(prepared))) => {
+        (None, Ok(Some(mut prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {
                 record_turn_usage(state, usage);
                 if state.budget.missing_metering() {
@@ -379,6 +470,22 @@ async fn project_context_step(
                         BudgetExceededReason::MaxCostUsd,
                     )));
                 }
+            }
+            if let Some(stop) = finalize_prepared_checkpoint_overlay(
+                OverlayFinalizeCtx {
+                    plan,
+                    env,
+                    turn,
+                    pre_covered_until,
+                    skill_tool_available,
+                    pre_overlay: pre_overlay.as_ref(),
+                },
+                &mut prepared,
+                state,
+            )
+            .await
+            {
+                return stop;
             }
             ContextStep::Ready(Some(prepared))
         }
@@ -387,7 +494,7 @@ async fn project_context_step(
             error,
             partial: None,
         })),
-        (Some(_), Ok(Some(prepared))) => {
+        (Some(_), Ok(Some(mut prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {
                 record_turn_usage(state, usage);
                 if state.budget.missing_metering() {
@@ -404,11 +511,149 @@ async fn project_context_step(
                     )));
                 }
             }
+            if let Some(stop) = finalize_prepared_checkpoint_overlay(
+                OverlayFinalizeCtx {
+                    plan,
+                    env,
+                    turn,
+                    pre_covered_until,
+                    skill_tool_available,
+                    pre_overlay: pre_overlay.as_ref(),
+                },
+                &mut prepared,
+                state,
+            )
+            .await
+            {
+                return stop;
+            }
             ContextStep::Ready(Some(prepared))
         }
         (Some(_), Ok(None)) => ContextStep::Ready(None),
         (Some(_), Err(_)) => ContextStep::Ready(None),
     }
+}
+
+struct OverlayFinalizeCtx<'a> {
+    plan: &'a FrozenRunPlan,
+    env: &'a TurnContextEnv<'a>,
+    turn: u32,
+    pre_covered_until: usize,
+    skill_tool_available: bool,
+    pre_overlay: Option<&'a elfin_ir::CheckpointOverlay>,
+}
+
+/// Synchronize `state.active_overlay_fingerprint` and attach a fresh [`elfin_ir::CheckpointOverlay`]
+/// ONLY when this projection just minted a brand-new `HardCompact` checkpoint (`new_cov != pre_cov`)
+/// at `compaction_level < 2`, updating `heuristic_tokens_after` and KV-cache rewrite telemetry.
+async fn finalize_prepared_checkpoint_overlay(
+    fctx: OverlayFinalizeCtx<'_>,
+    prepared: &mut PreparedContext,
+    state: &mut RunState,
+) -> Option<ContextStep<Option<PreparedContext>>> {
+    let OverlayFinalizeCtx {
+        plan,
+        env,
+        turn,
+        pre_covered_until,
+        skill_tool_available,
+        pre_overlay,
+    } = fctx;
+    let new_cov = prepared
+        .new_checkpoint
+        .as_ref()
+        .map_or(pre_covered_until, |cp| cp.covered_until);
+    let cp_is_genuine = prepared
+        .context
+        .messages
+        .first()
+        .is_some_and(crate::policy::skills::is_checkpoint_summary_message);
+
+    let applied_fp = if new_cov > 0
+        && new_cov != pre_covered_until
+        && cp_is_genuine
+        && prepared.decision.compaction_level < 2
+        && skill_tool_available
+    {
+        let ov_cancel = state.budget.child_cancel();
+        let ov_fut = crate::policy::skills::resolve_post_compaction_skills_overlay(
+            crate::policy::skills::ResolveSkillsOverlayParams {
+                ctx: env.ctx,
+                correlation_id: plan.correlation_id.as_deref(),
+                authoritative_messages: state.journal.messages(),
+                covered_until: new_cov,
+                compaction_summary: prepared
+                    .new_checkpoint
+                    .as_ref()
+                    .or_else(|| state.journal.compaction())
+                    .map(|cp| cp.summary.as_str()),
+                cached_compacted_skills: state.journal.compacted_skill_receipts(),
+                compaction_level: prepared.decision.compaction_level,
+                restore_active_skills: plan.restore_skills_after_compaction,
+                cancel: &ov_cancel,
+            },
+            &mut state.cached_skill_restoration,
+        );
+        let new_ov = tokio::select! {
+            biased;
+            _ = state.budget.cancelled() => {
+                ov_cancel.cancel();
+                state
+                    .journal
+                    .append_turn_aborted_best_effort(
+                        AbortReason::Cancelled.turn_aborted_label(),
+                        env.clock.as_ref(),
+                    )
+                    .await;
+                return Some(ContextStep::Stop(Box::new(TurnDirective::Cancelled { partial: None })));
+            }
+            _ = state.budget.wait_wall_deadline() => {
+                ov_cancel.cancel();
+                state
+                    .journal
+                    .append_turn_aborted_best_effort(
+                        AbortReason::WallTime.turn_aborted_label(),
+                        env.clock.as_ref(),
+                    )
+                    .await;
+                return Some(ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
+                    BudgetExceededReason::WallTime,
+                ))));
+            }
+            ov = ov_fut => ov,
+        };
+        if let Some(ov) = new_ov {
+            let extra_tokens = crate::policy::skills::attach_overlay_to_checkpoint_message(
+                &mut prepared.context.messages,
+                &ov,
+            );
+            prepared.decision.heuristic_tokens_after = prepared
+                .decision
+                .heuristic_tokens_after
+                .saturating_add(extra_tokens);
+            prepared.decision.tokens_after =
+                prepared.decision.tokens_after.saturating_add(extra_tokens);
+            Some(ov.fingerprint)
+        } else {
+            None
+        }
+    } else if cp_is_genuine && prepared.decision.compaction_level < 2 {
+        pre_overlay.map(|ov| ov.fingerprint.clone())
+    } else {
+        None
+    };
+
+    if applied_fp != state.active_overlay_fingerprint {
+        // Only record a standalone prefix rewrite when compaction itself did not already rewrite
+        // the prefix this turn (avoiding swallowing `CompactionThrash` on HardCompact turns).
+        if state.active_overlay_fingerprint.is_some()
+            && prepared.decision.stage == elfin_ir::CompactionStage::None
+        {
+            let _ = state.cache_telemetry.note_prefix_rewrite(turn);
+        }
+        state.active_overlay_fingerprint = applied_fp;
+    }
+    None
 }
 
 pub(crate) async fn assemble_context(
@@ -533,6 +778,7 @@ pub(crate) async fn settle_steered_turn(
     {
         Ok(appended) => {
             if !appended.is_empty() {
+                state.book_boundary_compaction_if_needed();
                 state
                     .sink
                     .emit(

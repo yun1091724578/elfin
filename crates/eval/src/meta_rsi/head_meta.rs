@@ -1,6 +1,13 @@
+use super::kv_bench::run_long_horizon_kv_benchmark;
+use super::types::{HeadBenchReport, HeadMetaRsiReport, HeadMetaRsiRoundSummary, META_SEQ};
 use crate::app::close_on_error;
-use corin::core::run_blocking_io;
-use corin::core::{App, CallOptions, CancelToken};
+use crate::rsi::LiveRsiConfig;
+use crate::worktree::{
+    check_worktree_scope_sync, cleanup_worktree_sync, commit_worktree_paths_sync,
+    create_branch_worktree_sync, delete_branch_sync, find_repo_root_sync, git_head_sha_sync,
+    meta_target_dir, run_cargo_in_worktree, run_host_xtask_arch_on_worktree, tail_lines,
+};
+use corin::core::{run_blocking_io, App, CallOptions, CancelToken};
 use elfin_context::{
     estimate_context_tokens, ContextPlugin, ContextPolicy, ContextPolicyConfig, ContextView,
     DefaultContextPolicy,
@@ -19,19 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
-
-use crate::rsi::LiveRsiConfig;
-
-use super::kv_bench::run_long_horizon_kv_benchmark;
-use super::types::{HeadBenchReport, HeadMetaRsiReport, HeadMetaRsiRoundSummary, META_SEQ};
-use crate::worktree::{
-    check_worktree_scope_sync, cleanup_worktree_sync, commit_worktree_paths_sync,
-    create_branch_worktree_sync, delete_branch_sync, find_repo_root_sync, git_head_sha_sync,
-    meta_target_dir, run_cargo_in_worktree, run_host_xtask_arch_on_worktree, tail_lines,
-};
-// ============================================================================
 // Clean-HEAD Benchmark (--head-bench) & True HEAD-Baseline Meta-RSI (--meta-rsi-head)
-// ============================================================================
 
 fn build_head_bench_tools() -> Vec<ToolDefinition> {
     let names = [
@@ -156,6 +151,8 @@ fn bench_context_view<'a>(
         strip_images: false,
         strip_reasoning: false,
         live_wire_profile: None,
+        checkpoint_overlay: None,
+        boundary_compaction: false,
         ctx: runtime.0,
         cancel: runtime.1,
     }
@@ -370,6 +367,7 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
         summary: String::new(),
         created_at_ms: 0,
         folded_min_bytes: None,
+        preserved_skills_frozen: None,
     };
     let policy = DefaultContextPolicy::new(ContextPolicyConfig {
         soft_prune_tokens: 25_000,

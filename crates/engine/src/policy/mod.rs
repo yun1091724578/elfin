@@ -12,6 +12,7 @@ mod convergence;
 mod doom_loop;
 pub mod hooks;
 pub mod observer;
+pub mod skills;
 pub mod tool;
 
 pub use approval::{

@@ -24,12 +24,44 @@ impl TrackedFileOps {
     }
 }
 
-/// Collect cumulative read-only and modified file paths from **succeeded** (`!is_error`) tool calls
-/// in `prefix`. Failed, denied, or uncompleted tool calls are ignored so post-compaction turns are
-/// never misled into believing a rejected edit took effect. Any path that was modified is omitted
-/// from `read_files` to avoid redundant entries.
-pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
-    let succeeded_ids: HashSet<&str> = prefix
+/// Parse persisted `<read-files>` and `<modified-files>` sections from an earlier compaction
+/// summary so multi-compaction sessions preserve cumulative file history even after `session@1`
+/// vacuums `[0..base_offset]` into tombstones.
+fn parse_file_tracking_sections(summary: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    fn extract_lines(input: &str, open_tag: &str, close_tag: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut rest = input;
+        while let Some(start) = rest.find(open_tag) {
+            let after_open = &rest[start + open_tag.len()..];
+            let Some(end) = after_open.find(close_tag) else {
+                break;
+            };
+            for raw in after_open[..end].lines() {
+                if let Some(clean) = clean_tracked_path(raw) {
+                    out.insert(clean);
+                }
+            }
+            rest = &after_open[end + close_tag.len()..];
+        }
+        out
+    }
+    let read_set = extract_lines(summary, "<read-files>", "</read-files>");
+    let modified_set = extract_lines(summary, "<modified-files>", "</modified-files>");
+    (read_set, modified_set)
+}
+
+/// Merge prior compacted `<read-files>` / `<modified-files>` ledgers (from `prior_summary`, if
+/// any) with newly scanned file operations in `delta_prefix` (`[base_offset..new_covered_until]`),
+/// achieving O(delta) scanning and 100% fidelity across vacuumed tombstone prefixes.
+pub(crate) fn collect_file_ops_with_prior(
+    prior_summary: Option<&str>,
+    delta_prefix: &[Message],
+) -> TrackedFileOps {
+    let (mut read_set, mut modified_set) = prior_summary
+        .map(parse_file_tracking_sections)
+        .unwrap_or_default();
+
+    let succeeded_ids: HashSet<&str> = delta_prefix
         .iter()
         .filter_map(|msg| match msg {
             Message::ToolResult(tr) if !tr.is_error => Some(tr.tool_call_id.as_str()),
@@ -37,10 +69,7 @@ pub(crate) fn collect_file_ops(prefix: &[Message]) -> TrackedFileOps {
         })
         .collect();
 
-    let mut read_set: BTreeSet<String> = BTreeSet::new();
-    let mut modified_set: BTreeSet<String> = BTreeSet::new();
-
-    for msg in prefix {
+    for msg in delta_prefix {
         let Message::Assistant(asst) = msg else {
             continue;
         };

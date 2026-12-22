@@ -10,6 +10,7 @@ fn verify_order(tools: &dyn Plugin, approval: &dyn Plugin) {
         &elfin_provider::ProviderPlugin::new(),
         &elfin_session::SessionPlugin::new(),
         &elfin_web::WebPlugin::new(),
+        &elfin_skills::SkillsPlugin::new(),
         tools,
         approval,
         &elfin_permission::PermissionPlugin::new(),

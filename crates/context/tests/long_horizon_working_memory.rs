@@ -9,8 +9,9 @@
 use corin::core::{App, CancelToken};
 use elfin_context::{ContextPolicy, ContextPolicyConfig, ContextView, DefaultContextPolicy};
 use elfin_ir::{
-    Api, AssistantMessage, CompactionStage, ContentBlock, Message, StopReason, ToolResultMessage,
-    Usage, UserContent,
+    context_request_fingerprint, messages_prefix_fingerprint, Api, AssistantMessage,
+    CompactionCheckpoint, CompactionStage, ContentBlock, Message, SkillLoadReceipt, SkillScope,
+    StopReason, ToolResultMessage, Usage, UsageCheckpoint, UserContent,
 };
 use serde_json::json;
 
@@ -70,6 +71,7 @@ async fn micro_prune_preserves_shell_tail_verdict_and_folds_old_unsigned_thinkin
         keep_recent_messages: 4,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -149,6 +151,8 @@ async fn micro_prune_preserves_shell_tail_verdict_and_folds_old_unsigned_thinkin
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -292,6 +296,8 @@ async fn micro_prune_preserves_shell_tail_verdict_and_folds_old_unsigned_thinkin
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -317,6 +323,7 @@ async fn stage1_escalates_to_hard_compact_after_many_pruned_results_when_still_a
         keep_recent_messages: 6,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
     let app = App::new();
     let cancel = CancelToken::new();
@@ -384,6 +391,8 @@ async fn stage1_escalates_to_hard_compact_after_many_pruned_results_when_still_a
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -420,5 +429,223 @@ async fn stage1_escalates_to_hard_compact_after_many_pruned_results_when_still_a
         raw_tail_trs, 3,
         "all 3 recent exchanges inside keep_recent_messages=6 must stay verbatim, not folded to keep_recent=1"
     );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn post_vacuum_tombstones_preserve_file_ops_active_skills_and_usage_calibration() {
+    let app = App::new();
+    let cancel = CancelToken::new();
+
+    // 1. Simulate a session already vacuumed by `session@1`: indices 0..4 are empty tombstones,
+    //    and `prior_cp.summary` carries the previously persisted <read-files>, <modified-files>,
+    //    and <active-skills> ledgers from the first compaction.
+    let tombstone = || Message::User {
+        content: Vec::new(),
+        timestamp: 0,
+        synthetic: true,
+    };
+    let prior_cp = CompactionCheckpoint {
+        covered_until: 4,
+        pruned_until: 4,
+        summary: "Earlier work summary.\n\n\
+<read-files>\nalpha.rs\nkeep_read.rs\n</read-files>\n\n\
+<modified-files>\nbeta.rs\n</modified-files>\n\n\
+<active-skills>\n- user:prior-skill (name=prior-skill, scope=user, sha256=abcdef123456)\n</active-skills>"
+            .to_string(),
+        created_at_ms: 100,
+        folded_min_bytes: None,
+        preserved_skills_frozen: None,
+    };
+
+    let mut msgs = vec![tombstone(), tombstone(), tombstone(), tombstone()];
+    // Turn A (4..7): reads gamma.rs, modifies alpha.rs (promoting it from read -> modified!),
+    // and loads a second skill `user:new-skill`.
+    msgs.push(Message::user_text(
+        "Continue refactoring alpha.rs and gamma.rs",
+    ));
+    msgs.push(make_asst_with_thinking_and_call(
+        "c_read",
+        "read_file",
+        json!({ "path": "gamma.rs" }),
+        None,
+    ));
+    msgs.push(make_tr("c_read", "read_file", "g".repeat(1200), false));
+    msgs.push(make_asst_with_thinking_and_call(
+        "c_edit",
+        "edit_file",
+        json!({ "path": "alpha.rs" }),
+        None,
+    ));
+    msgs.push(make_tr("c_edit", "edit_file", "ok ".repeat(400), false));
+    msgs.push(make_asst_with_thinking_and_call(
+        "c_skill",
+        "skill",
+        json!({ "action": "load", "name": "new-skill" }),
+        None,
+    ));
+    let mut skill_tr = ToolResultMessage::new(
+        "c_skill",
+        "skill",
+        vec![UserContent::text("new skill body ".repeat(100))],
+        false,
+        30,
+    );
+    skill_tr.skill = Some(Box::new(SkillLoadReceipt {
+        skill_id: "user:new-skill".to_string(),
+        name: "new-skill".to_string(),
+        scope: SkillScope::User,
+        content_sha256: "99887766554433221100".to_string(),
+    }));
+    msgs.push(Message::ToolResult(skill_tr));
+    // Add a couple more exchanges so a second HardCompact cuts past Turn A while keeping recent tail.
+    for i in 0..3 {
+        msgs.push(Message::user_text(format!(
+            "follow up {i}: {}",
+            "w".repeat(800)
+        )));
+        msgs.push(make_asst_with_thinking_and_call(
+            &format!("c_more_{i}"),
+            "shell",
+            json!({ "command": "cargo test" }),
+            None,
+        ));
+        msgs.push(make_tr(
+            &format!("c_more_{i}"),
+            "shell",
+            "out ".repeat(350),
+            false,
+        ));
+    }
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 900,
+        hard_compact_tokens: 1_100,
+        keep_recent_messages: 4,
+        ..ContextPolicyConfig::default()
+    });
+
+    // Part A: Second HardCompact over vacuumed `[0..4]` tombstones MUST preserve prior file ops
+    // and prior active skills merged with new delta operations.
+    let prepared = policy
+        .prepare_context(ContextView {
+            session_id: "s-vac-merge",
+            run_id: "r1",
+            turn: 10,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: Some(&prior_cp),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("second hard compact over vacuumed prefix");
+    assert_eq!(prepared.decision.stage, CompactionStage::HardCompact);
+    let cp2 = prepared.new_checkpoint.expect("second checkpoint");
+    assert!(cp2.covered_until > prior_cp.covered_until);
+    assert!(
+        cp2.summary.contains("beta.rs") && cp2.summary.contains("alpha.rs"),
+        "modified-files must preserve prior beta.rs AND newly modified alpha.rs:\n{}",
+        cp2.summary
+    );
+    let read_section = cp2
+        .summary
+        .split("<read-files>")
+        .nth(1)
+        .and_then(|s| s.split("</read-files>").next())
+        .unwrap_or("");
+    assert!(
+        read_section.contains("keep_read.rs") && read_section.contains("gamma.rs"),
+        "read-files must preserve prior keep_read.rs AND new gamma.rs:\n{}",
+        cp2.summary
+    );
+    assert!(
+        !read_section.contains("alpha.rs"),
+        "alpha.rs promoted to modified-files must be omitted from read-files:\n{}",
+        cp2.summary
+    );
+    assert!(
+        cp2.summary.contains("user:prior-skill") && cp2.summary.contains("user:new-skill"),
+        "active-skills must preserve prior compacted skill AND newly loaded skill:\n{}",
+        cp2.summary
+    );
+
+    // Part B: Tier 1 UsageCheckpoint calibration MUST remain invariant when `[0..covered_until]`
+    // transitions from full historical messages to vacuum tombstones (active-window fingerprint).
+    let mut full_prefix_msgs = vec![
+        Message::user_text("old heavy pre-compaction msg 0 ".repeat(50)),
+        Message::user_text("old heavy pre-compaction msg 1 ".repeat(50)),
+        Message::user_text("old heavy pre-compaction msg 2 ".repeat(50)),
+        Message::user_text("old heavy pre-compaction msg 3 ".repeat(50)),
+    ];
+    full_prefix_msgs.push(Message::user_text("active post-compaction message"));
+    let mut tombstoned_msgs = vec![tombstone(), tombstone(), tombstone(), tombstone()];
+    tombstoned_msgs.push(Message::user_text("active post-compaction message"));
+
+    let cal_policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 80_000,
+        hard_compact_tokens: 90_000,
+        ..ContextPolicyConfig::default()
+    });
+    let req_fp = context_request_fingerprint(Some("m"), Some("sys"), &[], false, false);
+    // Anchor recorded from the active window `[4..5]` (invariant under `[0..4]` vacuuming).
+    let active_fp = messages_prefix_fingerprint(&full_prefix_msgs[4..]);
+    let uc = UsageCheckpoint {
+        measured_prompt_tokens: 222,
+        heuristic_prompt_tokens: 150,
+        authoritative_len: full_prefix_msgs.len(),
+        covered_until: 4,
+        pruned_until: 4,
+        compaction_level: 0,
+        request_fingerprint: req_fp,
+        prefix_fingerprint: active_fp,
+        overlay_fingerprint: None,
+    };
+    let res_tomb = cal_policy
+        .prepare_context(ContextView {
+            session_id: "s-cal-vac",
+            run_id: "r2",
+            turn: 2,
+            model_alias: Some("m"),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
+            system_prompt: Some("sys"),
+            messages: &tombstoned_msgs,
+            compaction_checkpoint: Some(&prior_cp),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: Some(&uc),
+            strip_images: false,
+            strip_reasoning: false,
+            live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("calibrated prepare over tombstoned prefix");
+    assert_eq!(
+        res_tomb.decision.tokens_before, 222,
+        "Tier 1 UsageCheckpoint calibration must match identically after [0..covered_until] vacuuming"
+    );
+
     app.close().await;
 }

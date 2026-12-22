@@ -33,6 +33,24 @@ pub struct CompactionCheckpoint {
     /// and breaks provider KV-cache alignment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folded_min_bytes: Option<usize>,
+    /// Pinned Stage-1 active-skill preservation state in effect when `pruned_until` was frozen,
+    /// ensuring hot-toggling `preserve_active_skills` or extreme `compaction_level >= 2` folding
+    /// never silently unfolds already-pruned skill results on the next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_skills_frozen: Option<bool>,
+}
+
+/// Pure Tier-0 overlay text attached onto `<context_summary>` checkpoint messages inside
+/// `context@1` (e.g. live-verified `<available_skills>` + `<restored_active_skills>` resolved by
+/// `engine@1`), keeping `context@1` zero-dependency on peer Tier-1 services while unifying token
+/// budgeting, `UsageCheckpoint` calibration, Cache-Safe Fork prefix alignment, and overflow drop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointOverlay {
+    pub text: String,
+    /// Deterministic fingerprint identifying this overlay payload so `UsageCheckpoint` and
+    /// `PromptCacheTelemetry` immediately recognize overlay updates without inspecting prose.
+    pub fingerprint: String,
 }
 
 /// Calibrated prompt-token checkpoint anchored by an actual upstream `Usage` report.
@@ -53,6 +71,11 @@ pub struct UsageCheckpoint {
     pub compaction_level: u32,
     pub request_fingerprint: u64,
     pub prefix_fingerprint: u64,
+    /// Optional fingerprint of the active [`CheckpointOverlay`] attached onto `messages[0]` when
+    /// `measured_prompt_tokens` was observed, invalidating Tier-1 exact calibration whenever the
+    /// overlay changes (e.g. skill reload/revocation or overflow drop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_fingerprint: Option<String>,
 }
 
 /// Attribution for a provider prompt KV-cache miss observed between consecutive turns.
@@ -78,6 +101,28 @@ pub enum CompactionStage {
     OverflowShrink,
 }
 
+/// Resolved compaction thresholds computed by `context@1` (honoring both model window limits
+/// and explicit `ContextPolicyConfig` overrides) and reported back on [`CompactionDecision`] so
+/// `engine@1` schedules turn-boundary compaction against the exact same SSOT budgets (ADR 0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionThresholds {
+    pub trigger_tokens: usize,
+    pub force_tokens: usize,
+    pub satisfied_tokens: usize,
+    pub target_tokens: usize,
+}
+
+impl From<ModelCompactionLines> for CompactionThresholds {
+    fn from(lines: ModelCompactionLines) -> Self {
+        Self {
+            trigger_tokens: lines.trigger_tokens,
+            force_tokens: lines.force_tokens,
+            satisfied_tokens: lines.satisfied_tokens,
+            target_tokens: lines.target_tokens,
+        }
+    }
+}
+
 /// Telemetry metadata describing a `context@1` projection decision.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionDecision {
@@ -95,6 +140,72 @@ pub struct CompactionDecision {
     /// deterministic prefix digest due to a non-cancellation error or empty summary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub summarizer_degraded: bool,
+    /// Resolved `context@1` thresholds active during this projection (`None` for pass-through or
+    /// third-party policies that omit threshold telemetry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thresholds: Option<CompactionThresholds>,
+    /// Set to `true` when a turn-boundary compaction request (`boundary_compaction == true`) was
+    /// skipped solely because no older completed user turn existed before the protected newest
+    /// turn yet — telling `engine@1` to clear `pending` WITHOUT suspending future boundary passes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boundary_deferred: bool,
+}
+
+/// Four ordered model-derived compaction thresholds (modeled on iCode `budgets.py`), spaced an
+/// eighth of `trigger_tokens` apart:
+/// - `target_tokens` (`5/8 * trigger`): post-compaction stop goal;
+/// - `satisfied_tokens` (`6/8 * trigger`): escalation gate & turn-boundary re-arm line;
+/// - `force_tokens` (`7/8 * trigger`): turn-boundary high-water mark (turns ending above this line
+///   book a turn-boundary compaction pass for the start of the next user turn);
+/// - `trigger_tokens` (`8/8`): mid-turn hard compaction trigger (`min(80% * window, window -
+///   reserved_output - safety_margin)`, floor-clamped at 30% for tiny windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelCompactionLines {
+    pub usable_tokens: usize,
+    pub trigger_tokens: usize,
+    pub force_tokens: usize,
+    pub satisfied_tokens: usize,
+    pub target_tokens: usize,
+}
+
+/// Derive the four ordered compaction thresholds from `(context_window, max_output_tokens)`.
+///
+/// Tier-0 SSOT shared by `context@1` and `engine@1` so turn-boundary booking (`> force_tokens`),
+/// re-arming (`<= satisfied_tokens`), and compaction target sizing (`target_tokens`) never drift.
+pub fn derive_model_compaction_lines(
+    model_context_window: u32,
+    model_max_output_tokens: Option<u32>,
+) -> ModelCompactionLines {
+    const TRIGGER_WINDOW_PERCENT: usize = 80;
+    const SAFETY_MARGIN_PERCENT: usize = 5;
+    const SAFETY_MARGIN_MIN_TOKENS: usize = 5_000;
+    const DEFAULT_RESERVED_OUTPUT_TOKENS: usize = 8_192;
+
+    let win = (model_context_window as usize).max(1);
+    let reserved_out = model_max_output_tokens
+        .filter(|&m| m > 0)
+        .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, |m| m as usize)
+        .min(win / 4);
+    let usable = win.saturating_sub(reserved_out).max(1);
+    let safety_margin = ((win * SAFETY_MARGIN_PERCENT).div_ceil(100))
+        .max(SAFETY_MARGIN_MIN_TOKENS)
+        .min(usable / 4);
+    let window_trigger = ((win * TRIGGER_WINDOW_PERCENT) / 100).max(1);
+    let headroom_trigger = usable.saturating_sub(safety_margin).max(1);
+    let trigger = window_trigger.min(headroom_trigger).max(1).min(win);
+    let force = ((7 * trigger + 4) / 8)
+        .min(trigger.saturating_sub(1))
+        .max(1)
+        .min(trigger);
+    let satisfied = ((6 * trigger + 4) / 8).min(force).max(1);
+    let target = ((5 * trigger + 4) / 8).min(satisfied).max(1);
+    ModelCompactionLines {
+        usable_tokens: usable,
+        trigger_tokens: trigger,
+        force_tokens: force,
+        satisfied_tokens: satisfied,
+        target_tokens: target,
+    }
 }
 
 /// Non-secret, cache-affecting subset of [`WireStreamOptions`] forwarded from `engine@1` to
@@ -114,6 +225,11 @@ pub struct ContextWireProfile {
     pub cache_retention: CacheRetention,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
+    /// True when the active wire adapter omits prior-turn `Thinking` blocks before the latest
+    /// non-synthetic user message (e.g. `ThinkingFormat::ReasoningContent` on DeepSeek/vLLM), so
+    /// token estimation aligns with what the provider actually counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_prior_turn_reasoning: bool,
 }
 
 impl ContextWireProfile {
@@ -125,6 +241,7 @@ impl ContextWireProfile {
             temperature: opts.temperature,
             cache_retention: opts.cache_retention,
             cache_key: opts.cache_key.clone(),
+            omit_prior_turn_reasoning: false,
         }
     }
 }
@@ -250,6 +367,15 @@ pub struct ContextPrepareRequest {
     /// effort, temperature, cache retention, and opaque cache key) for Cache-Safe summarization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_wire_profile: Option<ContextWireProfile>,
+    /// Optional pure Tier-0 overlay text to attach onto `<context_summary>` checkpoint messages
+    /// when `compaction_level < 2` so budgeting, Cache-Safe Fork, and calibration stay unified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_overlay: Option<CheckpointOverlay>,
+    /// True when a deferred turn-boundary compaction pass (iCode `BOUNDARY` mode) was booked at
+    /// the previous turn boundary, instructing `context@1` to compact eligible older turns above
+    /// `satisfied_tokens` while protecting the newest completed user turn verbatim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boundary_compaction: bool,
 }
 
 /// Wire response for `"context@1::prepare"`.

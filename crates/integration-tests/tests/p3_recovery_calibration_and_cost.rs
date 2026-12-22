@@ -360,6 +360,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
         compaction_level: 0,
         request_fingerprint: Default::default(), // mismatched on purpose first
         prefix_fingerprint: Default::default(),
+        overlay_fingerprint: None,
     };
     let mismatched = policy
         .prepare_context(ContextView {
@@ -381,6 +382,8 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -416,6 +419,8 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -443,6 +448,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
         compaction_level: 0,
         request_fingerprint: context_request_fingerprint(None, None, &[], false, false),
         prefix_fingerprint: messages_prefix_fingerprint(&huge_msgs),
+        overlay_fingerprint: None,
     };
     let huge_res = policy
         .prepare_context(ContextView {
@@ -464,6 +470,8 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -660,6 +668,7 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
         keep_recent_messages: 6,
         folded_result_min_bytes: 256,
         max_overflow_retries: 2,
+        preserve_active_skills: true,
     });
 
     let app = App::new();
@@ -684,6 +693,8 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })
@@ -738,6 +749,8 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
             ctx: &app.root,
             cancel: &cancel,
         })

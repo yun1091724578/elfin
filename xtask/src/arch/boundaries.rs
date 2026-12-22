@@ -1,35 +1,14 @@
+use crate::ast_util::{
+    collect_rs_files, has_cfg_test, ident_name, module_parts_for_src_file,
+    parse_path_segment_ident, rel_posix,
+};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use syn::visit::{self, Visit};
-
-use super::ident_name;
-use super::spawns::has_cfg_test;
 
 // ============================================================================
 // 2. Module Boundary AST Guard (`syn`)
 // ============================================================================
-
-pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
-pub(crate) fn rel_posix(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
 
 /// Resolve a `crate::` / `<crate_alias>::` / `super::` / `self::` path segment list relative to
 /// `module_parts` (e.g. `["adapters", "openai_completions"]` or `["adapters"]` for `adapters/mod.rs`).
@@ -167,24 +146,6 @@ impl<'ast> Visit<'ast> for ExternCrateAliasCollector<'_> {
             self.aliases.insert(alias);
         }
         visit::visit_item_extern_crate(self, node);
-    }
-}
-
-pub(crate) fn parse_path_segment_ident(input: syn::parse::ParseStream<'_>) -> Option<String> {
-    if input.peek(syn::Token![crate]) {
-        let _: syn::Token![crate] = input.parse().ok()?;
-        Some("crate".to_string())
-    } else if input.peek(syn::Token![self]) {
-        let _: syn::Token![self] = input.parse().ok()?;
-        Some("self".to_string())
-    } else if input.peek(syn::Token![super]) {
-        let _: syn::Token![super] = input.parse().ok()?;
-        Some("super".to_string())
-    } else if input.peek(syn::Ident) {
-        let id: syn::Ident = input.parse().ok()?;
-        Some(ident_name(&id))
-    } else {
-        None
     }
 }
 
@@ -412,24 +373,6 @@ pub(crate) fn check_adapter_source(
         &["service", "plugin"],
         forbidden_root_reexports,
     )
-}
-
-pub(crate) fn module_parts_for_src_file(src_root: &Path, file: &Path) -> Vec<String> {
-    let rel = file.strip_prefix(src_root).unwrap_or(file);
-    let mut parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if let Some(last) = parts.last_mut() {
-        if let Some(stem) = last.strip_suffix(".rs") {
-            if stem == "mod" || stem == "lib" || stem == "main" {
-                parts.pop();
-            } else {
-                *last = stem.to_string();
-            }
-        }
-    }
-    parts
 }
 
 pub(crate) fn check_adapter_boundaries(repo_root: &Path) -> Vec<String> {

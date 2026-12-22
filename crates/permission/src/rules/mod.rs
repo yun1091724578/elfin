@@ -61,22 +61,27 @@ pub fn check_hard_deny_with_workspace(
         .map(normalize_path_for_match)
         .filter(|s| !s.is_empty());
 
-    for norm_path in extract_target_paths(tool_name, arguments) {
-        if let Some(hit) =
-            match_sensitive_path_with_workspace(&norm_path, extra_deny_paths, workspace_root)
-        {
-            return Some(hit);
-        }
-        if let Some(ref dir) = cwd_norm {
-            if norm_path != *dir && !is_absolute_like_path(&norm_path) {
-                let composed = compose_cwd_path(Some(dir), &norm_path);
-                if !composed.is_empty() && composed != norm_path {
-                    if let Some(hit) = match_sensitive_path_with_workspace(
-                        &composed,
-                        extra_deny_paths,
-                        workspace_root,
-                    ) {
-                        return Some(hit);
+    // `skill` resource paths live strictly inside `skills@1`'s single-skill confined namespace
+    // (never resolved relative to `workspace_root`, where an untrusted repo symlink like
+    // `references -> /etc` would otherwise cause false workspace Hard-Deny on user/extra skills).
+    if tool_name != "skill" {
+        for norm_path in extract_target_paths(tool_name, arguments) {
+            if let Some(hit) =
+                match_sensitive_path_with_workspace(&norm_path, extra_deny_paths, workspace_root)
+            {
+                return Some(hit);
+            }
+            if let Some(ref dir) = cwd_norm {
+                if norm_path != *dir && !is_absolute_like_path(&norm_path) {
+                    let composed = compose_cwd_path(Some(dir), &norm_path);
+                    if !composed.is_empty() && composed != norm_path {
+                        if let Some(hit) = match_sensitive_path_with_workspace(
+                            &composed,
+                            extra_deny_paths,
+                            workspace_root,
+                        ) {
+                            return Some(hit);
+                        }
                     }
                 }
             }

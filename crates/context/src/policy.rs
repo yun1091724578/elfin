@@ -3,19 +3,27 @@
 
 use crate::artifacts::{persist_folded_artifacts_best_effort, strip_failed_artifact_pointers};
 use crate::config::{effective_budgets, ContextPolicyConfig};
+use crate::digest::is_synthetic_harness_preamble;
 use crate::error::ContextResult;
 use crate::estimate::{
-    estimate_text_tokens, measure_messages_with_options, resolve_calibrated_tokens, tools_tokens,
-    CalibrationInput, EstimateOptions,
+    calibrate_token_count, estimate_text_tokens, measure_messages_with_options,
+    resolve_calibrated_tokens, tools_tokens, CalibrationInput, EstimateOptions,
 };
-use crate::file_ops::collect_file_ops;
+use crate::file_ops::collect_file_ops_with_prior;
 use crate::hard_compact::{
     finish_hard_compact, initial_overflow_step_budget, HardCompactEnv, HardCompactPlan,
 };
 use crate::prune::{
     build_working_and_scan, effective_prune_preview_bytes, estimate_prunable_token_savings,
-    find_safe_compaction_cut_with_budget, prune_old_tool_results, shrink_extreme_messages,
-    FoldedArtifact, PruneOptions,
+    find_newest_completed_turn_start, find_safe_compaction_cut_with_budget, prune_old_tool_results,
+    shrink_extreme_messages, FoldedArtifact, PruneOptions, WorkingScanOptions,
+};
+
+/// Minimum token savings required before a turn-boundary compaction pass rewrites a prefix
+/// (modeled on iCode's 200-token skip gate to prevent pointless KV-cache invalidation).
+const MIN_BOUNDARY_RECLAIM_TOKENS: usize = 200;
+use crate::skill_ops::{
+    collect_active_skills_with_prior, protected_skill_fold_indices, MAX_PRESERVED_SKILL_BYTES,
 };
 
 /// Once Stage 1 `MicroPrune` has folded at least this many tool results since `base_offset` AND
@@ -29,8 +37,9 @@ pub use crate::summarizer::{
 };
 use corin::core::{BoxFuture, CancelToken, Ctx};
 use elfin_ir::{
-    CompactionCheckpoint, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
-    ContextWireProfile, Message, ToolChoice, ToolDefinition, UsageCheckpoint, SESSION_SERVICE_KEY,
+    CheckpointOverlay, CompactionCheckpoint, CompactionDecision, CompactionStage,
+    CompactionThresholds, Context, ContextPrepareRequest, ContextWireProfile, Message, ToolChoice,
+    ToolDefinition, UsageCheckpoint, SESSION_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -100,8 +109,21 @@ impl DefaultContextPolicy {
                         SyncProjected::Verbatim(decision) => {
                             (envelope.verbatim_messages, None, decision, Vec::new(), 0)
                         }
-                        SyncProjected::Owned(msgs, cp, decision, arts, prior_pruned) => {
-                            (msgs, cp, decision, arts, prior_pruned)
+                        SyncProjected::Owned(owned) => {
+                            let SyncOwnedProjection {
+                                messages,
+                                new_checkpoint,
+                                decision,
+                                artifacts,
+                                prior_pruned_until,
+                            } = *owned;
+                            (
+                                messages,
+                                new_checkpoint,
+                                decision,
+                                artifacts,
+                                prior_pruned_until,
+                            )
                         }
                     };
                 let prepared = PreparedContext {
@@ -199,9 +221,14 @@ impl DefaultContextPolicy {
         preserve_checkpoint: bool,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
         let emit_artifact_pointers = view.ctx.get(SESSION_SERVICE_KEY).is_some();
+        let omit_prior_turn_reasoning = view
+            .live_wire_profile
+            .is_some_and(|p| p.omit_prior_turn_reasoning);
+        let boundary_compaction_pending = view.boundary_compaction;
         let estimate_opts = EstimateOptions {
             strip_images: view.strip_images,
             strip_reasoning: view.strip_reasoning,
+            omit_prior_turn_reasoning,
         };
         let sync_res = sync_project_stage0_and_1(
             &self.config,
@@ -217,7 +244,9 @@ impl DefaultContextPolicy {
                 model_alias: view.model_alias,
                 emit_artifact_pointers,
                 preserve_checkpoint,
+                checkpoint_overlay: view.checkpoint_overlay,
                 estimate_opts,
+                boundary_compaction_pending,
             },
         );
         let verbatim_messages = if matches!(
@@ -271,9 +300,15 @@ impl DefaultContextPolicy {
         cancel: &CancelToken,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
         let emit_artifact_pointers = plugin_ctx.get(SESSION_SERVICE_KEY).is_some();
+        let omit_prior_turn_reasoning = req
+            .live_wire_profile
+            .as_ref()
+            .is_some_and(|p| p.omit_prior_turn_reasoning);
+        let boundary_compaction_pending = req.boundary_compaction;
         let estimate_opts = EstimateOptions {
             strip_images: req.strip_images,
             strip_reasoning: req.strip_reasoning,
+            omit_prior_turn_reasoning,
         };
         let sync_res = sync_project_stage0_and_1(
             &self.config,
@@ -289,7 +324,9 @@ impl DefaultContextPolicy {
                 model_alias: req.model_alias.as_deref(),
                 emit_artifact_pointers,
                 preserve_checkpoint,
+                checkpoint_overlay: req.checkpoint_overlay.as_ref(),
                 estimate_opts,
+                boundary_compaction_pending,
             },
         );
         self.finish_projection(
@@ -411,18 +448,22 @@ struct SyncProjectInput<'a> {
     model_alias: Option<&'a str>,
     emit_artifact_pointers: bool,
     preserve_checkpoint: bool,
+    checkpoint_overlay: Option<&'a CheckpointOverlay>,
     estimate_opts: EstimateOptions,
+    boundary_compaction_pending: bool,
+}
+
+struct SyncOwnedProjection {
+    messages: Vec<Message>,
+    new_checkpoint: Option<CompactionCheckpoint>,
+    decision: CompactionDecision,
+    artifacts: Vec<FoldedArtifact>,
+    prior_pruned_until: usize,
 }
 
 enum SyncProjected {
     Verbatim(CompactionDecision),
-    Owned(
-        Vec<Message>,
-        Option<CompactionCheckpoint>,
-        CompactionDecision,
-        Vec<FoldedArtifact>,
-        usize,
-    ),
+    Owned(Box<SyncOwnedProjection>),
 }
 
 enum SyncProjectionOutcome {
@@ -446,7 +487,9 @@ fn sync_project_stage0_and_1(
         model_alias,
         emit_artifact_pointers,
         preserve_checkpoint,
+        checkpoint_overlay,
         estimate_opts,
+        boundary_compaction_pending,
     } = input;
 
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
@@ -466,16 +509,33 @@ fn sync_project_stage0_and_1(
         .map_or(0, |cp| cp.pruned_until)
         .max(base_offset);
     let budgets = effective_budgets(cfg, model_context_window, model_max_output_tokens);
+    let thresholds = CompactionThresholds {
+        trigger_tokens: budgets.trigger_tokens,
+        force_tokens: budgets.force_tokens,
+        satisfied_tokens: budgets.satisfied_tokens,
+        target_tokens: budgets.target_tokens,
+    };
     let soft_tokens = budgets.trigger_tokens;
     let satisfied_tokens = budgets.satisfied_tokens;
+    let target_tokens = budgets.target_tokens;
     let hard_tokens = budgets.hard_tokens;
     let default_min_fold_bytes = budgets.min_fold_bytes;
-    // Pin the folding threshold used for already-pruned prefixes so hot-reloading
-    // `folded_result_min_bytes` never silently rewrites frozen prefixes and breaks KV-cache.
+    // Pin the folding threshold and active-skill preservation mode used for already-pruned
+    // prefixes so hot-reloading config or extreme overflow folding never silently mutates frozen
+    // prefixes and breaks KV-cache alignment.
     let frozen_fold_min_bytes = checkpoint
         .and_then(|cp| cp.folded_min_bytes)
         .filter(|&b| b > 0)
         .unwrap_or(default_min_fold_bytes);
+    let frozen_preserve_skills = checkpoint
+        .and_then(|cp| cp.preserved_skills_frozen)
+        .unwrap_or(cfg.preserve_active_skills);
+    // Attach checkpoint overlay ONLY when a genuine `<context_summary>` checkpoint is active and
+    // we have not escalated to extreme overflow (`compaction_level >= 2`).
+    let effective_overlay = (has_cp_prefix && compaction_level < 2)
+        .then_some(checkpoint_overlay)
+        .flatten();
+    let effective_overlay_fp = effective_overlay.map(|ov| ov.fingerprint.as_str());
     let retain_tokens = if compaction_level == 0 {
         budgets.retain_tokens
     } else if compaction_level == 1 {
@@ -501,9 +561,11 @@ fn sync_project_stage0_and_1(
                 system_prompt,
                 tools,
                 authoritative_messages,
+                overlay_fingerprint: effective_overlay_fp,
                 estimate_opts,
             });
-            if calibrated <= soft_tokens {
+            let boundary_active = boundary_compaction_pending && calibrated > satisfied_tokens;
+            if calibrated <= soft_tokens && !boundary_active {
                 return SyncProjectionOutcome::Ready(SyncProjected::Verbatim(CompactionDecision {
                     stage: CompactionStage::None,
                     cut_at: None,
@@ -512,6 +574,8 @@ fn sync_project_stage0_and_1(
                     heuristic_tokens_after: heuristic_total,
                     compaction_level,
                     summarizer_degraded: false,
+                    thresholds: Some(thresholds),
+                    boundary_deferred: false,
                 }));
             }
             Some((measured, calibrated))
@@ -525,11 +589,16 @@ fn sync_project_stage0_and_1(
             let (working, measured) = build_working_and_scan(
                 authoritative_messages,
                 valid_summary_cp,
-                base_offset,
-                existing_pruned_until,
-                frozen_fold_min_bytes,
-                emit_artifact_pointers,
-                estimate_opts,
+                WorkingScanOptions {
+                    base_offset,
+                    existing_pruned_until,
+                    min_fold_bytes: frozen_fold_min_bytes,
+                    emit_artifact_pointers,
+                    preserve_active_skills: frozen_preserve_skills,
+                    checkpoint_overlay: effective_overlay,
+                    protected_override: None,
+                    estimate_opts,
+                },
             );
             let calibrated = resolve_calibrated_tokens(&CalibrationInput {
                 heuristic_total: measured.tokens.saturating_add(overhead_tokens),
@@ -541,6 +610,7 @@ fn sync_project_stage0_and_1(
                 system_prompt,
                 tools,
                 authoritative_messages,
+                overlay_fingerprint: effective_overlay_fp,
                 estimate_opts,
             });
             (working, measured, calibrated)
@@ -549,20 +619,17 @@ fn sync_project_stage0_and_1(
 
     let orig_bytes = current.bytes;
     let initial_heuristic = current.tokens.saturating_add(overhead_tokens);
-    let calibrate_tokens = |raw_tokens: usize| -> usize {
-        if initial_heuristic > 0 && tokens_before != initial_heuristic {
-            let scaled = (raw_tokens as u128).saturating_mul(tokens_before as u128)
-                / (initial_heuristic as u128);
-            usize::try_from(scaled).unwrap_or(usize::MAX)
-        } else {
-            raw_tokens
-        }
-    };
-    if compaction_level == 0 && tokens_before <= soft_tokens {
-        return SyncProjectionOutcome::Ready(SyncProjected::Owned(
-            working,
-            None,
-            CompactionDecision {
+    let calibrate_tokens =
+        |raw_tokens: usize| calibrate_token_count(raw_tokens, initial_heuristic, tokens_before);
+    let boundary_mode = compaction_level == 0
+        && boundary_compaction_pending
+        && tokens_before > satisfied_tokens
+        && tokens_before <= soft_tokens;
+    if compaction_level == 0 && tokens_before <= soft_tokens && !boundary_mode {
+        return SyncProjectionOutcome::Ready(SyncProjected::Owned(Box::new(SyncOwnedProjection {
+            messages: working,
+            new_checkpoint: None,
+            decision: CompactionDecision {
                 stage: CompactionStage::None,
                 cut_at: None,
                 tokens_before,
@@ -570,10 +637,12 @@ fn sync_project_stage0_and_1(
                 heuristic_tokens_after: initial_heuristic,
                 compaction_level,
                 summarizer_degraded: false,
+                thresholds: Some(thresholds),
+                boundary_deferred: false,
             },
-            Vec::new(),
-            existing_pruned_until,
-        ));
+            artifacts: Vec::new(),
+            prior_pruned_until: existing_pruned_until,
+        })));
     }
 
     // Stage 1: Deterministic pruning (`microCompact`) of older ToolResults, preserving 1:1 pairing.
@@ -600,7 +669,23 @@ fn sync_project_stage0_and_1(
     // payloads yield meaningful savings (>= 10% of `soft_tokens`, capped at 16k tokens). This
     // prevents per-turn prefix rewrites that thrash provider KV-Cache near `soft_tokens`
     // (especially on reasoning models producing 2k-3k thinking tokens per turn).
-    let should_run_soft_prune = if compaction_level == 0
+    let should_run_soft_prune = if boundary_mode {
+        let reclaimable = estimate_prunable_token_savings(
+            &working,
+            tr_count,
+            PruneOptions {
+                keep_recent: keep_recent_tr,
+                retain_tokens,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+                preserve_active_skills: cfg.preserve_active_skills,
+                compaction_level,
+                estimate_opts,
+            },
+        );
+        reclaimable >= MIN_BOUNDARY_RECLAIM_TOKENS
+    } else if compaction_level == 0
         && existing_pruned_until > base_offset
         && tokens_before <= hard_tokens
     {
@@ -614,6 +699,8 @@ fn sync_project_stage0_and_1(
                 min_fold_bytes,
                 preview_bytes,
                 emit_artifact_pointers,
+                preserve_active_skills: cfg.preserve_active_skills,
+                compaction_level,
                 estimate_opts,
             },
         );
@@ -631,7 +718,7 @@ fn sync_project_stage0_and_1(
             art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
             art
         }));
-        let candidate_until = base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
+        let candidate_until = base_offset + pruned.cutoff_idx + 1 - usize::from(has_cp_prefix);
         *new_pruned_until =
             (*new_pruned_until).max(candidate_until.min(authoritative_messages.len()));
     };
@@ -646,6 +733,8 @@ fn sync_project_stage0_and_1(
                 min_fold_bytes,
                 preview_bytes,
                 emit_artifact_pointers,
+                preserve_active_skills: cfg.preserve_active_skills,
+                compaction_level,
                 estimate_opts,
             },
         ) {
@@ -663,7 +752,8 @@ fn sync_project_stage0_and_1(
                             target_pruned_until: usize,
                             tokens_after: usize,
                             heuristic_tokens_after: usize,
-                            pending_artifacts: Vec<FoldedArtifact>| {
+                            pending_artifacts: Vec<FoldedArtifact>,
+                            boundary_deferred: bool| {
         let cp =
             (compaction_level == 0 && target_pruned_until > existing_pruned_until).then(|| {
                 CompactionCheckpoint {
@@ -672,6 +762,9 @@ fn sync_project_stage0_and_1(
                     summary: valid_summary_cp.map_or_else(String::new, |cp| cp.summary.clone()),
                     created_at_ms: valid_summary_cp.map_or(0, |cp| cp.created_at_ms),
                     folded_min_bytes: Some(min_fold_bytes),
+                    preserved_skills_frozen: Some(
+                        cfg.preserve_active_skills && compaction_level < 2,
+                    ),
                 }
             });
         let stage = if did_prune {
@@ -679,10 +772,10 @@ fn sync_project_stage0_and_1(
         } else {
             CompactionStage::None
         };
-        SyncProjectionOutcome::Ready(SyncProjected::Owned(
-            working,
-            cp,
-            CompactionDecision {
+        SyncProjectionOutcome::Ready(SyncProjected::Owned(Box::new(SyncOwnedProjection {
+            messages: working,
+            new_checkpoint: cp,
+            decision: CompactionDecision {
                 stage,
                 cut_at: did_prune.then_some(target_pruned_until),
                 tokens_before,
@@ -690,10 +783,12 @@ fn sync_project_stage0_and_1(
                 heuristic_tokens_after,
                 compaction_level,
                 summarizer_degraded: false,
+                thresholds: Some(thresholds),
+                boundary_deferred,
             },
-            pending_artifacts,
-            existing_pruned_until,
-        ))
+            artifacts: pending_artifacts,
+            prior_pruned_until: existing_pruned_until,
+        })))
     };
 
     let needs_working_memory_summary = |est_tokens: usize, pruned_until: usize| -> bool {
@@ -706,13 +801,17 @@ fn sync_project_stage0_and_1(
     };
 
     let prune_satisfied = |est_after: usize, pruned_any: bool| -> bool {
+        if est_after <= target_tokens {
+            return true;
+        }
         if est_after <= satisfied_tokens {
             return true;
         }
         // When pruning reclaimed substantial pressure (>= 20% of hard_tokens) and restored at
         // least 10% free runway below hard_tokens (e.g. when a single newest verbatim tool result
         // alone approaches `satisfied_tokens`), accept Stage 1 without burning an LLM summary call.
-        pruned_any
+        !boundary_mode
+            && pruned_any
             && est_after <= hard_tokens
             && hard_tokens.saturating_sub(est_after) >= (hard_tokens / 10).max(1)
             && tokens_before.saturating_sub(est_after) >= (hard_tokens / 5).max(1)
@@ -730,6 +829,7 @@ fn sync_project_stage0_and_1(
             est_after_prune,
             heuristic_after_prune,
             pending_artifacts,
+            false,
         );
     }
 
@@ -747,6 +847,8 @@ fn sync_project_stage0_and_1(
                 min_fold_bytes,
                 preview_bytes,
                 emit_artifact_pointers,
+                preserve_active_skills: cfg.preserve_active_skills,
+                compaction_level,
                 estimate_opts,
             },
         ) {
@@ -769,6 +871,7 @@ fn sync_project_stage0_and_1(
                 est_after_aggressive_prune,
                 heuristic_after_aggressive,
                 pending_artifacts,
+                false,
             );
         }
     }
@@ -780,41 +883,100 @@ fn sync_project_stage0_and_1(
         1 => (cfg.keep_recent_messages / 2).max(2),
         _ => 1,
     };
-    let min_cut = if has_cp_prefix { 2 } else { 1 };
+    let min_cut = if has_cp_prefix {
+        2
+    } else {
+        // Advance past leading synthetic harness preambles (`<available_skills>` / `[SessionStart
+        // hook]`) so Turn-1 `/compact` never summarizes ONLY the skills catalog and grows tokens.
+        let preamble_count = working
+            .iter()
+            .take_while(|m| is_synthetic_harness_preamble(m))
+            .count();
+        preamble_count.saturating_add(1).min(working.len())
+    };
     let allow_short_cut =
         compaction_level >= 1 || est_after_prune > satisfied_tokens || escalate_to_summary;
-    if let Some(cut_idx) = find_safe_compaction_cut_with_budget(
-        &working,
-        keep_tail,
-        retain_tokens,
-        allow_short_cut,
-        min_cut,
-        estimate_opts,
-    ) {
+    // In `BOUNDARY` mode (modeled on iCode `protect_newest_turn=True`), never fold the newest
+    // completed user turn into `<context_summary>`; cap the Stage 2 cut at the start of that turn.
+    let boundary_protected_slice_end = if boundary_mode {
+        find_newest_completed_turn_start(&working)
+    } else {
+        None
+    };
+    let stage2_candidate = if let Some(protect_idx) = boundary_protected_slice_end {
+        if protect_idx >= min_cut {
+            Some(protect_idx)
+        } else {
+            None
+        }
+    } else if boundary_mode {
+        None
+    } else {
+        find_safe_compaction_cut_with_budget(
+            &working,
+            keep_tail,
+            retain_tokens,
+            allow_short_cut,
+            min_cut,
+            estimate_opts,
+        )
+    };
+    if let Some(cut_idx) = stage2_candidate {
         let new_covered_until = if has_cp_prefix {
             base_offset.saturating_add(cut_idx - 1)
         } else {
             cut_idx
         };
+        // Compute Stage-0 frozen skill protection ONCE over the full `[base_offset..existing_pruned_until]`
+        // slice so `live_prefix` (for Cache-Safe Fork) and `prior_protected_tail` (for strict-shrink
+        // untouched fallback) match Stage-0 byte-for-byte without splitting budgets across `new_covered_until`.
+        let full_frozen_fold_count = existing_pruned_until
+            .saturating_sub(base_offset)
+            .min(authoritative_messages.len().saturating_sub(base_offset));
+        let full_frozen_protected = if frozen_preserve_skills && full_frozen_fold_count > 0 {
+            protected_skill_fold_indices(
+                &authoritative_messages[base_offset..base_offset + full_frozen_fold_count],
+                MAX_PRESERVED_SKILL_BYTES,
+            )
+        } else {
+            std::collections::HashSet::new()
+        };
+        let split_offset = new_covered_until.saturating_sub(base_offset);
+        let prior_protected_tail: std::collections::HashSet<usize> = full_frozen_protected
+            .iter()
+            .filter_map(|&idx| idx.checked_sub(split_offset))
+            .collect();
         // Reconstruct the exact unmutated Stage-0 prefix when Stage 1 folded `working` in-place
-        // before escalating to Stage 2 so Cache-Safe Fork sends byte-identical prefix messages to
-        // the preceding live turn (maximizing provider KV-cache hit rate and summary fidelity).
+        // before escalating to Stage 2 so Cache-Safe Fork sends byte-identical prefix messages
+        // (including any active `CheckpointOverlay` on `messages[0]`) to the preceding live turn.
         let live_prefix = if did_prune {
             build_working_and_scan(
                 &authoritative_messages[..new_covered_until],
                 valid_summary_cp,
-                base_offset,
-                existing_pruned_until.min(new_covered_until),
-                frozen_fold_min_bytes,
-                emit_artifact_pointers,
-                estimate_opts,
+                WorkingScanOptions {
+                    base_offset,
+                    existing_pruned_until: existing_pruned_until.min(new_covered_until),
+                    min_fold_bytes: frozen_fold_min_bytes,
+                    emit_artifact_pointers,
+                    preserve_active_skills: frozen_preserve_skills,
+                    checkpoint_overlay: effective_overlay,
+                    protected_override: Some(&full_frozen_protected),
+                    estimate_opts,
+                },
             )
             .0
         } else {
             working[..cut_idx].to_vec()
         };
         let auth_tail = authoritative_messages[new_covered_until..].to_vec();
-        let file_ops = collect_file_ops(&authoritative_messages[..new_covered_until]);
+        let prior_summary = valid_summary_cp.map(|cp| cp.summary.as_str());
+        let compacted_prefix = &authoritative_messages[..new_covered_until];
+        let file_ops = collect_file_ops_with_prior(prior_summary, compacted_prefix);
+        let active_skills = if cfg.preserve_active_skills {
+            collect_active_skills_with_prior(prior_summary, compacted_prefix)
+        } else {
+            Vec::new()
+        };
         return SyncProjectionOutcome::NeedsHardCompact(Box::new(HardCompactPlan {
             live_prefix,
             auth_tail,
@@ -823,20 +985,37 @@ fn sync_project_stage0_and_1(
             new_pruned_until,
             prior_frozen_fold_min_bytes: frozen_fold_min_bytes,
             frozen_fold_min_bytes: min_fold_bytes,
+            prior_preserved_skills_frozen: frozen_preserve_skills,
+            prior_protected_tail,
             orig_bytes,
             tokens_before,
             orig_heuristic_tokens: initial_heuristic,
             overhead_tokens,
             hard_tokens,
+            thresholds,
             compaction_level,
             pending_artifacts,
             estimate_opts,
             file_ops,
+            active_skills,
         }));
     }
 
     // Stage 3 (extreme fallback on overflow when a single huge exchange didn't shrink):
     // aggressively trim oversized blocks with progressive step-down so retries strictly shrink.
+    if boundary_mode && did_prune {
+        let heuristic_after = current.tokens.saturating_add(overhead_tokens);
+        let est_after = calibrate_tokens(heuristic_after);
+        return make_prune_ready(
+            working,
+            did_prune,
+            new_pruned_until,
+            est_after,
+            heuristic_after,
+            pending_artifacts,
+            true,
+        );
+    }
     let cur_bytes = current.bytes;
     let mut stage = if did_prune {
         CompactionStage::MicroPrune
@@ -865,22 +1044,25 @@ fn sync_project_stage0_and_1(
             step_budget = (step_budget / 2).max(128);
         }
     }
-    let tokens_after = measure_messages_with_options(&working, estimate_opts)
+    let heuristic_after = measure_messages_with_options(&working, estimate_opts)
         .tokens
         .saturating_add(overhead_tokens);
-    SyncProjectionOutcome::Ready(SyncProjected::Owned(
-        working,
-        None,
-        CompactionDecision {
+    let tokens_after = calibrate_tokens(heuristic_after);
+    SyncProjectionOutcome::Ready(SyncProjected::Owned(Box::new(SyncOwnedProjection {
+        messages: working,
+        new_checkpoint: None,
+        decision: CompactionDecision {
             stage,
             cut_at,
             tokens_before,
             tokens_after,
-            heuristic_tokens_after: tokens_after,
+            heuristic_tokens_after: heuristic_after,
             compaction_level,
             summarizer_degraded: false,
+            thresholds: Some(thresholds),
+            boundary_deferred: boundary_mode,
         },
-        pending_artifacts,
-        existing_pruned_until,
-    ))
+        artifacts: pending_artifacts,
+        prior_pruned_until: existing_pruned_until,
+    })))
 }

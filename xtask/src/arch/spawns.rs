@@ -1,60 +1,13 @@
+use crate::ast_util::{
+    collect_rs_files, has_cfg_test, ident_name, parse_path_segment_ident, rel_posix,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::visit::{self, Visit};
 
-use super::boundaries::{collect_rs_files, parse_path_segment_ident, rel_posix};
-use super::ident_name;
-
 // ============================================================================
-// 3. Production Task / Thread Spawn Inventory (`syn` AST + Liveness Pinning)
+// 3. Production Task / Thread Spawn Inventory (syn AST + Liveness Pinning)
 // ============================================================================
-
-/// Returns `true` iff `attrs` contains a `#[cfg(...)]` predicate that is ONLY active under
-/// `cfg(test)` (e.g. `#[cfg(test)]` or `#[cfg(all(test, unix))]`). Notably returns `false`
-/// for `#[cfg(not(test))]` and `#[cfg(any(test, feature = "x"))]` so production code is never skipped.
-pub(crate) fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        let mut is_test_only = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            is_test_only = eval_cfg_test_only(&meta);
-            Ok(())
-        });
-        is_test_only
-    })
-}
-
-fn eval_cfg_test_only(meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
-    if meta.path.is_ident("test") {
-        return true;
-    }
-    if meta.path.is_ident("all") {
-        let mut any_test = false;
-        let _ = meta.parse_nested_meta(|nested| {
-            if eval_cfg_test_only(&nested) {
-                any_test = true;
-            }
-            Ok(())
-        });
-        return any_test;
-    }
-    if meta.path.is_ident("any") {
-        let mut count = 0usize;
-        let mut all_test = true;
-        let _ = meta.parse_nested_meta(|nested| {
-            count += 1;
-            if !eval_cfg_test_only(&nested) {
-                all_test = false;
-            }
-            Ok(())
-        });
-        return count > 0 && all_test;
-    }
-    // `not(...)`, `feature = "..."`, etc. are not test-only.
-    false
-}
 
 const SPAWN_FN_NAMES: &[&str] = &[
     "spawn",

@@ -22,6 +22,20 @@ pub(crate) struct FileReadStamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
     pub content_hash: u64,
+    pub lf_normalized_hash: u64,
+}
+
+impl FileReadStamp {
+    /// Returns true if `bytes` matches either the exact byte hash or (for non-binary text files)
+    /// the CRLF↔LF normalized byte hash, so harmless external line-ending normalization
+    /// (e.g. `git config core.autocrlf`) does not trigger false-positive content conflicts while
+    /// any genuine content edit still fails closed.
+    pub(crate) fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        if self.content_hash == fnv1a64(bytes) {
+            return true;
+        }
+        !is_binary_bytes(bytes) && self.lf_normalized_hash == fnv1a64_lf_normalized(bytes)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +87,7 @@ impl ReadLedger {
             len: meta.len(),
             modified: meta.modified().ok(),
             content_hash: fnv1a64(bytes),
+            lf_normalized_hash: fnv1a64_lf_normalized(bytes),
         };
         let key = (session.to_string(), canonical_path);
         let mut guard = self.state.lock();
@@ -245,6 +260,26 @@ pub(crate) fn read_text_file_bounded(
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// FNV-1a 64-bit hash over `bytes` with `\r\n` folded to `\n` (leaving standalone `\r`, BOM, and
+/// all other bytes untouched).
+pub(crate) fn fnv1a64_lf_normalized(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 2;
+            b'\n'
+        } else {
+            let cur = bytes[i];
+            i += 1;
+            cur
+        };
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }

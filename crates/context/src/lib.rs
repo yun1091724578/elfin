@@ -20,6 +20,7 @@ pub mod plugin;
 pub mod policy;
 mod prune;
 pub mod service;
+mod skill_ops;
 pub mod summarizer;
 #[cfg(test)]
 mod tests;

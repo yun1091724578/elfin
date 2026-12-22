@@ -92,6 +92,7 @@ async fn top05_compact_session_resolves_active_model_tools_bills_usage_and_emits
                         summary: "degraded digest".to_string(),
                         created_at_ms: 100,
                         folded_min_bytes: None,
+                        preserved_skills_frozen: None,
                     }),
                     decision: CompactionDecision {
                         stage: CompactionStage::HardCompact,
@@ -101,6 +102,8 @@ async fn top05_compact_session_resolves_active_model_tools_bills_usage_and_emits
                         heuristic_tokens_after: 1_500,
                         compaction_level: 1,
                         summarizer_degraded: true,
+                        thresholds: None,
+                        boundary_deferred: false,
                     },
                     summarizer_usage: Some(Usage {
                         input: 800,
@@ -1199,6 +1202,7 @@ async fn p2_compact_observer_order_reasoning_false_and_lru_eviction_cleanup() {
                         summary: "sum".to_string(),
                         created_at_ms: 1,
                         folded_min_bytes: None,
+                        preserved_skills_frozen: None,
                     }),
                     decision: CompactionDecision {
                         stage: CompactionStage::HardCompact,
@@ -1208,6 +1212,8 @@ async fn p2_compact_observer_order_reasoning_false_and_lru_eviction_cleanup() {
                         heuristic_tokens_after: 10,
                         compaction_level: 1,
                         summarizer_degraded: false,
+                        thresholds: None,
+                        boundary_deferred: false,
                     },
                     summarizer_usage: Some(Usage {
                         input: 50,
@@ -1679,6 +1685,7 @@ async fn p2_transient_list_models_failure_preserves_recovery_and_usage_checkpoin
             false,
         ),
         prefix_fingerprint: 123,
+        overlay_fingerprint: None,
     };
     store
         .append(

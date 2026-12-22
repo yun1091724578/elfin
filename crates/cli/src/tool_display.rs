@@ -214,6 +214,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
     match details {
         ToolResultDetails::ContextRequired => "context required".to_owned(),
         ToolResultDetails::BudgetRejected => "batch exceeds budget".to_owned(),
+        ToolResultDetails::InvalidArguments => String::new(),
         ToolResultDetails::ReadFile {
             path,
             offset,
@@ -479,6 +480,45 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                 format!("{url} ({})", tags.join(", "))
             }
         }
+        ToolResultDetails::SkillLoaded {
+            skill_id,
+            body_bytes,
+            resource_count,
+            truncated,
+            ..
+        } => {
+            let id = sanitize_line(skill_id);
+            let mut tags = vec![format!("{body_bytes}B")];
+            if *resource_count > 0 {
+                tags.push(format!("{resource_count} resource(s)"));
+            }
+            if *truncated {
+                tags.push("truncated".to_string());
+            }
+            format!("loaded skill {id} ({})", tags.join(", "))
+        }
+        ToolResultDetails::SkillResourceRead {
+            skill_id,
+            relative_path,
+            bytes,
+            truncated,
+            ..
+        } => {
+            let id = sanitize_line(skill_id);
+            let path = sanitize_line(relative_path);
+            let suffix = if *truncated { ", truncated" } else { "" };
+            format!("{id}:{path} ({bytes}B{suffix})")
+        }
+        ToolResultDetails::SkillSearch {
+            query,
+            hits,
+            total_available,
+        } => {
+            format!(
+                "{hits}/{total_available} skill(s) for \"{}\"",
+                sanitize_line(query)
+            )
+        }
     }
 }
 
@@ -639,10 +679,12 @@ mod tests {
     fn mk_result(name: &str, is_error: bool, text: &str) -> ToolResultMessage {
         ToolResultMessage {
             check: None,
+            error_kind: None,
             tool_call_id: "tc1".to_string(),
             tool_name: name.to_string(),
             content: vec![UserContent::text(text)],
             context_blocks: Vec::new(),
+            skill: None,
             is_error,
             timestamp: 1,
         }
@@ -786,7 +828,10 @@ mod tests {
                 stdout_bytes: Some(219),
                 stderr_bytes: Some(0),
                 has_more_output: false,
+                truncated: false,
                 disk_cap_exceeded: disk_cap,
+                test_signal: None,
+                promoted_from_shell: false,
             }
             .to_value()
         };

@@ -1,5 +1,6 @@
-use super::ParsedCrateSources;
-use crate::arch::has_cfg_test;
+use super::model::ParsedCrateSources;
+use crate::ast_util::{collect_rs_files, has_cfg_test, rel_posix};
+use crate::rules::MAX_SRC_FILE_LINES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::visit::{self, Visit};
@@ -357,9 +358,9 @@ pub(crate) fn check_too_many_arguments_ratchet(
     let xtask_src = repo_root.join("xtask").join("src");
     if xtask_src.is_dir() {
         let mut paths = Vec::new();
-        crate::arch::collect_rs_files(&xtask_src, &mut paths);
+        collect_rs_files(&xtask_src, &mut paths);
         for path in paths {
-            let label = crate::arch::rel_posix(&path, repo_root);
+            let label = rel_posix(&path, repo_root);
             if let Ok(source) = std::fs::read_to_string(&path) {
                 if let Ok(ast) = syn::parse_file(&source) {
                     let count = count_allow_lint_in_file(&ast, "clippy::too_many_arguments");
@@ -553,11 +554,7 @@ pub(crate) fn check_contributing_governance_sync(repo_root: &Path) -> Vec<String
         Ok(s) => s,
         Err(err) => return vec![format!("读取 CONTRIBUTING.md 失败: {err}")],
     };
-    check_contributing_governance_sync_str(
-        &contributing_md,
-        UNSAFE_ALLOW_SITES,
-        super::MAX_SRC_FILE_LINES,
-    )
+    check_contributing_governance_sync_str(&contributing_md, UNSAFE_ALLOW_SITES, MAX_SRC_FILE_LINES)
 }
 
 // ============================================================================
@@ -887,9 +884,9 @@ pub(crate) fn check_test_level_triggered_handshakes(
             .join("tests");
         if tests_dir.is_dir() {
             let mut test_files = Vec::new();
-            crate::arch::collect_rs_files(&tests_dir, &mut test_files);
+            collect_rs_files(&tests_dir, &mut test_files);
             for path in test_files {
-                let label = crate::arch::rel_posix(&path, repo_root);
+                let label = rel_posix(&path, repo_root);
                 match std::fs::read_to_string(&path)
                     .map_err(|e| format!("{label}: 读取失败: {e}"))
                     .and_then(|src| {

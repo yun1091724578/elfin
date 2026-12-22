@@ -635,6 +635,7 @@ fn recovery_state_persists_across_turns_reloads_vacuums_forks_and_legacy_journal
                     summary: "compacted summary".to_string(),
                     created_at_ms: 42,
                     folded_min_bytes: None,
+                    preserved_skills_frozen: None,
                 })),
                 ..SessionAppend::default()
             },
@@ -813,5 +814,144 @@ fn resilient_directory_scan_isolates_corrupt_and_mismatched_files_while_direct_l
     assert!(
         matches!(err_mismatch, SessionStoreError::Corrupt(_)),
         "expected Corrupt for `mismatch-sess`, got {err_mismatch:?}"
+    );
+}
+
+#[test]
+fn disk_history_preserved_while_active_load_skips_compacted_prefix() {
+    use elfin_ir::{CompactionCheckpoint, Message};
+
+    let dir = TempDir::new("disk_preserved_active_load");
+    // Default 64 MiB cap: disk journal MUST keep 100% of raw append history below the 48 MiB
+    // emergency cap, while `load()` skips `[0..covered_until]` payloads in memory so RAM scales
+    // strictly with the active post-compaction working set.
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy()).with_fsync(false);
+    let store = JsonlSessionStore::open(&cfg).unwrap();
+    let sid = "long-session-disk-preserved";
+
+    let mut version = 0u64;
+    let payload = "payload_chunk_0123456789_".repeat(3_200); // ~80 KiB per message
+    for idx in 0..18 {
+        version = store
+            .append(
+                sid,
+                version,
+                SessionAppend {
+                    messages: vec![Message::user_text(format!("msg-{idx}: {payload}"))],
+                    ..SessionAppend::default()
+                },
+            )
+            .unwrap();
+    }
+    let path = store.session_path(sid);
+    let pre_compact_bytes = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        pre_compact_bytes > 1_200_000,
+        "fixture must exceed 1 MiB (got {pre_compact_bytes}B)"
+    );
+
+    // Stage a compaction checkpoint covering the first 16 messages (~1.28 MiB).
+    let version_after_compact = store
+        .append(
+            sid,
+            version,
+            SessionAppend {
+                messages: vec![Message::user_text("post-compaction-turn")],
+                set_compaction: Some(Some(CompactionCheckpoint {
+                    covered_until: 16,
+                    pruned_until: 16,
+                    summary: "compact summary of 16 messages".to_string(),
+                    created_at_ms: 999,
+                    folded_min_bytes: None,
+                    preserved_skills_frozen: None,
+                })),
+                ..SessionAppend::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Disk history MUST remain 100% intact (no premature snapshot vacuum below 48 MiB).
+    let post_compact_bytes = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        post_compact_bytes > pre_compact_bytes,
+        "disk journal below 48 MiB must preserve full append history (before={pre_compact_bytes}B, after={post_compact_bytes}B)"
+    );
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !raw.contains(r#""kind":"snapshot""#),
+        "must not prematurely rewrite journal to snapshot below 75% of max_session_file_bytes"
+    );
+    assert!(
+        raw.contains("msg-0: payload_chunk_0123456789_"),
+        "pre-compaction raw message 0 must stay intact on disk"
+    );
+
+    // 2. Active `load()` skips `[0..16]` payloads in memory (zero-byte tombstones) while keeping
+    //    authoritative length and `[16..19]` verbatim.
+    let reloaded = JsonlSessionStore::open(&cfg)
+        .unwrap()
+        .load(sid)
+        .unwrap()
+        .expect("reloaded session");
+    assert_eq!(reloaded.version, version_after_compact);
+    assert_eq!(reloaded.messages.len(), 19);
+    assert_eq!(
+        reloaded.compaction.as_ref().map(|c| c.covered_until),
+        Some(16)
+    );
+    for (idx, msg) in reloaded.messages[..16].iter().enumerate() {
+        assert!(
+            msg.is_compacted_tombstone(),
+            "in-memory load must replace compacted slot {idx} with zero-payload tombstone"
+        );
+        assert_eq!(elfin_ir::message_content_byte_size(msg), 0);
+    }
+    assert!(
+        elfin_ir::message_content_byte_size(&reloaded.messages[16]) > 70_000,
+        "surviving active message[16] must remain verbatim"
+    );
+    assert!(
+        elfin_ir::message_content_byte_size(&reloaded.messages[18]) > 0,
+        "newest post-compaction message[18] must remain verbatim"
+    );
+
+    // 3. Because full history is preserved on disk, forking BEFORE `covered_until` (limit=2)
+    //    MUST still succeed and recover verbatim original messages [0..2].
+    let forked = store
+        .fork(sid, "fork-pre-compaction", Some(2))
+        .expect("fork before covered_until must succeed when disk history is preserved");
+    assert_eq!(forked.message_count, 2);
+    let forked_rec = store
+        .load("fork-pre-compaction")
+        .unwrap()
+        .expect("forked record");
+    assert_eq!(forked_rec.messages.len(), 2);
+    assert!(forked_rec.compaction.is_none());
+    assert!(
+        elfin_ir::message_content_byte_size(&forked_rec.messages[0]) > 70_000,
+        "forked pre-compaction message[0] must retain full original payload from disk"
+    );
+
+    // 4. Clearing compaction on the original session restores full history on subsequent `load()`.
+    let v_cleared = store
+        .append(
+            sid,
+            version_after_compact,
+            SessionAppend {
+                set_compaction: Some(None),
+                ..SessionAppend::default()
+            },
+        )
+        .unwrap();
+    let restored = JsonlSessionStore::open(&cfg)
+        .unwrap()
+        .load(sid)
+        .unwrap()
+        .expect("restored after clearing compaction");
+    assert_eq!(restored.version, v_cleared);
+    assert!(restored.compaction.is_none());
+    assert!(
+        elfin_ir::message_content_byte_size(&restored.messages[0]) > 70_000,
+        "clearing compaction must load full original message[0] back from intact disk history"
     );
 }

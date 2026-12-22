@@ -70,6 +70,8 @@ fn base_view<'a>(
         strip_images: false,
         strip_reasoning: false,
         live_wire_profile: None,
+        checkpoint_overlay: None,
+        boundary_compaction: false,
         ctx,
         cancel,
     }
@@ -109,6 +111,8 @@ fn deterministic_pruning_keeps_recent_and_folds_older_tool_results() {
             min_fold_bytes: 512,
             preview_bytes: 64,
             emit_artifact_pointers: false,
+            preserve_active_skills: true,
+            compaction_level: 0,
             estimate_opts: crate::estimate::EstimateOptions::default(),
         },
     );
@@ -356,6 +360,7 @@ async fn soft_and_hard_thresholds_include_system_and_tools_with_pinned_watermark
         summary: String::new(),
         created_at_ms: 0,
         folded_min_bytes: None,
+        preserved_skills_frozen: None,
     };
     let sys_prompt = "S".repeat(400);
     let tools = vec![ToolDefinition {
@@ -425,6 +430,7 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
         compaction_level: 0,
         request_fingerprint: req_fp,
         prefix_fingerprint: prefix_fp,
+        overlay_fingerprint: None,
     };
     let calibrated_res = policy
         .prepare_context(ContextView {
@@ -458,6 +464,7 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
         compaction_level: 0,
         request_fingerprint: context_request_fingerprint(None, None, &[], false, false),
         prefix_fingerprint: messages_prefix_fingerprint(&huge_msgs),
+        overlay_fingerprint: None,
     };
     let huge_res = policy
         .prepare_context(ContextView {
@@ -485,9 +492,9 @@ fn fold_tool_result_is_idempotent_on_already_pruned_marker() {
         false,
         1,
     );
-    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false).is_some());
+    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false, true).is_some());
     let folded_once = tr.content.clone();
-    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 32, 64, false).is_none());
+    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 32, 64, false, true).is_none());
     assert_eq!(tr.content, folded_once);
 }
 
@@ -521,7 +528,14 @@ fn prune_folds_content_while_preserving_typed_context_blocks_and_estimating_thei
     );
 
     // clone_with_fold folds tr.content while keeping tr.context_blocks 100% intact.
-    let cloned_folded = crate::prune::clone_with_fold(&msg_with_ctx, 128, 64, false);
+    let cloned_folded = crate::prune::clone_with_fold(
+        &msg_with_ctx,
+        128,
+        64,
+        false,
+        true,
+        &std::collections::HashSet::new(),
+    );
     let Message::ToolResult(cloned_tr) = &cloned_folded else {
         panic!("expected ToolResult");
     };
@@ -531,7 +545,7 @@ fn prune_folds_content_while_preserving_typed_context_blocks_and_estimating_thei
     );
 
     // In-place fold_tool_result_with_artifact folds tr.content while keeping tr.context_blocks 100% intact.
-    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false).is_some());
+    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false, true).is_some());
     assert_eq!(tr.context_blocks, vec![guidance.to_string()]);
     let scope = elfin_ir::ToolExecutionScope::projected(None, &[Message::ToolResult(tr)]);
     assert!(scope
@@ -966,6 +980,7 @@ async fn calibrated_tokens_trigger_stage2_hard_compaction_when_raw_heuristic_is_
         compaction_level: 0,
         request_fingerprint: context_request_fingerprint(None, None, &[], false, false),
         prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+        overlay_fingerprint: None,
     };
     let cancel = CancelToken::new();
     let res = policy

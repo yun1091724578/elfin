@@ -93,14 +93,19 @@ impl RunExecution {
             model_context_window: None,
             model_max_output_tokens: None,
             model_reasoning: false,
+            model_omit_prior_turn_reasoning: false,
             active_model_key: None,
             cached_request_fingerprint: None,
             strip_images: false,
             strip_reasoning: false,
             usage_checkpoint: None,
+            last_compaction_thresholds: None,
+            last_turn_prompt_tokens: None,
             cache_telemetry: cache_telemetry::PromptCacheTelemetry::default(),
             consecutive_thinking_truncations: 0,
             pending_thinking_truncation_hint: None,
+            cached_skill_restoration: None,
+            active_overlay_fingerprint: None,
         };
         Self {
             plan,
@@ -176,11 +181,10 @@ impl RunExecution {
                 }
             }
         }
-        // SessionStart hook runs once BEFORE staging the first user prompt so normal first runs
-        // fire SessionStart and any injected context precedes the user's request as synthetic text.
-        if self.state.journal.messages().is_empty()
-            && self.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some()
-        {
+        // SessionStart hook & initial frozen L1 skills catalog run once BEFORE staging the first
+        // user prompt so normal first runs preserve a single immutable KV-cache prefix.
+        let is_new_session = self.state.journal.messages().is_empty();
+        if is_new_session && self.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some() {
             let hook_req = elfin_ir::HookRunRequest {
                 event: elfin_ir::HookEvent::SessionStart,
                 session_id: self.plan.session_id.clone(),
@@ -217,6 +221,49 @@ impl RunExecution {
                         self.clock.now_ms(),
                     );
                 }
+            }
+        }
+
+        // Stage the frozen non-system L1 `<available_skills>` block ONLY when both `skills@1` AND
+        // the `skill` tool are exposed in `FrozenToolCatalog` (never advertising a phantom tool
+        // under `--no-tools` or standalone `ToolsPlugin`). Also handles sessions that started with
+        // 0 trusted skills (e.g. untrusted project repo) and later gained skills via `/skills trust`
+        // before any HardCompact checkpoint exists.
+        let has_compaction_cp = self
+            .state
+            .journal
+            .compaction()
+            .is_some_and(|cp| cp.covered_until > 0);
+        let should_stage_l1 = self.catalog.get("skill").is_some()
+            && self.ctx.get(elfin_ir::SKILLS_SERVICE_KEY).is_some()
+            && (is_new_session
+                || (!has_compaction_cp
+                    && !crate::policy::skills::session_has_l1_catalog(
+                        self.state.journal.messages(),
+                    )));
+        if should_stage_l1 {
+            let l1_cancel = self.state.budget.child_cancel();
+            let l1_fut = crate::policy::skills::fetch_l1_catalog_block(
+                &self.ctx,
+                self.plan.correlation_id.as_deref(),
+                &l1_cancel,
+            );
+            let catalog_block = tokio::select! {
+                biased;
+                _ = self.state.budget.cancelled() => {
+                    l1_cancel.cancel();
+                    None
+                }
+                _ = self.state.budget.wait_wall_deadline() => {
+                    l1_cancel.cancel();
+                    None
+                }
+                res = l1_fut => res,
+            };
+            if let Some(catalog_block) = catalog_block {
+                self.state
+                    .journal
+                    .stage_synthetic_user_text(catalog_block, self.clock.now_ms());
             }
         }
 
@@ -319,8 +366,15 @@ impl RunExecution {
                     }
                 }
             }
+            let is_completed = matches!(
+                directive,
+                crate::run::settle::TurnDirective::Complete { .. }
+            );
             let last = self.state.journal.last_committed_assistant();
             if let Some(settlement) = Settlement::from_directive(directive, last) {
+                if is_completed {
+                    self.state.book_boundary_compaction_if_needed();
+                }
                 return self.finish(settlement).await;
             }
         }

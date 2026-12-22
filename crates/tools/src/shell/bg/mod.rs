@@ -15,16 +15,19 @@ mod state;
 pub(crate) use poll::{exec_proc_poll, proc_poll_spec};
 pub(crate) use state::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
 
+use super::command::{
+    build_invocation_command, normalize_shell_command_and_argv, resolve_shell_cwd,
+    resolve_shell_program, validate_shell_invocation, ShellInvocation,
+};
 use super::platform::{
-    build_invocation_command, format_partial_streams, normalize_shell_command_and_argv,
-    resolve_shell_cwd, resolve_shell_program, validate_shell_invocation, ShellInvocation,
-    TempOutputFiles,
+    decode_shell_bytes, format_partial_streams, read_delta_chunk_with_eof, TempOutputFiles,
 };
 use super::sandbox_seam::{launch_shell_with_boundary, ShellExecutionBoundary, ShellStdio};
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::{run_blocking_io, BlockingError, CancelToken};
+use corin_process::ManagedChild;
 use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -134,12 +137,18 @@ pub(crate) async fn exec_proc_start(
     let parsed: ProcStartArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid proc_start arguments: {e}"
             )));
         }
     };
-    let (raw_command, spawn_argv) = normalize_shell_command_and_argv(parsed.command, parsed.argv);
+    let (raw_command, spawn_argv) =
+        match normalize_shell_command_and_argv("proc_start", parsed.command, parsed.argv) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(msg));
+            }
+        };
     let (spawn_cmd, shell_prog) = match validate_shell_invocation(
         "proc_start",
         cfg,
@@ -148,7 +157,9 @@ pub(crate) async fn exec_proc_start(
         &parsed.env,
     ) {
         Ok(v) => v,
-        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+        Err(msg) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(msg));
+        }
     };
 
     let sess = session_key(session_id);
@@ -192,8 +203,9 @@ pub(crate) async fn exec_proc_start(
             stdout: out_file,
             stderr: err_file,
         };
+        let display_exe = elfin_ir::redact_secrets_in_text(&spawn_cmd);
         let child = launch_shell_with_boundary(&mut cmd, stdio, shell_sandbox_owned.as_ref())
-            .map_err(|e| format!("failed to spawn background process: {e}"))?;
+            .map_err(|e| format!("failed to spawn background process `{display_exe}`: {e}"))?;
         Ok::<_, String>((temp_files, child, cwd_rel))
     })
     .await
@@ -253,9 +265,121 @@ pub(crate) async fn exec_proc_start(
             stdout_bytes: None,
             stderr_bytes: None,
             has_more_output: false,
+            truncated: false,
             disk_cap_exceeded: false,
+            test_signal: None,
+            promoted_from_shell: false,
         }),
     )
+}
+
+pub(crate) struct ForegroundShellHandoff {
+    pub(crate) session_id: Option<String>,
+    pub(crate) cwd_display: String,
+    pub(crate) shell_program: &'static str,
+    pub(crate) raw_command: String,
+    pub(crate) started_at: Instant,
+    pub(crate) child: ManagedChild,
+    pub(crate) temp_files: TempOutputFiles,
+    pub(crate) max_output_bytes: usize,
+}
+
+pub(crate) struct AdoptedBgShell {
+    pub(crate) proc_id: String,
+    pub(crate) duration_ms: u64,
+    pub(crate) stdout_text: String,
+    pub(crate) stderr_text: String,
+    pub(crate) stdout_bytes: usize,
+    pub(crate) stderr_bytes: usize,
+    pub(crate) has_more_output: bool,
+    pub(crate) command_preview: String,
+    pub(crate) cwd_display: String,
+    pub(crate) shell_program: &'static str,
+}
+
+/// Adopt an already-running foreground `shell` process into [`BackgroundProcessRegistry`] upon
+/// foreground timeout, preserving its running OS process tree, temp output files, and already
+/// emitted stdout/stderr without killing or restarting the command.
+///
+/// If the session or global background process capacity is full, returns the child and temp files
+/// back to the caller so the caller can terminate them cleanly.
+pub(crate) async fn adopt_foreground_shell(
+    registry: &Arc<BackgroundProcessRegistry>,
+    handoff: ForegroundShellHandoff,
+) -> Result<AdoptedBgShell, Box<(ManagedChild, TempOutputFiles, String)>> {
+    let sess = session_key(handoff.session_id.as_deref());
+    let (reservation, evicted) = match registry.reserve_slot(&sess) {
+        Ok(pair) => pair,
+        Err(msg) => return Err(Box::new((handoff.child, handoff.temp_files, msg))),
+    };
+    if !evicted.is_empty() {
+        let _ = run_blocking_io(CancelToken::new(), move |_| drop(evicted)).await;
+    }
+
+    let out_path = handoff.temp_files.stdout_path.clone();
+    let err_path = handoff.temp_files.stderr_path.clone();
+    let max_bytes = handoff.max_output_bytes;
+    let (new_out_off, out_text, out_bytes_len, new_err_off, err_text, err_bytes_len, has_more) =
+        run_blocking_io(CancelToken::new(), move |_| {
+            let unread_out = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            let unread_err = std::fs::metadata(&err_path).map(|m| m.len()).unwrap_or(0);
+            let (out_budget, err_budget) =
+                split_dual_stream_budget(max_bytes, unread_out, unread_err);
+            let (o_off, o_bytes) = read_delta_chunk_with_eof(&out_path, 0, out_budget, false);
+            let (e_off, e_bytes) = read_delta_chunk_with_eof(&err_path, 0, err_budget, false);
+            let out_len_after = std::fs::metadata(&out_path)
+                .map(|m| m.len())
+                .unwrap_or(o_off);
+            let err_len_after = std::fs::metadata(&err_path)
+                .map(|m| m.len())
+                .unwrap_or(e_off);
+            let has_more = out_len_after > o_off || err_len_after > e_off;
+            let o_len = o_bytes.len();
+            let e_len = e_bytes.len();
+            (
+                o_off,
+                decode_shell_bytes(&o_bytes),
+                o_len,
+                e_off,
+                decode_shell_bytes(&e_bytes),
+                e_len,
+                has_more,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (0, String::new(), 0, 0, String::new(), 0, false));
+
+    let cmd_preview = state::format_command_preview(&handoff.raw_command);
+    let seq = registry.next_seq();
+    let entry = BgProcessEntry {
+        seq,
+        session_key: sess,
+        cwd_display: handoff.cwd_display.clone(),
+        shell_program: handoff.shell_program,
+        command_preview: cmd_preview.clone(),
+        started_at: handoff.started_at,
+        exited_at: None,
+        exit_code: None,
+        child: Some(handoff.child),
+        temp_files: handoff.temp_files,
+        stdout_offset: new_out_off,
+        stderr_offset: new_err_off,
+        disk_cap_exceeded: false,
+    };
+    let duration_ms = entry.duration_ms();
+    let proc_id = reservation.commit(entry);
+    Ok(AdoptedBgShell {
+        proc_id,
+        duration_ms,
+        stdout_text: out_text,
+        stderr_text: err_text,
+        stdout_bytes: out_bytes_len,
+        stderr_bytes: err_bytes_len,
+        has_more_output: has_more,
+        command_preview: cmd_preview,
+        cwd_display: handoff.cwd_display,
+        shell_program: handoff.shell_program,
+    })
 }
 
 pub(crate) async fn exec_proc_kill(
@@ -273,7 +397,7 @@ pub(crate) async fn exec_proc_kill(
     let parsed: ProcKillArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid proc_kill arguments: {e}"
             )));
         }
@@ -389,8 +513,11 @@ pub(crate) async fn exec_proc_kill(
             command_preview: cmd_preview,
             stdout_bytes: None,
             stderr_bytes: None,
-            has_more_output: truncated,
+            has_more_output: false,
+            truncated,
             disk_cap_exceeded: false,
+            test_signal: None,
+            promoted_from_shell: false,
         },
     ))
 }

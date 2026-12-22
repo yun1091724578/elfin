@@ -3,9 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-/// Normalize a `syn::Ident` by stripping any `r#` raw-identifier prefix so `r#service` and
-/// `r#spawn` cannot bypass AST boundary or spawn inventory guards.
-use super::{CrateRule, CRATE_RULES};
+use crate::rules::{CrateRule, CRATE_RULES};
 
 // ============================================================================
 // 1. Crate DAG & Tier-0 Purity

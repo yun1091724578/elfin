@@ -40,6 +40,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
             elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             elfin_ir::PERMISSION_SERVICE_KEY.to_string(),
             elfin_ir::HOOKS_SERVICE_KEY.to_string(),
+            elfin_ir::SKILLS_SERVICE_KEY.to_string(),
             elfin_engine::CONTEXT_SERVICE_KEY.to_string(),
         ],
         "EnginePlugin must declare its exact set of optional services before mounting"

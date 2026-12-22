@@ -16,11 +16,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_POLL_WAIT_MS: u64 = 10_000;
-const DEFAULT_WAIT_FOR_EXIT_MS: u64 = 120_000;
-const MAX_WAIT_FOR_EXIT_MS: u64 = 300_000;
+const DEFAULT_WAIT_FOR_EXIT_MS: u64 = 90_000;
 const POLL_STEP: Duration = Duration::from_millis(25);
 
-pub(crate) fn proc_poll_spec() -> ToolSpec {
+fn max_wait_for_exit_ms(cfg: &ToolsPluginConfig) -> u64 {
+    cfg.max_shell_timeout_ms
+        .max(cfg.default_shell_timeout_ms)
+        .max(1)
+}
+
+pub(crate) fn proc_poll_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
+    let max_wait = max_wait_for_exit_ms(cfg);
+    let default_wait = DEFAULT_WAIT_FOR_EXIT_MS.min(max_wait);
+    let max_inc = MAX_POLL_WAIT_MS.min(max_wait);
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "proc_poll".to_string(),
         description: "Poll a background process for status and newly produced stdout/stderr, or block until exit (`wait_for_exit: true`)."
@@ -30,13 +38,13 @@ pub(crate) fn proc_poll_spec() -> ToolSpec {
             "properties": {
                 "proc_id": {
                     "type": "string",
-                    "description": "Handle from `proc_start` (e.g. `proc_1`)."
+                    "description": "Handle from `proc_start` or an auto-backgrounded `shell` command (e.g. `proc_1`)."
                 },
                 "wait_ms": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": MAX_WAIT_FOR_EXIT_MS,
-                    "description": "Ms to wait (default: 0, max 10000 for incremental poll; default: 120000, max 300000 when `wait_for_exit: true`)."
+                    "maximum": max_wait,
+                    "description": format!("Ms to wait (default: 0, max {max_inc} for incremental poll; default: {default_wait}, max {max_wait} when `wait_for_exit: true`).")
                 },
                 "wait_for_exit": {
                     "type": "boolean",
@@ -53,6 +61,7 @@ pub(crate) fn proc_poll_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_steer_interruptible(true)
     .with_source("builtin")
     .with_usage_hint(
         "Use `proc_poll` with `wait_for_exit: true` to wait cleanly for a background test or build to exit instead of polling repeatedly on progress output or sleeping in `shell`.",
@@ -72,13 +81,14 @@ struct ProcPollArgs {
 }
 
 impl ProcPollArgs {
-    fn wait_budget(&self, timeout_ms: Option<u64>) -> Duration {
+    fn wait_budget(&self, timeout_ms: Option<u64>, max_wait_ms: u64) -> Duration {
+        let cap = max_wait_ms.max(1);
         let requested = if self.wait_for_exit {
             self.wait_ms
-                .unwrap_or(DEFAULT_WAIT_FOR_EXIT_MS)
-                .min(MAX_WAIT_FOR_EXIT_MS)
+                .unwrap_or(DEFAULT_WAIT_FOR_EXIT_MS.min(cap))
+                .min(cap)
         } else {
-            self.wait_ms.unwrap_or(0).min(MAX_POLL_WAIT_MS)
+            self.wait_ms.unwrap_or(0).min(MAX_POLL_WAIT_MS).min(cap)
         };
         let wait_ms = timeout_ms.map_or(requested, |ms| requested.min(wait_budget_ms(ms)));
         Duration::from_millis(wait_ms)
@@ -224,13 +234,14 @@ pub(crate) async fn exec_proc_poll(
     let parsed: ProcPollArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid proc_poll arguments: {e}"
             )));
         }
     };
     let sess = session_key(session_id);
-    let deadline = Instant::now() + parsed.wait_budget(timeout_ms);
+    let max_wait = max_wait_for_exit_ms(cfg);
+    let deadline = Instant::now() + parsed.wait_budget(timeout_ms, max_wait);
     let max_bytes = parsed
         .max_output_bytes
         .unwrap_or(cfg.max_shell_output_bytes)
@@ -358,7 +369,10 @@ pub(crate) async fn exec_proc_poll(
                     stdout_bytes: None,
                     stderr_bytes: None,
                     has_more_output: false,
+                    truncated: false,
                     disk_cap_exceeded: true,
+                    test_signal: None,
+                    promoted_from_shell: false,
                 }),
             );
         }
@@ -374,9 +388,9 @@ pub(crate) async fn exec_proc_poll(
                     }
                 }
             }
-            let has_more = drain.truncated_tail_mode
-                || drain.unread_out_after > 0
-                || drain.unread_err_after > 0;
+            let has_more = !drain.truncated_tail_mode
+                && (drain.unread_out_after > 0 || drain.unread_err_after > 0);
+            let truncated = drain.truncated_tail_mode;
             let header = match exit_code {
                 Some(code) => format!(
                     "proc_id={} status=exited exit_code={} duration_ms={}",
@@ -403,6 +417,9 @@ pub(crate) async fn exec_proc_poll(
                     drain.unread_out_after, drain.unread_err_after
                 ));
             }
+            let test_signal = (!running)
+                .then(|| crate::shell::diagnostics::observe(&drain.out_text, &drain.err_text))
+                .flatten();
             return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
                 &ToolResultDetails::BackgroundProcess {
                     proc_id: parsed.proc_id,
@@ -417,7 +434,10 @@ pub(crate) async fn exec_proc_poll(
                     stdout_bytes: Some(drain.out_bytes_len),
                     stderr_bytes: Some(drain.err_bytes_len),
                     has_more_output: has_more,
+                    truncated,
                     disk_cap_exceeded: false,
+                    test_signal,
+                    promoted_from_shell: false,
                 },
             ));
         }
@@ -443,26 +463,30 @@ mod tests {
 
     #[test]
     fn both_poll_modes_leave_time_to_return_without_extending_a_shorter_wait() {
+        let max_wait = 180_000;
         let mut args = ProcPollArgs {
             proc_id: "proc_1".into(),
             wait_ms: Some(60_000),
             wait_for_exit: true,
             max_output_bytes: None,
         };
-        assert_eq!(args.wait_budget(None).as_millis(), 60_000);
-        assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 58_500);
-        assert_eq!(args.wait_budget(Some(59_999)).as_millis(), 58_499);
+        assert_eq!(args.wait_budget(None, max_wait).as_millis(), 60_000);
+        assert_eq!(args.wait_budget(Some(60_000), max_wait).as_millis(), 58_500);
+        assert_eq!(args.wait_budget(Some(59_999), max_wait).as_millis(), 58_499);
         args.wait_ms = None;
-        assert_eq!(args.wait_budget(None).as_millis(), 120_000);
-        assert_eq!(args.wait_budget(Some(60_000)).as_millis(), 58_500);
+        assert_eq!(args.wait_budget(None, max_wait).as_millis(), 90_000);
+        assert_eq!(args.wait_budget(Some(60_000), max_wait).as_millis(), 58_500);
         args.wait_ms = Some(400_000);
-        assert_eq!(args.wait_budget(None).as_millis(), 300_000);
+        assert_eq!(
+            args.wait_budget(None, max_wait).as_millis(),
+            max_wait as u128
+        );
         args.wait_ms = None;
         args.wait_for_exit = false;
-        assert_eq!(args.wait_budget(Some(60_000)), Duration::ZERO);
+        assert_eq!(args.wait_budget(Some(60_000), max_wait), Duration::ZERO);
         args.wait_ms = Some(15_000);
-        assert_eq!(args.wait_budget(None).as_millis(), 10_000);
-        assert_eq!(args.wait_budget(Some(1_000)).as_millis(), 900);
-        assert_eq!(args.wait_budget(Some(20)), Duration::ZERO);
+        assert_eq!(args.wait_budget(None, max_wait).as_millis(), 10_000);
+        assert_eq!(args.wait_budget(Some(1_000), max_wait).as_millis(), 900);
+        assert_eq!(args.wait_budget(Some(20), max_wait), Duration::ZERO);
     }
 }

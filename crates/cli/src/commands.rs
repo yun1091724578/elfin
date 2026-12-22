@@ -45,6 +45,8 @@ pub enum SlashCommand {
     Shell,
     Web(Option<String>),
     Hooks(Option<String>),
+    Skills(Option<String>),
+    Skill { name: String, prompt: String },
     Copy,
     LocalShell { cmd: String, inject_context: bool },
     Reasoning(Option<String>),
@@ -108,6 +110,8 @@ slash_commands! {
     ("/shell", "/shell", "Toggle workspace shell tool"),
     ("/web", "/web [status|on|off|search|fetch]", "Inspect web status or toggle web search/fetch"),
     ("/hooks", "/hooks [status|trust|revoke]", "Inspect loaded hooks or trust/revoke project .elfin/hooks.json"),
+    ("/skills", "/skills [status|reload|trust|revoke|search <q>]", "Inspect skills, reload, search, or trust/revoke project skills"),
+    ("/skill ", "/skill <name> [prompt]", "Invoke a specific skill explicitly for this turn"),
     ("/reasoning ", "/reasoning [default|off|minimal|low|med|high|xhigh|max]", "Inspect or set reasoning effort"),
     ("/exit", "/exit, /quit", "Exit elfin"),
 }
@@ -209,6 +213,36 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
         return Some(SlashCommand::Hooks(
             (!arg.is_empty()).then(|| arg.to_ascii_lowercase()),
         ));
+    }
+    if trimmed == "/skills" {
+        return Some(SlashCommand::Skills(None));
+    }
+    if let Some(arg) = trimmed.strip_prefix("/skills ") {
+        let arg = arg.trim();
+        return Some(SlashCommand::Skills(
+            (!arg.is_empty()).then(|| arg.to_string()),
+        ));
+    }
+    if trimmed == "/skill" {
+        return Some(SlashCommand::Unknown(
+            "usage: /skill <name> [prompt]".to_string(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("/skill ") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Some(SlashCommand::Unknown(
+                "usage: /skill <name> [prompt]".to_string(),
+            ));
+        }
+        let (name, prompt) = match rest.find(char::is_whitespace) {
+            Some(idx) => (&rest[..idx], rest[idx..].trim()),
+            None => (rest, ""),
+        };
+        return Some(SlashCommand::Skill {
+            name: name.to_string(),
+            prompt: prompt.to_string(),
+        });
     }
     if trimmed == "/permissions" || trimmed == "/perm" {
         return Some(SlashCommand::Permissions(None));

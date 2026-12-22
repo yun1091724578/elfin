@@ -8,8 +8,8 @@ use corin::core::{
 };
 use elfin_ir::{
     APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, HOOKS_SERVICE_KEY,
-    PERMISSION_SERVICE_KEY, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
-    WEB_SERVICE_KEY,
+    PERMISSION_SERVICE_KEY, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, SKILLS_SERVICE_KEY,
+    TOOLS_SERVICE_KEY, WEB_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -36,10 +36,28 @@ pub fn build_core_method_allow_list() -> MethodAllowList {
         .allow_plugin_service("elfin-engine", CONTEXT_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", PERMISSION_SERVICE_KEY)
         .allow_plugin_method("elfin-engine", HOOKS_SERVICE_KEY, "run")
+        .allow_plugin_methods(
+            "elfin-engine",
+            SKILLS_SERVICE_KEY,
+            ["capabilities", "catalog", "load"],
+        )
         .allow_plugin_method("elfin-engine", APPROVAL_SERVICE_KEY, "decide")
         .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
         .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
         .allow_plugin_method("elfin-cli", WEB_SERVICE_KEY, "capabilities")
+        .allow_plugin_methods(
+            "elfin-cli",
+            SKILLS_SERVICE_KEY,
+            [
+                "capabilities",
+                "status",
+                "catalog",
+                "search",
+                "trust_project",
+                "revoke_project",
+                "reload",
+            ],
+        )
         .allow_plugin_methods(
             "elfin-cli",
             HOOKS_SERVICE_KEY,
@@ -59,6 +77,11 @@ pub fn build_core_method_allow_list() -> MethodAllowList {
             "read_artifact",
         )
         .allow_plugin_service("elfin-composite-tools", WEB_SERVICE_KEY)
+        .allow_plugin_methods(
+            "elfin-composite-tools",
+            SKILLS_SERVICE_KEY,
+            ["capabilities", "search", "load", "read_resource"],
+        )
         .allow_plugin_method("elfin-tools-remote", SESSION_SERVICE_KEY, "read_artifact")
         .allow_plugin_method("elfin-permission", APPROVAL_SERVICE_KEY, "decide")
         .allow_plugin_method("elfin-permission", PROVIDER_SERVICE_KEY, "complete")
@@ -221,7 +244,12 @@ impl CallInterceptor for PermissionCallInterceptor {
                 if let Some(sid) = session_id.as_deref() {
                     if !matches!(
                         tool_name.as_str(),
-                        "read_file" | "read_image" | "list_dir" | "search_files" | "read_artifact"
+                        "read_file"
+                            | "read_image"
+                            | "list_dir"
+                            | "search_files"
+                            | "read_artifact"
+                            | "skill"
                     ) {
                         service.invalidate_classifier_cache(sid);
                     }

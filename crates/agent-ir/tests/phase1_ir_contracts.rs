@@ -78,10 +78,13 @@ fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
         strip_images: true,
         strip_reasoning: true,
         live_wire_profile: None,
+        checkpoint_overlay: None,
+        boundary_compaction: true,
     };
     let json = serde_json::to_string(&full).expect("serialize");
     assert!(json.contains("\"strip_images\":true"), "{json}");
     assert!(json.contains("\"strip_reasoning\":true"), "{json}");
+    assert!(json.contains("\"boundary_compaction\":true"), "{json}");
     let roundtrip: ContextPrepareRequest = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(roundtrip, full);
 
@@ -96,6 +99,8 @@ fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
             heuristic_tokens_after: 2_000,
             compaction_level: 1,
             summarizer_degraded: true,
+            thresholds: None,
+            boundary_deferred: false,
         },
         summarizer_usage: None,
     };
@@ -124,6 +129,21 @@ fn session_recovery_state_persists_per_model_and_resets_on_switch() {
     assert!(!recovery.clear_if_model_changed(&key_a));
     assert!(recovery.clear_if_model_changed(&key_b));
     assert!(recovery.is_empty());
+
+    // Regression (P1-4): model-keyed boundary compaction flags MUST reset on model switch even
+    // when neither `strip_images_for` nor `strip_reasoning_for` is set.
+    let mut boundary_only = SessionRecoveryState::default();
+    boundary_only.mark_boundary_compaction_pending(key_a.clone());
+    assert!(boundary_only.is_boundary_compaction_pending(&key_a));
+    assert!(!boundary_only.is_boundary_compaction_pending(&key_b));
+    assert!(!boundary_only.clear_if_model_changed(&key_a));
+    assert!(boundary_only.clear_if_model_changed(&key_b));
+    assert!(boundary_only.is_empty());
+
+    boundary_only.mark_boundary_compaction_suspended(key_a.clone());
+    assert!(boundary_only.is_boundary_compaction_suspended(&key_a));
+    assert!(boundary_only.clear_if_model_changed(&key_b));
+    assert!(boundary_only.is_empty());
 
     // Backward compatibility: legacy SessionRecord JSON without `recovery`.
     let legacy_rec: SessionRecord =
@@ -388,4 +408,41 @@ fn timeout_defaults_transient_ssot_and_apply_patch_body_selection() {
     let other_patch = "*** Begin Patch\n*** Add File: b.txt\n+no\n*** End Patch";
     assert!(select_apply_patch_body(Some(valid_patch), Some(other_patch)).is_err());
     assert!(select_apply_patch_body(None, None).is_err());
+}
+
+#[test]
+fn invalid_arguments_error_is_structured_and_tool_agnostic() {
+    use elfin_ir::{ToolErrorKind, ToolResultMessage, UserContent};
+
+    let mut tagged = ToolResultMessage::new(
+        "c1",
+        "custom_tool",
+        vec![UserContent::text("arbitrary error text")],
+        true,
+        1,
+    );
+    tagged.error_kind = Some(ToolErrorKind::InvalidArguments);
+    assert!(tagged.is_invalid_arguments_error());
+
+    let legacy_any_tool = ToolResultMessage::new(
+        "c2",
+        "mcp_query",
+        vec![UserContent::text(
+            "mcp_query requires `query` when filter is unset",
+        )],
+        true,
+        2,
+    );
+    assert!(legacy_any_tool.is_invalid_arguments_error());
+
+    let stdout_not_schema = ToolResultMessage::new(
+        "c3",
+        "shell",
+        vec![UserContent::text(
+            "exit_code: 1\nexit_scope: process\n--- stdout ---\nfoo requires `bar` in test output",
+        )],
+        true,
+        3,
+    );
+    assert!(!stdout_not_schema.is_invalid_arguments_error());
 }

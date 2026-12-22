@@ -1604,20 +1604,24 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
         make_asst_tc("tc_1", "read_file", json!({"path": "a.log"}), 1),
         elfin_ir::Message::ToolResult(elfin_ir::ToolResultMessage {
             check: None,
+            error_kind: None,
             tool_call_id: "tc_1".to_string(),
             tool_name: "read_file".to_string(),
             content: vec![elfin_ir::UserContent::text(original_payload.clone())],
             context_blocks: Vec::new(),
+            skill: None,
             is_error: false,
             timestamp: 1,
         }),
         make_asst_tc("tc_2", "read_file", json!({"path": "b.log"}), 2),
         elfin_ir::Message::ToolResult(elfin_ir::ToolResultMessage {
             check: None,
+            error_kind: None,
             tool_call_id: "tc_2".to_string(),
             tool_name: "read_file".to_string(),
             content: vec![elfin_ir::UserContent::text("RECENT_LOG_".repeat(30))],
             context_blocks: Vec::new(),
+            skill: None,
             is_error: false,
             timestamp: 2,
         }),
@@ -1643,6 +1647,8 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .expect("context prepare");
@@ -1682,6 +1688,8 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
             strip_images: false,
             strip_reasoning: false,
             live_wire_profile: None,
+            checkpoint_overlay: None,
+            boundary_compaction: false,
         })
         .await
         .expect("context prepare turn 2");

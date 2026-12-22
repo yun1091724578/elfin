@@ -463,9 +463,11 @@ pub(crate) async fn run_one_turn(
     };
 
     let ephemeral_turn_hint = state.pending_thinking_truncation_hint.take();
+    state.last_turn_prompt_tokens = None;
     let (mut context, mut sent_bytes, mut ephemeral_projection, mut sent_heuristic_tokens) =
         match assemble_context(plan, &ctx_env, turn, state).await {
             ContextStep::Ready(mut prepared) => {
+                state.reconcile_boundary_compaction_state(&prepared.decision);
                 let mut is_ephemeral = prepared.decision.stage != CompactionStage::None
                     && prepared.new_checkpoint.is_none();
                 let summarizer_degraded = prepared.summarizer_degraded();
@@ -727,6 +729,7 @@ pub(crate) async fn run_one_turn(
                                 next_level,
                                 new_bytes,
                             ))) => {
+                                state.reconcile_boundary_compaction_state(&prepared.decision);
                                 overflow_attempt = used_attempt;
                                 let summarizer_degraded = prepared.summarizer_degraded();
                                 sent_heuristic_tokens = prepared.decision.heuristic_tokens_after;
@@ -874,6 +877,8 @@ pub(crate) async fn run_one_turn(
                 }
                 env.cfg.scope = std::sync::Arc::new(projected);
                 let prompt_toks = assistant_msg.usage.prompt_tokens();
+                state.last_turn_prompt_tokens =
+                    usize::try_from(prompt_toks).ok().filter(|&n| n > 0);
                 if let Some(miss) = state.cache_telemetry.observe_response(
                     prompt_toks,
                     assistant_msg.usage.cache_read,
@@ -904,6 +909,7 @@ pub(crate) async fn run_one_turn(
                         compaction_level: state.compaction_level,
                         request_fingerprint: sent_req_fp,
                         prefix_fingerprint: sent_prefix_fp,
+                        overlay_fingerprint: state.active_overlay_fingerprint.clone(),
                     };
                     state.journal.set_usage_checkpoint(Some(uc.clone()));
                     state.usage_checkpoint = Some(uc);
@@ -990,6 +996,7 @@ async fn complete_turn(
                     {
                         Ok(appended) => {
                             if !appended.is_empty() {
+                                state.book_boundary_compaction_if_needed();
                                 state
                                     .sink
                                     .emit(

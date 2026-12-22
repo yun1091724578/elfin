@@ -1,7 +1,8 @@
 use corin::core::{CancelToken, Ctx};
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
-    CompactionCheckpoint, ContextWireProfile, Message, ToolChoice, ToolDefinition, UsageCheckpoint,
+    CheckpointOverlay, CompactionCheckpoint, ContextWireProfile, Message, ToolChoice,
+    ToolDefinition, UsageCheckpoint,
 };
 use elfin_ir::{
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
@@ -28,6 +29,8 @@ pub struct ContextView<'a> {
     pub strip_images: bool,
     pub strip_reasoning: bool,
     pub live_wire_profile: Option<&'a ContextWireProfile>,
+    pub checkpoint_overlay: Option<&'a CheckpointOverlay>,
+    pub boundary_compaction: bool,
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
 }
@@ -59,6 +62,8 @@ impl<'a> ContextView<'a> {
             strip_images: req.strip_images,
             strip_reasoning: req.strip_reasoning,
             live_wire_profile: req.live_wire_profile.as_ref(),
+            checkpoint_overlay: req.checkpoint_overlay.as_ref(),
+            boundary_compaction: req.boundary_compaction,
             ctx,
             cancel,
         }
@@ -83,6 +88,8 @@ impl<'a> ContextView<'a> {
             strip_images: self.strip_images,
             strip_reasoning: self.strip_reasoning,
             live_wire_profile: self.live_wire_profile.cloned(),
+            checkpoint_overlay: self.checkpoint_overlay.cloned(),
+            boundary_compaction: self.boundary_compaction,
         }
     }
 }

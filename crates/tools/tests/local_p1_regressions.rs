@@ -241,7 +241,7 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
                 scope: None,
                 tool_call_id: "sh1".into(),
                 name: "shell".into(),
-                arguments: json!({ "command": sleep_cmd, "timeout_ms": 10_000 }),
+                arguments: json!({ "command": sleep_cmd, "timeout_ms": 10_000, "kill_on_timeout": true }),
                 timeout_ms: None,
                 session_id: None,
                 run_id: None,

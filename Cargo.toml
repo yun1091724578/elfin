@@ -10,6 +10,7 @@ members = [
     "crates/provider",
     "crates/tools",
     "crates/web",
+    "crates/skills",
     "crates/session",
     "crates/engine",
     "crates/sandbox",
@@ -31,6 +32,7 @@ default-members = [
     "crates/provider",
     "crates/tools",
     "crates/web",
+    "crates/skills",
     "crates/session",
     "crates/engine",
     "crates/sandbox",
@@ -54,6 +56,7 @@ elfin-hooks = { path = "crates/hooks" }
 elfin-provider = { path = "crates/provider" }
 elfin-tools = { path = "crates/tools" }
 elfin-web = { path = "crates/web" }
+elfin-skills = { path = "crates/skills" }
 elfin-session = { path = "crates/session" }
 elfin-sandbox = { path = "crates/sandbox" }
 elfin-engine = { path = "crates/engine" }

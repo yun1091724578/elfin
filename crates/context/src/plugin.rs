@@ -50,6 +50,7 @@ const VOLATILE_PATHS: &[&str] = &[
     "keep_recent_tool_results",
     "max_overflow_retries",
     "max_summary_tokens",
+    "preserve_active_skills",
     "soft_prune_tokens",
     "summary_model_alias",
     "summary_prompt",
@@ -92,7 +93,8 @@ impl Plugin for ContextPlugin {
                     "auto_summarize": { "type": "boolean" },
                     "summary_model_alias": { "type": ["string", "null"], "minLength": 1 },
                     "max_summary_tokens": { "type": ["integer", "null"], "minimum": 1 },
-                    "summary_prompt": { "type": ["string", "null"], "minLength": 1 }
+                    "summary_prompt": { "type": ["string", "null"], "minLength": 1 },
+                    "preserve_active_skills": { "type": "boolean" }
                 }
             })
             .to_string(),

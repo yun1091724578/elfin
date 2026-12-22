@@ -517,6 +517,10 @@ pub struct ToolResultMessage {
     /// Compact control-plane observation preserved independently of the text budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckObservation>,
+    /// Optional structured error classification (e.g. `InvalidArguments`) preserved independently
+    /// of untrusted output text for compaction detox and doom-loop governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<crate::error::ToolErrorKind>,
     pub tool_call_id: String,
     pub tool_name: String,
     pub content: Vec<UserContent>,
@@ -525,6 +529,10 @@ pub struct ToolResultMessage {
     /// so tool stdout/files can never spoof context receipts or bypass redaction/truncation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_blocks: Vec<String>,
+    /// Typed control-plane receipt persisted when a governed `skill(action="load")` succeeds.
+    /// Boxed to keep `ToolResultMessage` / `Message` compact for non-skill tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<Box<crate::skills::SkillLoadReceipt>>,
     #[serde(default)]
     pub is_error: bool,
     #[serde(default = "now_ms")]
@@ -541,10 +549,12 @@ impl ToolResultMessage {
     ) -> Self {
         Self {
             check: None,
+            error_kind: None,
             tool_call_id: tool_call_id.into(),
             tool_name: tool_name.into(),
             content,
             context_blocks: Vec::new(),
+            skill: None,
             is_error,
             timestamp,
         }
@@ -553,6 +563,29 @@ impl ToolResultMessage {
     pub fn with_context_blocks(mut self, blocks: Vec<String>) -> Self {
         self.context_blocks = blocks;
         self
+    }
+
+    pub fn with_error_kind(mut self, kind: crate::error::ToolErrorKind) -> Self {
+        self.error_kind = Some(kind);
+        self
+    }
+
+    /// Returns `true` when this error result represents a schema/argument validation failure
+    /// (Tier-0 SSOT shared by Tier-1 `context@1` and Tier-2 `engine@1`).
+    pub fn is_invalid_arguments_error(&self) -> bool {
+        if !self.is_error {
+            return false;
+        }
+        if self.error_kind == Some(crate::error::ToolErrorKind::InvalidArguments) {
+            return true;
+        }
+        self.content
+            .iter()
+            .find_map(|c| match c {
+                UserContent::Text { text } => Some(text.as_str()),
+                UserContent::Image(_) => None,
+            })
+            .is_some_and(crate::error::is_invalid_arguments_text_head)
     }
 
     pub fn has_context_blocks(&self) -> bool {
@@ -621,6 +654,23 @@ impl Message {
         }
     }
 
+    /// Canonical zero-payload tombstone for messages retired behind `CompactionCheckpoint::covered_until`.
+    pub fn compacted_tombstone() -> Self {
+        Self::User {
+            content: Vec::new(),
+            timestamp: 0,
+            synthetic: true,
+        }
+    }
+
+    /// Returns `true` when this message is a canonical [`Self::compacted_tombstone`].
+    pub fn is_compacted_tombstone(&self) -> bool {
+        matches!(
+            self,
+            Self::User { content, timestamp: 0, synthetic: true } if content.is_empty()
+        )
+    }
+
     pub fn tool_result_text(
         tool_call_id: impl Into<String>,
         tool_name: impl Into<String>,
@@ -629,10 +679,12 @@ impl Message {
     ) -> Self {
         Self::ToolResult(ToolResultMessage {
             check: None,
+            error_kind: None,
             tool_call_id: tool_call_id.into(),
             tool_name: tool_name.into(),
             content: vec![UserContent::text(text)],
             context_blocks: Vec::new(),
+            skill: None,
             is_error,
             timestamp: now_ms(),
         })

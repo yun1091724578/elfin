@@ -30,6 +30,8 @@ const REPEATED_READ_MIN_DUPLICATES: usize = 2;
 const ALL_GREEN_SPIN_MIN_EXECS: usize = 3;
 const ALL_GREEN_SPIN_MIN_TOTAL: usize = 5;
 const ALL_GREEN_SPIN_HIGH_EXECS: usize = 4;
+const EXPLORATION_STALL_MIN_CALLS: usize = 25;
+const EXPLORATION_STALL_COOLDOWN_CALLS: usize = 15;
 
 /// Domain-agnostic capability metadata used by [`detect_convergence_signal`] to distinguish
 /// read-only inspections, closed-world workspace mutations (including path-less patch tools), and
@@ -77,6 +79,7 @@ pub enum ConvergenceSignalKind {
     RepeatedTargetRead,
     AllGreenSpin,
     RepeatedCommandFailure,
+    ExplorationStall,
 }
 
 // A hint only. Never cache executions or change the permission / doom-loop decision.
@@ -245,7 +248,7 @@ where
                     tr.is_error || (!reported && (meta.open_world || tr.check.is_some()));
                 let is_workspace_mutation =
                     !meta.read_only && !meta.open_world && tr.check.is_none();
-                let is_open_world_exec = meta.open_world && reported;
+                let is_open_world_exec = reported;
                 calls.push(ObservedCall {
                     failure: (meta.open_world && tr.is_error && !is_policy_denied)
                         .then_some((name, arguments, tr)),
@@ -370,6 +373,24 @@ where
                 kind: ConvergenceSignalKind::AllGreenSpin,
                 message: format!(
                     "<convergence_notice kind=\"all_green_spin\">{green_execs} of the last {green_total} calls directly reported tests. Avoid redundant reruns. Check for uncovered requirements, later changes and outstanding work before concluding. These observations do not establish coverage or delivery.</convergence_notice>"
+                ),
+            });
+        }
+    }
+
+    // (3) Prolonged non-mutating exploration without progress: emit a soft, non-aborting nudge
+    //     after `EXPLORATION_STALL_MIN_CALLS` calls in a user turn with zero workspace mutations
+    //     (subject to a generous `EXPLORATION_STALL_COOLDOWN_CALLS` cooldown).
+    let has_any_mutation = calls.iter().any(|c| c.is_workspace_mutation && c.succeeded);
+    if !has_any_mutation && calls.len() >= EXPLORATION_STALL_MIN_CALLS {
+        let since_notice =
+            calls_at_last_notice.map_or(calls.len(), |at| calls.len().saturating_sub(at));
+        if since_notice >= EXPLORATION_STALL_COOLDOWN_CALLS {
+            return Some(ConvergenceSignal {
+                kind: ConvergenceSignalKind::ExplorationStall,
+                message: format!(
+                    "<convergence_notice kind=\"exploration_stall\">You have made {} tool calls in this turn without modifying the workspace or concluding. If you have enough information to act or answer, proceed directly; if blocked or missing a prerequisite, report it concisely instead of continuing exploratory loops.</convergence_notice>",
+                    calls.len()
                 ),
             });
         }

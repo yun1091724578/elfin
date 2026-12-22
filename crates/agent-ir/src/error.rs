@@ -2,6 +2,45 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
 
+/// Structured tool-error classification preserved on [`crate::types::ToolResultMessage`]
+/// independently of untrusted output text so Tier-1 (`context@1`) and Tier-2 (`engine@1`) never
+/// guess error categories by scanning command/test stdout.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolErrorKind {
+    /// Tool arguments failed JSON parsing, duplicate-key checking, or schema/shape validation.
+    InvalidArguments,
+}
+
+/// Strict line-0 prefix fallback for legacy persisted transcripts or third-party/MCP tools that
+/// did not attach [`crate::ToolResultDetails::InvalidArguments`]. Never performs unanchored
+/// substring scans over command/test stdout and never hardcodes Tier-1 builtin tool names.
+pub(crate) fn is_invalid_arguments_text_head(first_text: &str) -> bool {
+    let trimmed = first_text.trim_start();
+    let head_end = trimmed.floor_char_boundary(trimmed.len().min(256));
+    let head = trimmed[..head_end].to_ascii_lowercase();
+    head.starts_with("invalid json arguments")
+        || head.starts_with("duplicate json key")
+        || head.starts_with("missing required field `")
+        || head.starts_with("unknown field `")
+        || head.starts_with("cannot combine `")
+        || (head.starts_with("invalid ") && head.contains(" arguments:"))
+        || (head.starts_with("invalid `") && head.contains("` arguments:"))
+        || starts_with_tool_requires_field(&head)
+}
+
+fn starts_with_tool_requires_field(head: &str) -> bool {
+    let Some((tool, rest)) = head.split_once(" requires `") else {
+        return false;
+    };
+    !tool.is_empty()
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && rest.contains('`')
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmptyResponseReason {

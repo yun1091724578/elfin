@@ -151,6 +151,9 @@ pub struct EnginePluginConfig {
     /// `ToolResult.context_blocks` when repeated overlapping target re-reads or post-mutation
     /// trailing all-green spinning is detected (default: `true`).
     pub enable_convergence_notices: bool,
+    /// When `true` (default), restores bounded MRU active skill bodies from `skills@1` at
+    /// `HardCompact` checkpoint boundaries while verifying live trust state.
+    pub restore_skills_after_compaction: bool,
     /// First soft-budget threshold percentage (`1..=99`, strictly less than
     /// `soft_budget_final_pct`, default: `75`).
     pub soft_budget_warn_pct: u8,
@@ -193,6 +196,7 @@ impl Default for EnginePluginConfig {
             require_context_service: false,
             enable_soft_budget_notices: true,
             enable_convergence_notices: true,
+            restore_skills_after_compaction: true,
             soft_budget_warn_pct: DEFAULT_SOFT_BUDGET_WARN_PCT,
             soft_budget_final_pct: DEFAULT_SOFT_BUDGET_FINAL_PCT,
             spill_dir: None,

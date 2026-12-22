@@ -3,7 +3,7 @@ mod events;
 
 use decoder::OpenAiResponsesDecoder;
 
-use crate::adapters::{
+use crate::adapters::common::{
     build_request_headers, clean_cache_key, is_header_value_safe, join_url_path,
     resolve_tool_choice, ApiAdapter, AuthHeaderScheme, BuiltRequest, SseDecoder,
 };
@@ -34,7 +34,17 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         options: &StreamOptions,
         api_key: Option<&SecretString>,
     ) -> Result<BuiltRequest> {
-        let compat = model.compat.clone().unwrap_or_default();
+        let compat = model.compat.clone().unwrap_or_else(|| {
+            let endpoint_preset = elfin_ir::catalog::lookup_provider_preset(&model.provider);
+            elfin_ir::catalog::resolve_api_compat(
+                endpoint_preset,
+                "openai-responses",
+                &model.base_url,
+                &model.id,
+            )
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+        });
         let omit_server_ids = compat.supports_store;
         let cache_key = clean_cache_key(options);
         let url = join_url_path(&model.base_url, "responses", &["/responses"]);
@@ -56,6 +66,22 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         let last_user_pos = transformed
             .iter()
             .rposition(|msg| matches!(msg, Message::User { .. }));
+        let last_real_user_pos = transformed
+            .iter()
+            .rposition(|msg| {
+                matches!(
+                    msg,
+                    Message::User {
+                        synthetic: false,
+                        ..
+                    }
+                )
+            })
+            .or(last_user_pos);
+        let per_turn_reasoning_only = matches!(
+            compat.thinking_format,
+            crate::types::ThinkingFormat::ReasoningContent
+        );
         let mut seen_encrypted_reasoning_for_model = false;
         let mut observed_unencrypted_same_model_reasoning = false;
         for msg in &transformed {
@@ -129,6 +155,7 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                 }
                 Message::Assistant(asst) => {
                     let in_active_user_turn = last_user_pos.is_none_or(|u| msg_idx > u);
+                    let in_active_real_user_turn = last_real_user_pos.is_none_or(|u| msg_idx > u);
                     let same_responses_model = asst.api == Api::OpenAiResponses
                         && asst.provider == model.provider
                         && asst.model == model.id;
@@ -153,6 +180,13 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                     continue;
                                 }
                                 if let Some(enc) = signature.as_deref().filter(|s| !s.is_empty()) {
+                                    if per_turn_reasoning_only && !in_active_real_user_turn {
+                                        // DeepSeek / vLLM `ReasoningContent` models drop prior-turn
+                                        // reasoning server-side; omitting it before the latest real
+                                        // user turn avoids wire bloat and aligns prompt estimation
+                                        // while keeping active-turn reasoning intact for tool loops.
+                                        continue;
+                                    }
                                     let mut r_obj = Map::new();
                                     r_obj.insert(
                                         "type".to_string(),

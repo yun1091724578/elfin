@@ -19,6 +19,7 @@
 
 mod bg;
 mod cleanup;
+mod command;
 pub(crate) mod diagnostics;
 mod platform;
 pub(crate) mod sandbox_seam;
@@ -30,6 +31,10 @@ pub(crate) use bg::{
     exec_proc_kill, exec_proc_poll, exec_proc_start, proc_kill_spec, proc_poll_spec,
     proc_start_spec, BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL,
 };
+use command::{
+    build_invocation_command, normalize_shell_command_and_argv, resolve_shell_cwd,
+    resolve_shell_program, validate_shell_invocation, ShellInvocation,
+};
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
 use corin_process::ManagedChild;
 use elfin_ir::{
@@ -37,10 +42,8 @@ use elfin_ir::{
     ToolResultDetails, ToolSpec, ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
 };
 use platform::{
-    build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
-    format_shell_output, normalize_shell_command_and_argv, read_delta_chunk, resolve_shell_cwd,
-    resolve_shell_program, temp_files_total_bytes, validate_shell_invocation, ShellInvocation,
-    TempOutputFiles, MAX_SHELL_STDIN_BYTES,
+    decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams, format_shell_output,
+    read_delta_chunk, temp_files_total_bytes, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
@@ -126,10 +129,17 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -
             "minimum": 1,
             "maximum": max_timeout_ms,
             "description": format!(
-                "Timeout in ms (default {}, max {}; use proc_start + proc_poll(wait_for_exit=true) for longer commands).",
+                "Foreground wait timeout in ms (default {}, max {}). If still running at timeout, automatically continues in the background as `proc_N` (or use `proc_start` + `proc_poll` directly) unless `kill_on_timeout: true`.",
                 cfg.default_shell_timeout_ms,
                 max_timeout_ms
             )
+        }),
+    );
+    properties.insert(
+        "kill_on_timeout".to_string(),
+        json!({
+            "type": "boolean",
+            "description": "If true, terminate the process tree on timeout instead of moving it to the background as `proc_N` (default: false)."
         }),
     );
     properties.insert(
@@ -178,6 +188,8 @@ struct ShellArgs {
     env: BTreeMap<String, String>,
     #[serde(default)]
     stdin: Option<String>,
+    #[serde(default)]
+    kill_on_timeout: bool,
 }
 
 /// Host-only entry point for an explicit local user command. Uses the same
@@ -203,6 +215,8 @@ pub async fn run_terminal_command(
             sandbox: &sandbox,
             cfg: &cfg,
             shell_sandbox: None,
+            bg_procs: None,
+            session_id: None,
             cancel: &cancel,
         },
         json!({"command":command}),
@@ -236,6 +250,8 @@ pub(crate) struct ShellRunContext<'a> {
     pub(crate) sandbox: &'a WorkspaceSandbox,
     pub(crate) cfg: &'a ToolsPluginConfig,
     pub(crate) shell_sandbox: Option<&'a ShellExecutionBoundary>,
+    pub(crate) bg_procs: Option<&'a std::sync::Arc<BackgroundProcessRegistry>>,
+    pub(crate) session_id: Option<&'a str>,
     pub(crate) cancel: &'a CancelToken,
 }
 
@@ -280,6 +296,8 @@ pub(crate) async fn execute_shell_with_internal_env(
         sandbox,
         cfg,
         shell_sandbox,
+        bg_procs,
+        session_id,
         cancel,
     } = run_ctx;
     let sandbox_report = shell_sandbox.map(ShellExecutionBoundary::enforcement_report);
@@ -295,24 +313,32 @@ pub(crate) async fn execute_shell_with_internal_env(
     let parsed: ShellArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid shell arguments: {e}"
             )));
         }
     };
-    let (raw_command, argv) = normalize_shell_command_and_argv(parsed.command, parsed.argv);
+    let (raw_command, argv) =
+        match normalize_shell_command_and_argv("shell", parsed.command, parsed.argv) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(msg));
+            }
+        };
     let (cmd_owned, shell_prog) =
         match validate_shell_invocation("shell", cfg, &raw_command, argv.as_deref(), &parsed.env) {
             Ok(v) => v,
-            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+            Err(msg) => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(msg));
+            }
         };
     if parsed.tail_bytes == Some(0) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(
             "tail_bytes must be positive",
         ));
     }
     if parsed.timeout_ms == Some(0) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(
             "shell timeout_ms must be >= 1",
         ));
     }
@@ -334,7 +360,8 @@ pub(crate) async fn execute_shell_with_internal_env(
     }
 
     let started = Instant::now();
-    let effective_timeout_ms = compute_effective_timeout_ms(
+    let wall_started = std::time::Instant::now();
+    let (effective_timeout_ms, hit_caller_hard_deadline) = resolve_shell_timeout_budget(
         cfg.default_shell_timeout_ms,
         cfg.max_shell_timeout_ms,
         parsed.timeout_ms,
@@ -421,7 +448,10 @@ pub(crate) async fn execute_shell_with_internal_env(
                         && cmd_owned.contains(char::is_whitespace) {
                         " With argv, command must be a single executable name or full path. Put each argument in argv without repeating the executable."
                     } else { "" };
-                    return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}{hint}"))
+                    let display_exe = elfin_ir::redact_secrets_in_text(&cmd_owned);
+                    return SpawnOutcome::Failed(format!(
+                        "failed to spawn shell command `{display_exe}`: {e}{hint}"
+                    ))
                 }
             };
         if task_cancel.is_cancelled() {
@@ -583,13 +613,143 @@ pub(crate) async fn execute_shell_with_internal_env(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 timing::mark("timeout_observed");
+                // If the child finished right as the deadline elapsed, preserve its real outcome.
+                if let Ok(Some(status)) = guard.try_wait() {
+                    if let Some(max_temp_bytes) =
+                        check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
+                    {
+                        let (stdout, stderr, _) =
+                            collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
+                        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                            "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
+                            format_partial_streams(&stdout, &stderr)
+                        )));
+                    }
+                    let streams =
+                        collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
+                    return completed_process(
+                        status,
+                        shell_prog,
+                        cwd_rel,
+                        started,
+                        streams,
+                        mode,
+                        sandbox_report.as_ref(),
+                    );
+                }
+                if let Some(max_temp_bytes) =
+                    check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
+                {
+                    let (stdout, stderr, _) = collect_outputs_offloaded(
+                        Some(guard),
+                        temp_files,
+                        max_output_bytes,
+                        tail_only,
+                    )
+                    .await;
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                        "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
+                        format_partial_streams(&stdout, &stderr)
+                    )));
+                }
+
+                let mut bg_limit_note: Option<String> = None;
+                let (guard, temp_files) = if matches!(mode, ShellOutput::Display(_))
+                    && !parsed.kill_on_timeout
+                    && !hit_caller_hard_deadline
+                    && !cancel.is_cancelled()
+                {
+                    if let Some(registry) = bg_procs {
+                        match bg::adopt_foreground_shell(
+                            registry,
+                            bg::ForegroundShellHandoff {
+                                session_id: session_id.map(str::to_owned),
+                                cwd_display: cwd_rel.clone(),
+                                shell_program: shell_prog,
+                                raw_command: raw_command.clone(),
+                                started_at: wall_started,
+                                child: guard,
+                                temp_files,
+                                max_output_bytes,
+                            },
+                        )
+                        .await
+                        {
+                            Ok(adopted) => {
+                                let header = format!(
+                                    "[shell command still running after {effective_timeout_ms}ms; moved to background as `{}` (shell={}, cwd={}). Do NOT re-run this command — use `proc_poll` with `proc_id: \"{}\"` and `wait_for_exit: true` to wait for completion, or `proc_kill` to stop it.]",
+                                    adopted.proc_id,
+                                    adopted.shell_program,
+                                    adopted.cwd_display,
+                                    adopted.proc_id
+                                );
+                                let mut body = if adopted.stdout_text.is_empty()
+                                    && adopted.stderr_text.is_empty()
+                                {
+                                    header
+                                } else {
+                                    format!(
+                                        "{header}\n{}",
+                                        format_partial_streams(
+                                            &adopted.stdout_text,
+                                            &adopted.stderr_text
+                                        )
+                                    )
+                                };
+                                if adopted.has_more_output {
+                                    body.push_str(
+                                        "\n[more unread output remaining; call proc_poll]",
+                                    );
+                                }
+                                return ToolExecOutcome::Completed(
+                                    ToolExecutionOutput::ok_text(body).with_details(
+                                        &ToolResultDetails::BackgroundProcess {
+                                            proc_id: adopted.proc_id,
+                                            running: true,
+                                            killed: false,
+                                            was_running: None,
+                                            exit_code: None,
+                                            duration_ms: Some(adopted.duration_ms),
+                                            cwd: Some(adopted.cwd_display),
+                                            shell_program: Some(adopted.shell_program.to_string()),
+                                            command_preview: (!adopted.command_preview.is_empty())
+                                                .then_some(adopted.command_preview),
+                                            stdout_bytes: Some(adopted.stdout_bytes),
+                                            stderr_bytes: Some(adopted.stderr_bytes),
+                                            has_more_output: adopted.has_more_output,
+                                            truncated: false,
+                                            disk_cap_exceeded: false,
+                                            test_signal: None,
+                                            promoted_from_shell: true,
+                                        },
+                                    ),
+                                );
+                            }
+                            Err(boxed) => {
+                                let (returned_guard, returned_files, limit_msg) = *boxed;
+                                bg_limit_note = Some(limit_msg);
+                                (returned_guard, returned_files)
+                            }
+                        }
+                    } else {
+                        (guard, temp_files)
+                    }
+                } else {
+                    (guard, temp_files)
+                };
+
                 let (stdout, stderr, truncated) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
-                let header = format_shell_timeout_header(
+                let mut header = format_shell_timeout_header(
                     effective_timeout_ms,
                     parsed.timeout_ms,
                     cfg.max_shell_timeout_ms,
                 );
+                if let Some(limit_msg) = bg_limit_note {
+                    header.push_str(&format!(
+                        "\n[could not move to background: {limit_msg}; process terminated]"
+                    ));
+                }
                 return ToolExecOutcome::Completed(
                     ToolExecutionOutput::err_text(format!(
                         "{header}\n{}",
@@ -823,26 +983,46 @@ pub(crate) fn format_shell_timeout_header(
     }
 }
 
+/// Resolve `(effective_timeout_ms, hit_caller_hard_deadline)` separating the shell tool's own
+/// foreground wait budget (`arg_ms` or `default_ms`, capped by `max_ms`) from a tighter outer
+/// caller deadline (`request_ms`, e.g. remaining run `wall_deadline` or explicit `tool_timeout_ms`).
+///
+/// Only the shell's own foreground wait timeout may auto-promote to background `proc_N`; a
+/// tighter caller hard deadline must terminate the child process tree cleanly.
+pub(crate) fn resolve_shell_timeout_budget(
+    default_ms: u64,
+    max_ms: u64,
+    arg_ms: Option<u64>,
+    request_ms: Option<u64>,
+) -> (u64, bool) {
+    let cap_ms = max_ms.max(default_ms).max(1);
+    let shell_wait_ms = match arg_ms {
+        Some(arg) => arg.min(cap_ms),
+        None => default_ms.min(cap_ms),
+    }
+    .clamp(1, MAX_SAFE_TIMEOUT_MS);
+    if let Some(req) = request_ms {
+        // Preserve the existing short, explicit shell timeout semantics.
+        let hard_req_ms = if req > 500 {
+            platform::wait_budget_ms(req)
+        } else {
+            req
+        }
+        .clamp(1, MAX_SAFE_TIMEOUT_MS);
+        if hard_req_ms < shell_wait_ms {
+            return (hard_req_ms, true);
+        }
+    }
+    (shell_wait_ms, false)
+}
+
 pub(crate) fn compute_effective_timeout_ms(
     default_ms: u64,
     max_ms: u64,
     arg_ms: Option<u64>,
     request_ms: Option<u64>,
 ) -> u64 {
-    let cap_ms = max_ms.max(default_ms).max(1);
-    let mut ms = match arg_ms {
-        Some(arg) => arg.min(cap_ms),
-        None => default_ms.min(cap_ms),
-    };
-    if let Some(req) = request_ms {
-        // Preserve the existing short, explicit shell timeout semantics.
-        ms = ms.min(if req > 500 {
-            platform::wait_budget_ms(req)
-        } else {
-            req
-        });
-    }
-    ms.clamp(1, MAX_SAFE_TIMEOUT_MS)
+    resolve_shell_timeout_budget(default_ms, max_ms, arg_ms, request_ms).0
 }
 
 #[cfg(test)]

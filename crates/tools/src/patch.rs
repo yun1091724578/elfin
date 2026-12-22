@@ -12,8 +12,8 @@ use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::fs_tools::patch_commit::{commit, Change};
 use crate::fs_tools::{
-    detect_file_eol, encode_edit_text, fnv1a64, is_binary_bytes, normalize_lf,
-    read_regular_file_bounded, FileEol, ReadBoundedError, ScopedReadLedger,
+    detect_file_eol, encode_edit_text, is_binary_bytes, normalize_lf, read_regular_file_bounded,
+    FileEol, ReadBoundedError, ScopedReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
@@ -391,7 +391,7 @@ fn exec_apply_patch_inner(
     let parsed: ApplyPatchArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return Ok(ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid apply_patch arguments: {e}"
             )));
         }
@@ -400,7 +400,7 @@ fn exec_apply_patch_inner(
         match elfin_ir::select_apply_patch_body(parsed.patch.as_deref(), parsed.input.as_deref()) {
             Ok(body) => body,
             Err(msg) => {
-                return Ok(ToolExecutionOutput::err_text(format!(
+                return Ok(ToolExecutionOutput::invalid_args_text(format!(
                     "invalid apply_patch arguments: {msg}"
                 )));
             }
@@ -525,14 +525,13 @@ fn exec_apply_patch_inner(
                             )));
                         }
                     };
-                    let current = fnv1a64(&bytes);
                     if cfg.require_read_before_edit {
                         let Some(stamp) = read_ledger.get(&ledger_key) else {
                             return Ok(ToolExecutionOutput::err_text(format!(
                                 "file `{rel}` has not been read yet; call read_file on `{rel}` before deleting (zero files modified)"
                             )));
                         };
-                        if stamp.content_hash != current {
+                        if !stamp.matches_bytes(&bytes) {
                             return Ok(ToolExecutionOutput::err_text(format!(
                                 "file `{rel}` was modified externally since last read; call read_file again before deleting (zero files modified)"
                             )));
@@ -576,14 +575,13 @@ fn exec_apply_patch_inner(
                         )));
                     }
                 };
-                let expected_hash = fnv1a64(&raw_bytes);
                 if cfg.require_read_before_edit {
                     let Some(stamp) = read_ledger.get(&target) else {
                         return Ok(ToolExecutionOutput::err_text(format!(
                             "file `{rel}` has not been read yet; call read_file on `{rel}` before patching (zero files modified)"
                         )));
                     };
-                    if stamp.content_hash != expected_hash {
+                    if !stamp.matches_bytes(&raw_bytes) {
                         return Ok(ToolExecutionOutput::err_text(format!(
                             "file `{rel}` was modified externally since last read; call read_file again before patching (zero files modified)"
                         )));

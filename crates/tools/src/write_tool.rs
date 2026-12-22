@@ -88,7 +88,7 @@ fn exec_write_file_inner(
     let parsed: WriteFileArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return Ok(ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid write_file arguments: {e}"
             )));
         }
@@ -178,14 +178,17 @@ fn exec_write_file_inner(
             )));
         };
         let current_hash = fnv1a64(&raw_bytes);
-        if stamp.content_hash != current_hash {
+        if !stamp.matches_bytes(&raw_bytes) {
             return Ok(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` was modified externally since it was last read ({} -> {} bytes, content conflict); call read_file again before overwriting",
                 stamp.len,
                 meta.len()
             )));
         }
-        if stamp.len != meta.len() || stamp.modified != meta.modified().ok() {
+        if stamp.content_hash != current_hash
+            || stamp.len != meta.len()
+            || stamp.modified != meta.modified().ok()
+        {
             read_ledger.record(target.clone(), &meta, &raw_bytes);
         }
     }
@@ -297,7 +300,7 @@ pub(crate) fn exec_delete_file(
     let parsed: DeleteFileArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::invalid_args_text(format!(
                 "invalid delete_file arguments: {e}"
             )));
         }

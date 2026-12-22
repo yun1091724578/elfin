@@ -1,11 +1,13 @@
+mod phase;
+
 use super::format::cache_hit_display;
-use super::phase_tests::replay_ansi_screen;
 use super::*;
 use crate::config::ResolvedUiMode;
 use crate::editor::display_width;
 use crate::io::TerminalIo;
 use corin::core::sync::Mutex;
 use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent};
+use phase::replay_ansi_screen;
 use std::sync::Arc;
 
 #[test]
@@ -115,7 +117,10 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
             stdout_bytes: Some(0),
             stderr_bytes: Some(0),
             has_more_output: false,
+            truncated: false,
             disk_cap_exceeded: false,
+            test_signal: None,
+            promoted_from_shell: false,
         }
         .to_value();
         turn.on_event(&AgentEventEnvelope {
@@ -127,10 +132,12 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
             event: AgentEvent::ToolCallFinished {
                 result: elfin_ir::ToolResultMessage {
                     check: None,
+                    error_kind: None,
                     tool_call_id: call_id.into(),
                     tool_name: "proc_poll".into(),
                     content: vec![elfin_ir::UserContent::text("ok")],
                     context_blocks: vec![],
+                    skill: None,
                     is_error: false,
                     timestamp: seq,
                 },
@@ -231,10 +238,12 @@ fn read_only_burst_collapses_consecutive_calls_and_preserves_fold_items() {
             event: AgentEvent::ToolCallFinished {
                 result: elfin_ir::ToolResultMessage {
                     check: None,
+                    error_kind: None,
                     tool_call_id: format!("c{seq}"),
                     tool_name: name.into(),
                     content: vec![elfin_ir::UserContent::text(if err { "boom" } else { "ok" })],
                     context_blocks: vec![],
+                    skill: None,
                     is_error: err,
                     timestamp: seq,
                 },
@@ -299,10 +308,12 @@ fn status_line_tracks_live_speed_reasoning_and_bg_count_across_turn_events() {
         event: AgentEvent::ToolCallFinished {
             result: elfin_ir::ToolResultMessage {
                 check: None,
+                error_kind: None,
                 tool_call_id: "bg1".into(),
                 tool_name: "proc_start".into(),
                 content: vec![elfin_ir::UserContent::text("started")],
                 context_blocks: vec![],
+                skill: None,
                 is_error: false,
                 timestamp: 2,
             },
@@ -320,7 +331,10 @@ fn status_line_tracks_live_speed_reasoning_and_bg_count_across_turn_events() {
                     stdout_bytes: Some(0),
                     stderr_bytes: Some(0),
                     has_more_output: false,
+                    truncated: false,
                     disk_cap_exceeded: false,
+                    test_signal: None,
+                    promoted_from_shell: false,
                 }
                 .to_value(),
             ),
@@ -394,10 +408,12 @@ fn structured_tool_summaries_and_middle_truncated_burst_labels_are_preserved() {
     .to_value();
     let read_res = elfin_ir::ToolResultMessage {
         check: None,
+        error_kind: None,
         tool_call_id: "r1".into(),
         tool_name: "read_file".into(),
         content: vec![elfin_ir::UserContent::text("ok")],
         context_blocks: vec![],
+        skill: None,
         is_error: false,
         timestamp: 1,
     };
@@ -417,10 +433,12 @@ fn structured_tool_summaries_and_middle_truncated_burst_labels_are_preserved() {
     .to_value();
     let search_res = elfin_ir::ToolResultMessage {
         check: None,
+        error_kind: None,
         tool_call_id: "s1".into(),
         tool_name: "search_files".into(),
         content: vec![elfin_ir::UserContent::text("ok")],
         context_blocks: vec![],
+        skill: None,
         is_error: false,
         timestamp: 2,
     };
@@ -598,10 +616,12 @@ fn multi_path_search_summary_does_not_cross_comma_middle_truncate() {
     .to_value();
     let res = elfin_ir::ToolResultMessage {
         check: None,
+        error_kind: None,
         tool_call_id: "s2".into(),
         tool_name: "search_files".into(),
         content: vec![elfin_ir::UserContent::text("ok")],
         context_blocks: vec![],
+        skill: None,
         is_error: false,
         timestamp: 1,
     };

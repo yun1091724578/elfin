@@ -425,13 +425,13 @@ async fn t3_shell_execution_timeout_large_output_and_cancel_process_tree() {
     assert!(big_txt.contains("bytes omitted"), "{big_txt}");
     assert!(big_txt.contains("LINE_400_"), "{big_txt}");
 
-    // 3. Timeout kills sleeping process promptly.
+    // 3. Explicit kill_on_timeout kills sleeping process promptly.
     let t0 = Instant::now();
     let timed_out = svc
         .execute(
             exec_req(
                 "shell",
-                json!({ "command": slow_sleep_cmd(), "timeout_ms": 150 }),
+                json!({ "command": slow_sleep_cmd(), "timeout_ms": 150, "kill_on_timeout": true }),
             ),
             CancelToken::new(),
         )
@@ -665,7 +665,7 @@ async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() 
         .execute(
             exec_req(
                 "shell",
-                json!({ "command": detached_cmd, "timeout_ms": 250 }),
+                json!({ "command": detached_cmd, "timeout_ms": 250, "kill_on_timeout": true }),
             ),
             CancelToken::new(),
         )

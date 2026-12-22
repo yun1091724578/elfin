@@ -481,8 +481,10 @@ mod tests {
             tool_call_id: "t".into(),
             is_error: false,
             check: None,
+            error_kind: None,
             content: vec![],
             context_blocks: vec![],
+            skill: None,
             timestamp: 1,
         }
     }

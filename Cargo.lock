@@ -201,6 +201,7 @@ dependencies = [
  "elfin-provider",
  "elfin-sandbox",
  "elfin-session",
+ "elfin-skills",
  "elfin-tools",
  "elfin-web",
  "futures-util",
@@ -308,6 +309,7 @@ dependencies = [
  "elfin-permission",
  "elfin-sandbox",
  "elfin-session",
+ "elfin-skills",
  "elfin-tools",
  "elfin-web",
  "serde",
@@ -332,6 +334,7 @@ dependencies = [
  "elfin-permission",
  "elfin-provider",
  "elfin-session",
+ "elfin-skills",
  "elfin-tools",
  "elfin-web",
  "futures-util",
@@ -414,6 +417,20 @@ dependencies = [
  "elfin-tools",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "elfin-skills"
+version = "0.1.0"
+dependencies = [
+ "corin",
+ "elfin-contracts",
+ "elfin-fs",
+ "elfin-ir",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tokio",
 ]
 

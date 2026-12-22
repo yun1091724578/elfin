@@ -16,6 +16,7 @@ elfin-permission.workspace = true
 elfin-hooks.workspace = true
 elfin-tools.workspace = true
 elfin-web.workspace = true
+elfin-skills.workspace = true
 elfin-session.workspace = true
 elfin-sandbox.workspace = true
 corin.workspace = true

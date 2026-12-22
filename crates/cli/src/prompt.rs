@@ -189,9 +189,9 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
         );
         if enable_shell {
             push_unique(if cfg!(windows) {
-                r#"Windows cmd.exe: chain with && (not ;), use tail_bytes/read_file/search_files instead of head/tail/grep/ls/cat, direct exec {"command":"python","argv":["-B","-"],"stdin":"..."} for multiline scripts. Shell pipelines report only the outer exit."#
+                r#"Windows shell: prefer direct argv for single commands (e.g. {"command":"git","argv":["status"]}); use read_file/search_files/edit_file for file ops; reserve {"command":"python","argv":["-B","-"],"stdin":"..."} only for genuine multi-line scripts. Chain cmd.exe with && (not ;). If a foreground shell exceeds its timeout, it continues in the background as proc_N (do not re-run; wait with proc_poll). Shell pipelines report only the outer exit."#
             } else {
-                "For one process put only its executable in command, flags in argv and optional input in stdin. Shell pipelines report only the outer exit."
+                "For one process put only its executable in command, flags in argv, and optional input in stdin (reserve stdin scripts for genuine multi-line logic). If a foreground shell exceeds its timeout, it continues in the background as proc_N (do not re-run; wait with proc_poll). Shell pipelines report only the outer exit."
             });
             push_unique(elfin_tools::CHECK_GUIDANCE);
             if workspace_has_git(&root) {
