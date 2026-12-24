@@ -26,8 +26,10 @@ use std::sync::Arc;
 mod common;
 use common::*;
 
+#[derive(Default)]
 struct RecordingHooks {
     requests: SyncMutex<Vec<HookRunRequest>>,
+    allow_stop_gate: Option<Arc<StopGate>>,
 }
 
 impl HookContract for RecordingHooks {
@@ -37,6 +39,15 @@ impl HookContract for RecordingHooks {
         req: HookRunRequest,
     ) -> BoxFuture<Result<HookRunOutcome, ErrorPayload>> {
         self.requests.lock().push(req.clone());
+        if req.event == HookEvent::Stop {
+            if let Some(gate) = self.allow_stop_gate.clone() {
+                return Box::pin(async move {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                    Ok(HookRunOutcome::allow())
+                });
+            }
+        }
         let outcome = match req.event {
             HookEvent::SessionStart => HookRunOutcome {
                 decision: HookDecision::Allow,
@@ -142,6 +153,91 @@ impl HookContract for RecordingHooks {
     }
 }
 
+#[derive(Default)]
+struct StopGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl elfin_engine::RunObserver for StopGate {
+    fn on_event(
+        &self,
+        _: &corin::core::Ctx,
+        env: &elfin_engine::AgentEventEnvelope,
+    ) -> BoxFuture<()> {
+        if !matches!(env.event, AgentEvent::TurnStarted { turn: 2 }) {
+            return Box::pin(async {});
+        }
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn stop_hook_continuation_keeps_steering_and_cancellation_live() {
+    check_stop_controls(false).await;
+}
+
+#[tokio::test]
+async fn cancellation_during_stop_hook_is_not_reported_as_completion() {
+    check_stop_controls(true).await;
+}
+
+async fn check_stop_controls(during_hook: bool) {
+    use elfin_engine::{SessionSlotState, SteerRequest};
+    use std::time::Duration;
+
+    let app = App::new();
+    let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+        "done", "stop", 10, 5,
+    )]));
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    let gate = Arc::new(StopGate::default());
+    let hooks = Arc::new(RecordingHooks {
+        allow_stop_gate: during_hook.then(|| gate.clone()),
+        ..Default::default()
+    });
+    HookContractService::provide(&app.root, hooks).unwrap();
+    let plugin = if during_hook {
+        EnginePlugin::new()
+    } else {
+        EnginePlugin::new().with_observer(gate.clone())
+    };
+    let engine = common::mount_engine(&app, plugin, allow_all_cfg()).await;
+    let id = "stop-reentry";
+    let mut stream = engine
+        .run_stream(RunRequest::user_text(id, "hello"), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("run did not reach the Stop hook control point");
+    let slot = engine.get_session(id).await.unwrap().slot_state;
+    let input = SteerRequest::user_text(id, "change direction");
+    let steer = engine.steer(input.clone());
+    let cancel = engine.cancel(id).unwrap();
+    gate.release.notify_one();
+    let result = stream.result().await.unwrap();
+    let idle = engine.get_session(id).await.unwrap().can_accept_run();
+    app.close().await;
+
+    assert_eq!(slot, SessionSlotState::Running, "{steer:?}, {cancel:?}");
+    assert!(steer.unwrap().accepted);
+    assert!(cancel.cancelled);
+    assert_eq!(result.status, RunStatus::Cancelled);
+    assert_eq!(result.unconsumed_steers, vec![input.content]);
+    assert!(idle);
+}
+
 #[tokio::test]
 async fn engine_runs_all_four_hook_events_with_ordering_sanitization_and_stop_cap() {
     let replay = Arc::new(TapeReplayTransport::new(vec![
@@ -174,9 +270,7 @@ async fn engine_runs_all_four_hook_events_with_ordering_sanitization_and_stop_ca
         }),
     });
 
-    let hooks = Arc::new(RecordingHooks {
-        requests: SyncMutex::new(Vec::new()),
-    });
+    let hooks = Arc::new(RecordingHooks::default());
 
     let app = App::new();
     app.plugin(

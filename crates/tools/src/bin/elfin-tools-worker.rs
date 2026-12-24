@@ -389,7 +389,7 @@ mod tests {
                 Self(tokio::sync::watch::channel(false).0)
             }
             fn open(&self) {
-                let _ = self.0.send(true);
+                self.0.send_replace(true);
             }
             async fn wait(&self) {
                 let mut rx = self.0.subscribe();

@@ -128,7 +128,7 @@ impl SessionJournal {
             self.invalidate_usage_checkpoint();
         }
         self.record.system_prompt = self.effective_system_prompt.clone();
-        self.repair_trailing_orphan_tool_calls(clock);
+        self.repair_trailing_orphan_tool_calls(clock)?;
         self.retired_tool_call_ids.clear();
         self.compacted_skill_receipts.clear();
         self.rebuild_used_tool_call_ids();
@@ -205,42 +205,50 @@ impl SessionJournal {
     /// If a prior run crashed after persisting an `Assistant(ToolCall)` message but before its
     /// `ToolResult` batch was persisted, append synthetic `[TOOL_OUTCOME_UNKNOWN]` results plus a
     /// `<turn_aborted reason="recovered_crash">` marker so history satisfies strict 1:1 pairing.
-    fn repair_trailing_orphan_tool_calls(&mut self, clock: &dyn Clock) {
-        let msgs = &self.record.messages;
-        if msgs.is_empty() {
-            return;
-        }
-        let mut tail_start = msgs.len();
-        let mut answered: HashSet<String> = HashSet::new();
-        while tail_start > 0 {
-            if let Message::ToolResult(tr) = &msgs[tail_start - 1] {
-                answered.insert(tr.tool_call_id.clone());
-                tail_start -= 1;
-            } else {
-                break;
+    fn repair_trailing_orphan_tool_calls(&mut self, clock: &dyn Clock) -> EngineResult<()> {
+        let mut tail = self.record.messages.iter().rev();
+        let mut answered = HashSet::new();
+        let preceding = loop {
+            match tail.next() {
+                Some(Message::ToolResult(tr)) => {
+                    if !answered.insert(tr.tool_call_id.as_str()) {
+                        return Err(EngineError::protocol(
+                            "duplicate tool result in session tail",
+                        ));
+                    }
+                }
+                other => break other,
+            }
+        };
+        // Only missing results are repairable by appending. Validate the entire
+        // batch before staging anything; never rewrite already committed results.
+        let mut calls = HashSet::new();
+        let mut missing = Vec::new();
+        if let Some(Message::Assistant(asst)) = preceding {
+            for block in &asst.content {
+                if let ContentBlock::ToolCall {
+                    id,
+                    name,
+                    incomplete: false,
+                    ..
+                } = block
+                {
+                    if !calls.insert(id.as_str()) {
+                        return Err(EngineError::protocol("duplicate tool call in session tail"));
+                    }
+                    if !answered.remove(id.as_str()) {
+                        missing.push((id.clone(), name.clone()));
+                    }
+                }
             }
         }
-        if tail_start == 0 {
-            return;
+        if !answered.is_empty() {
+            return Err(EngineError::protocol(
+                "unmatched tool result in session tail",
+            ));
         }
-        let missing: Vec<(String, String)> = match &msgs[tail_start - 1] {
-            Message::Assistant(asst) => asst
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolCall {
-                        id,
-                        name,
-                        incomplete: false,
-                        ..
-                    } if !answered.contains(id) => Some((id.clone(), name.clone())),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
         if missing.is_empty() {
-            return;
+            return Ok(());
         }
         for (id, name) in missing {
             self.record
@@ -259,6 +267,7 @@ impl SessionJournal {
             "<turn_aborted reason=\"recovered_crash\">Previous turn ended unexpectedly before all tool results were persisted. Any tool marked TOOL_OUTCOME_UNKNOWN may have partially executed; verify current state before continuing.</turn_aborted>",
             clock.now_ms(),
         ));
+        Ok(())
     }
 
     fn invalidate_usage_checkpoint(&mut self) {
@@ -414,7 +423,7 @@ impl SessionJournal {
 
     /// Persist a truncated-tool recovery batch (non-empty assistant prefix + `[TOOL_NOT_STARTED]`
     /// results + `<tool_call_truncated>` marker + drained steers) atomically via a single CAS
-    /// append. On failure, rolls back in-memory messages and preserves drained steers.
+    /// append. On failure, roll back local staging and preserve unconfirmed steers.
     pub(crate) async fn commit_truncated_recovery(
         &mut self,
         mut assistant_msg: AssistantMessage,
@@ -463,12 +472,11 @@ impl SessionJournal {
             appended_steers.push(msg);
         }
 
-        if let Err(err) = self.flush_delta(budget).await {
+        if let Err(err) = self.flush_with_steers(steers, budget).await {
             self.record.messages.truncate(prev_len);
             self.rebuild_used_tool_call_ids();
             self.cached_prefix_fp = None;
             self.last_committed_assistant = prev_last;
-            self.failed_steers.extend(steers);
             return Err(err);
         }
         self.cached_prefix_fp = None;
@@ -486,8 +494,46 @@ impl SessionJournal {
         }
     }
 
-    /// Append drained steers and persist all staged deltas. On persistence failure, rolls back the
-    /// steers pushed in this call and preserves them in `failed_steers`.
+    /// A lost append reply is still a run failure. Only suppress draft restoration when
+    /// the same session's next CAS revision contains this exact batch at its original offset.
+    async fn flush_with_steers(
+        &mut self,
+        steers: Vec<Vec<UserContent>>,
+        budget: &BudgetGuard,
+    ) -> EngineResult<()> {
+        let ctx = match self.call_ctx_for_budget(budget) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                self.failed_steers.extend(steers);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.flush_delta_with_ctx(&ctx).await {
+            let uncertain = err.kind != crate::error::EngineErrorKind::SessionBusy
+                && err.remote.as_ref().is_none_or(|r| r.certainty == "unknown");
+            if !steers.is_empty() && !(uncertain && self.staged_batch_visible().await) {
+                self.failed_steers.extend(steers);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn staged_batch_visible(&self) -> bool {
+        let Some(instance) = self.record.instance else {
+            return false;
+        };
+        let ctx = StoreCallCtx::terminal(&self.lifecycle_cancel);
+        let Ok(Some(saved)) = self.store.load_with_ctx(&self.session_id, &ctx).await else {
+            return false;
+        };
+        saved.instance == Some(instance)
+            && Some(saved.version) == self.persisted_version.checked_add(1)
+            && saved.messages.get(self.persisted_len..)
+                == Some(&self.record.messages[self.persisted_len..])
+    }
+
+    /// Append drained steers and persist all staged deltas. Roll back local staging on error.
     pub(crate) async fn apply_steers(
         &mut self,
         steers: Vec<Vec<UserContent>>,
@@ -506,10 +552,9 @@ impl SessionJournal {
             self.record.messages.push(msg.clone());
             appended.push(msg);
         }
-        if let Err(err) = self.flush_delta(budget).await {
+        if let Err(err) = self.flush_with_steers(steers, budget).await {
             self.record.messages.truncate(prev_len);
             self.cached_prefix_fp = None;
-            self.failed_steers.extend(steers);
             return Err(err);
         }
         self.cached_prefix_fp = None;
@@ -630,11 +675,9 @@ impl SessionJournal {
             .store
             .append_with_ctx(&self.session_id, self.persisted_version, delta, store_ctx)
             .await
-            .map_err(|err| {
-                EngineError::new(
-                    err.kind,
-                    format!("failed to persist session state: {}", err.message),
-                )
+            .map_err(|mut err| {
+                err.message = format!("failed to persist session state: {}", err.message);
+                err
             })?;
         self.persisted_version = new_version;
         self.persisted_len = self.record.messages.len();
@@ -660,6 +703,136 @@ impl SessionJournal {
 mod tests {
     use super::*;
     use crate::session::InMemorySessionStore;
+
+    struct LostReplyStore {
+        inner: InMemorySessionStore,
+        replace_instance: bool,
+    }
+
+    impl SessionStore for LostReplyStore {
+        fn load(&self, id: &str) -> corin::core::BoxFuture<EngineResult<Option<SessionRecord>>> {
+            self.inner.load(id)
+        }
+
+        fn append(
+            &self,
+            id: &str,
+            version: u64,
+            mut delta: SessionAppend,
+        ) -> corin::core::BoxFuture<EngineResult<u64>> {
+            if self.replace_instance {
+                delta.instance = Some(SessionRecord::new_instance());
+            }
+            let write = self.inner.append(id, version, delta);
+            Box::pin(async move {
+                write.await?;
+                Err(EngineError::resource_exhausted("append reply lost"))
+            })
+        }
+
+        fn reset(&self, id: &str) -> corin::core::BoxFuture<EngineResult<()>> {
+            self.inner.reset(id)
+        }
+
+        fn session_count(&self) -> corin::core::BoxFuture<EngineResult<usize>> {
+            self.inner.session_count()
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_append_reply_does_not_return_committed_steers_as_drafts() {
+        check_lost_reply(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn lost_truncated_recovery_reply_does_not_return_committed_steers_as_drafts() {
+        check_lost_reply(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn lost_reply_with_identical_messages_in_another_instance_keeps_drafts() {
+        check_lost_reply(false, true).await;
+    }
+
+    async fn check_lost_reply(truncated: bool, replace_instance: bool) {
+        let store = Arc::new(LostReplyStore {
+            inner: InMemorySessionStore::new(),
+            replace_instance,
+        });
+        let mut journal = SessionJournal::new(
+            "lost".into(),
+            store.clone(),
+            Arc::new(SessionCoordinator::new(Arc::new(|_, _| {
+                Box::pin(async { Ok(()) })
+            }))),
+            CancelToken::new(),
+            Duration::from_secs(5),
+        );
+        let budget = BudgetGuard::new(
+            elfin_ir::TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::budget::SoftBudgetConfig::default(),
+        );
+        let clock = crate::session::SystemClock;
+        journal.load(None, None, &budget, &clock).await.unwrap();
+        journal.stage_user_input(vec![UserContent::text("start")], 1);
+        let steers = vec![
+            vec![UserContent::text("first")],
+            vec![UserContent::text("second")],
+        ];
+        let err = if truncated {
+            let msg = AssistantMessage {
+                content: vec![],
+                api: elfin_ir::Api::OpenAiCompletions,
+                provider: "test".into(),
+                model: "m".into(),
+                usage: Default::default(),
+                stop_reason: elfin_ir::StopReason::Length,
+                error_message: None,
+                response_id: None,
+                timestamp: 2,
+            };
+            journal
+                .commit_truncated_recovery(
+                    msg,
+                    &[],
+                    &["partial".into()],
+                    steers.clone(),
+                    &clock,
+                    &budget,
+                )
+                .await
+                .unwrap_err()
+        } else {
+            journal
+                .apply_steers(steers.clone(), &clock, &budget)
+                .await
+                .unwrap_err()
+        };
+        assert!(err.message.contains("append reply lost"));
+        let saved = store.load("lost").await.unwrap().unwrap();
+        assert_eq!(saved.version, 1);
+        let inputs: Vec<_> = saved
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User {
+                    content,
+                    synthetic: false,
+                    ..
+                } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(&inputs[1..], steers);
+        let drafts = journal.take_failed_steers();
+        if replace_instance {
+            assert_eq!(drafts, steers);
+        } else {
+            assert!(drafts.is_empty(), "already committed: {drafts:?}");
+        }
+    }
 
     #[test]
     fn refresh_prompt_preserves_compaction_checkpoint_while_invalidating_usage_checkpoint() {

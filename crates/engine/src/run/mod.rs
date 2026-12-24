@@ -313,10 +313,13 @@ impl RunExecution {
                     .await;
             }
 
-            let directive =
-                run_one_turn(&self.plan, &mut env, &mut self.guard, &mut self.state).await;
+            let mut directive = run_one_turn(&self.plan, &mut env, &mut self.state).await;
             if let crate::run::settle::TurnDirective::Complete { stop_reason, .. } = &directive {
+                let checkpoint = *stop_reason == elfin_ir::StopReason::Stop;
+                // Queued input takes precedence over Stop hooks. Keep the slot Running
+                // until no hook can request another turn, then atomically drain or close.
                 if self.ctx.get(elfin_ir::HOOKS_SERVICE_KEY).is_some()
+                    && !(checkpoint && self.coordinator.has_pending_steer(&self.plan.session_id))
                     && consecutive_stop_blocks < crate::policy::MAX_STOP_HOOK_BLOCKS
                     && self.state.budget.has_remaining_turn_budget()
                     && self.state.budget.has_remaining_cost_budget()
@@ -363,6 +366,25 @@ impl RunExecution {
                             );
                             continue;
                         }
+                    }
+                }
+                // A cancellation or deadline during the hook must use the loop's abort path.
+                if self.state.budget.is_aborted() {
+                    continue;
+                }
+                if checkpoint && self.state.budget.can_continue_turn() {
+                    if let Some(steers) = self
+                        .coordinator
+                        .try_begin_closing_or_drain_steers(&mut self.guard)
+                    {
+                        directive = turn_context::apply_drained_steers(
+                            self.state.budget.turns(),
+                            false,
+                            steers,
+                            self.clock.as_ref(),
+                            &mut self.state,
+                        )
+                        .await;
                     }
                 }
             }

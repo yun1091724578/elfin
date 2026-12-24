@@ -2,8 +2,8 @@ use corin::core::run_blocking_io;
 use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    AgentEvent, AgentEventEnvelope, AssistantMessageEvent, ContentBlock, EnginePlugin, RunRequest,
-    RunResult, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
+    AgentEvent, AssistantMessageEvent, ContentBlock, EnginePlugin, RunRequest, RunResult,
+    SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
 use elfin_ir::ToolResultDetails;
 use elfin_provider::ProviderPlugin;
@@ -523,31 +523,12 @@ async fn run_single_swe_task_inner(
                 .run_stream_with(req, CallOptions::new())
             {
                 Ok(mut stream) => {
-                    let mut terminal: Option<RunResult> = None;
-                    let mut stream_error = None;
-                    while let Some(value) = match stream.next().await {
-                        Ok(value) => value,
-                        Err(err) => {
-                            stream_error = Some(format!("engine.run_stream: {err}"));
-                            None
-                        }
-                    } {
-                        let env = match serde_json::from_value::<AgentEventEnvelope>(value) {
+                    use elfin_host::engine_stream::next_engine_event;
+                    loop {
+                        let env = match next_engine_event(&mut stream, || {}).await {
                             Ok(env) => env,
-                            Err(err) => {
-                                stream_error = Some(format!("decode engine agent event: {err}"));
-                                break;
-                            }
+                            Err(err) => break Err(format!("engine.run_stream: {}", err.error)),
                         };
-                        if let Some(result) = env.terminal_result() {
-                            if terminal.replace(result.clone()).is_some() {
-                                stream_error = Some(
-                                    "engine run stream emitted multiple terminal results"
-                                        .to_string(),
-                                );
-                                break;
-                            }
-                        }
                         let skip_trace_delta = matches!(
                             &env.event,
                             AgentEvent::ModelEvent {
@@ -565,6 +546,9 @@ async fn run_single_swe_task_inner(
                                 let _ = serde_json::to_writer(&mut *trace, &env);
                                 trace.push(b'\n');
                             }
+                        }
+                        if let Some(result) = env.terminal_result() {
+                            break Ok(result.clone());
                         }
                         match env.event {
                             AgentEvent::TurnStarted { .. } => {
@@ -773,13 +757,6 @@ async fn run_single_swe_task_inner(
                             }
                             _ => {}
                         }
-                    }
-                    if let Some(err) = stream_error {
-                        Err(err)
-                    } else {
-                        terminal.ok_or_else(|| {
-                            "engine run stream closed without a terminal result".to_string()
-                        })
                     }
                 }
                 Err(err) => Err(format!("engine.run_stream: {err}")),

@@ -25,6 +25,57 @@ use common::*;
 // ============================================================================
 
 #[tokio::test]
+async fn missing_resume_does_not_evict_idle_history() {
+    check_missing_resume_at_capacity("lru_idle").await;
+}
+
+#[tokio::test]
+async fn missing_resume_is_not_a_new_session_under_reject_policy() {
+    check_missing_resume_at_capacity("reject").await;
+}
+
+async fn check_missing_resume_at_capacity(policy: &str) {
+    let app = App::new();
+    let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+        "saved", "stop", 10, 5,
+    )]));
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay.clone())),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new(),
+        json!({ "max_sessions": 1, "session_eviction": policy }),
+    )
+    .await;
+    let first = engine
+        .run(RunRequest::user_text("kept", "hi"), None)
+        .await
+        .unwrap();
+    assert_eq!(first.status, RunStatus::Completed);
+    let before = engine.get_session("kept").await.unwrap();
+    assert_eq!(before.messages.len(), 2);
+
+    let result = engine.run(RunRequest::resume("missing"), None).await;
+    let after = engine.get_session("kept").await.unwrap();
+    let missing = engine.get_session("missing").await.unwrap();
+    app.close().await;
+
+    assert_eq!(
+        after.messages, before.messages,
+        "invalid resume evicted history"
+    );
+    let failed = result.expect("resume must produce a failed run, not a capacity error");
+    assert_eq!(failed.status, RunStatus::Failed);
+    assert_eq!(failed.error.unwrap().kind, EngineErrorKind::BadRequest);
+    assert!(missing.can_accept_run() && missing.messages.is_empty());
+    assert_eq!(replay.captured_requests().len(), 1);
+}
+
+#[tokio::test]
 async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
     // Part 1: Verify O(delta) incremental `SessionStore::append` calls with monotonic CAS versions
     //         AND deferred Turn-1 commit (Turn-1 failure issues ZERO appends and ZERO resets).

@@ -185,7 +185,19 @@ pub(crate) async fn invoke_tools_service(
         Some(&tool_ctx.annotations),
     );
     let stream_fut = async {
-        while let Some(item) = stream.next().await? {
+        loop {
+            // Only bound the post-Final handshake, never the tool's execution time.
+            let next = if final_output.is_some() {
+                tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .map_err(|_| stream_protocol_error("stream did not close after final output"))?
+            } else {
+                stream.next().await
+            };
+            let Some(item) = next? else { break };
+            if final_output.is_some() {
+                return Err(stream_protocol_error("frame after final output"));
+            }
             match decode_tool_stream_item(item) {
                 Some(DecodedToolItem::Delta { stream, delta }) => {
                     if let Some(tx) = delta_tx.as_ref() {
@@ -204,11 +216,7 @@ pub(crate) async fn invoke_tools_service(
                     }
                 }
                 Some(DecodedToolItem::Final(output)) => final_output = Some(output),
-                None => {
-                    return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
-                        "tools@1::execute returned invalid stream item",
-                    )));
-                }
+                None => return Err(stream_protocol_error("invalid stream item")),
             }
         }
         if let Some(tx) = delta_tx.as_ref() {
@@ -238,11 +246,24 @@ pub(crate) async fn invoke_tools_service(
             true,
             true,
         ))),
-        Ok(None) => Ok(ToolExecutionOutput::err_text(
-            "tools@1::execute stream ended without a final output",
-        )),
+        Ok(None) => map_tools_rpc_error(
+            call,
+            stream_protocol_error("stream ended without a final output"),
+            tool_cancel,
+            clock,
+        ),
         Err(err) => map_tools_rpc_error(call, err, tool_cancel, clock),
     }
+}
+
+fn stream_protocol_error(reason: &str) -> corin::core::Error {
+    Box::new(
+        corin::core::ErrorPayload::new(format!("tools@1::execute_stream: {reason}"))
+            .with_code("tools.protocol")
+            .with_category("protocol")
+            .with_certainty("unknown")
+            .with_retry("unknown"),
+    )
 }
 
 fn map_tools_rpc_error(
@@ -269,7 +290,9 @@ fn map_tools_rpc_error(
                 true,
                 is_cancel,
             )));
-        } else if is_infra_cat && payload.certainty == "not_executed" {
+        } else if payload.certainty == "not_executed" {
+            // A pre-dispatch rejection (including permission gates) is conclusive
+            // even when cancellation races with delivery of the error.
             let msg = format!("tool `{}` did not execute ({err})", call.name);
             return Err(Box::new((
                 make_not_started_result(call, &msg, clock),
@@ -336,11 +359,9 @@ pub(super) enum DecodedToolItem {
     Final(ToolExecutionOutput),
 }
 
-pub(super) fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
-    if matches!(
-        item.get("kind").and_then(Value::as_str),
-        Some("delta" | "final")
-    ) {
+pub(super) fn decode_tool_stream_item(item: Value) -> Option<DecodedToolItem> {
+    // Only untagged legacy outputs may bypass the frame decoder.
+    if item.get("kind").is_some() {
         match serde_json::from_value::<ToolStreamFrame>(item).ok()? {
             ToolStreamFrame::Delta { stream, delta } => {
                 Some(DecodedToolItem::Delta { stream, delta })
@@ -351,5 +372,186 @@ pub(super) fn decode_tool_stream_item(item: serde_json::Value) -> Option<Decoded
         serde_json::from_value::<ToolExecutionOutput>(item)
             .ok()
             .map(DecodedToolItem::Final)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SystemClock;
+    use corin::core::ErrorPayload;
+
+    use corin::core::{App, CallContext, StreamSink};
+    use elfin_contracts::{ToolsContract, ToolsContractService};
+    use elfin_ir::ToolSpec;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Frames {
+        items: Vec<Value>,
+        stall_after_final: bool,
+    }
+
+    #[corin::service_impl]
+    impl ToolsContract for Frames {
+        async fn release_session(
+            &self,
+            _ctx: CallContext,
+            _id: String,
+        ) -> Result<(), ErrorPayload> {
+            unreachable!()
+        }
+        async fn list(&self, _ctx: CallContext) -> Result<Vec<ToolSpec>, ErrorPayload> {
+            unreachable!()
+        }
+        async fn execute(
+            &self,
+            _ctx: CallContext,
+            _req: ToolExecutionRequest,
+        ) -> Result<ToolExecutionOutput, ErrorPayload> {
+            unreachable!()
+        }
+        async fn execute_stream(
+            &self,
+            _ctx: CallContext,
+            _req: ToolExecutionRequest,
+            sink: StreamSink,
+        ) -> Result<(), ErrorPayload> {
+            for frame in &self.items {
+                let _ = sink.send(frame.clone()).await;
+            }
+            if self.stall_after_final {
+                _ctx.cancel().cancelled().await;
+            }
+            sink.close();
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_stream_requires_one_terminal_output() {
+        let output = ToolExecutionOutput::ok_text("done");
+        let bare = json!(output);
+        let end = json!({"kind":"final", "output": output});
+        let delta = json!({"kind":"delta", "stream":"stdout", "delta":"x"});
+        let mut bad = Vec::new();
+        for (name, frames, valid) in [
+            ("legacy", vec![bare.clone()], true),
+            ("normal", vec![delta.clone(), end.clone()], true),
+            ("stalled", vec![end.clone()], false),
+            ("missing", vec![delta.clone()], false),
+            ("duplicate", vec![end.clone(), end.clone()], false),
+            ("late delta", vec![end, delta], false),
+            ("invalid", vec![json!({"kind":"final"})], false),
+            (
+                "unknown tag",
+                vec![json!({"kind":"other", "content":bare["content"], "is_error":false})],
+                false,
+            ),
+        ] {
+            let app = App::new();
+            ToolsContractService::provide(
+                &app.root,
+                Arc::new(Frames {
+                    items: frames,
+                    stall_after_final: name == "stalled",
+                }),
+            )
+            .unwrap();
+            let call = PendingCall {
+                index: 0,
+                id: "c".into(),
+                name: "demo".into(),
+                arguments: json!({}),
+                parse_error: None,
+            };
+            let tool_ctx = ToolCallContext {
+                session_id: "s".into(),
+                run_id: "r".into(),
+                turn: 1,
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                arguments: json!({}),
+                read_only: false,
+                parallel_safe: false,
+                annotations: Default::default(),
+                consecutive_identical_calls: 0,
+                suggested_rules: vec![],
+                current_mode: None,
+                risk_reason: None,
+                switchable_modes: vec![],
+                sandbox_escalation: None,
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                invoke_tools_service(ToolRpcInvokeParams {
+                    ctx: &app.root,
+                    scope: &Arc::default(),
+                    call: &call,
+                    tool_ctx: &tool_ctx,
+                    deadline: None,
+                    tool_cancel: &CancelToken::new(),
+                    clock: &SystemClock,
+                    delta_tx: None,
+                }),
+            )
+            .await;
+            app.close().await;
+            let result = result.unwrap_or_else(|_| panic!("{name}: tool stream failed to settle"));
+            if valid {
+                assert_eq!(result.unwrap(), output, "{name}");
+            } else {
+                let unknown = result.is_err_and(|err| {
+                    let (msg, dispatched, cancelled) = *err;
+                    dispatched && !cancelled && msg.is_error && matches!(msg.content.first(),
+                        Some(UserContent::Text {text}) if text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX))
+                });
+                if !unknown {
+                    bad.push(name);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "streams not marked unknown: {bad:?}");
+    }
+
+    fn check_permission_rejection(cancelled: bool) {
+        let call = PendingCall {
+            index: 0,
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({}),
+            parse_error: None,
+        };
+        let cancel = CancelToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let denial = ErrorPayload::new("access denied")
+            .with_code("access.unavailable")
+            .with_category("permission")
+            .with_certainty("not_executed")
+            .with_retry("never");
+        let (result, dispatched, was_cancelled) =
+            *map_tools_rpc_error(&call, Box::new(denial), &cancel, &SystemClock)
+                .expect_err("rejected RPC must not become a dispatched tool output");
+        assert!(
+            !dispatched,
+            "rejection was counted as dispatched: {result:?}"
+        );
+        assert_eq!(was_cancelled, cancelled);
+        assert!(
+            matches!(result.content.first(), Some(UserContent::Text { text })
+            if text.starts_with(TOOL_NOT_STARTED_PREFIX))
+        );
+    }
+
+    #[test]
+    fn permission_rejection_is_not_dispatched() {
+        check_permission_rejection(false);
+    }
+
+    #[test]
+    fn cancellation_does_not_override_confirmed_permission_rejection() {
+        check_permission_rejection(true);
     }
 }

@@ -5,6 +5,7 @@
 //! sandbox, RBAC, approval, permission, tools, context, and session runtime stack across
 //! `elfin-cli` and `elfin-eval`.
 
+pub mod engine_stream;
 pub mod jsonl_writer;
 pub mod lifecycle;
 pub mod rbac;

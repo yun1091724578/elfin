@@ -19,8 +19,7 @@ struct ActiveRunState {
     steer_queue: VecDeque<Vec<UserContent>>,
     steer_notify: Arc<tokio::sync::Notify>,
     max_steer_queue: usize,
-    /// True while this run's session has not yet been created in `SessionStore`, allowing
-    /// O(1) capacity admission without looping `store.contains()` under a synchronous mutex.
+    /// Reserves an ephemeral session until its first commit. Resume-only runs never reserve.
     unpersisted: bool,
 }
 
@@ -38,6 +37,7 @@ enum SessionSlot {
 /// `session_id` can never become permanently stuck as busy.
 pub(crate) struct AcquireRunParams<'a> {
     pub session_id: &'a str,
+    pub may_create: bool,
     pub run_cancel: CancelToken,
     pub max_steer_queue: usize,
     pub store: &'a dyn SessionStore,
@@ -168,6 +168,7 @@ impl SessionCoordinator {
     ) -> EngineResult<SessionRunGuard> {
         let AcquireRunParams {
             session_id,
+            may_create,
             run_cancel,
             max_steer_queue,
             store,
@@ -232,8 +233,10 @@ impl SessionCoordinator {
                 }
             }
 
-            let exists_in_store = store.contains_with_ctx(session_id, store_ctx).await?;
-            if !exists_in_store {
+            // Resume-only still needs a run slot, but a missing journal must fail in
+            // the normal run stream without consuming capacity or retiring a victim.
+            let unpersisted = may_create && !store.contains_with_ctx(session_id, store_ctx).await?;
+            if unpersisted {
                 if let Some(victim) = self
                     .reserve_victim(store, max_sessions, eviction, &[session_id], store_ctx)
                     .await?
@@ -251,7 +254,7 @@ impl SessionCoordinator {
                     steer_queue: VecDeque::new(),
                     steer_notify: Arc::new(tokio::sync::Notify::new()),
                     max_steer_queue: max_steer_queue.max(1),
-                    unpersisted: !exists_in_store,
+                    unpersisted,
                 }),
             );
             return Ok(SessionRunGuard {
@@ -503,13 +506,16 @@ impl SessionCoordinator {
         store_ctx: &StoreCallCtx,
     ) -> EngineResult<Option<SessionRunGuard>> {
         let count_total_sessions = || async {
-            // Snapshot active IDs first, then union with persisted store IDs while holding
-            // `admission_gate`. Any session transitioning from unpersisted -> persisted in
-            // between appears in both sets and is counted exactly once (no under- or double-count).
+            // Only pending creations reserve capacity beyond the store's IDs. Snapshot
+            // them first so a concurrent first commit is counted exactly once by the union.
             let mut ids: HashSet<String> = self
                 .lock_active()
                 .iter()
-                .filter(|(_, slot)| !matches!(slot, SessionSlot::Resetting))
+                .filter(|(_, slot)| match slot {
+                    SessionSlot::Running(state) => state.unpersisted,
+                    SessionSlot::ForkTarget => true,
+                    SessionSlot::Closing | SessionSlot::Resetting => false,
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in store.list_sessions_with_ctx(store_ctx).await? {
@@ -665,6 +671,7 @@ mod tests {
         let mut guard = coord
             .try_acquire_run(AcquireRunParams {
                 session_id: "s1",
+                may_create: true,
                 run_cancel: CancelToken::new(),
                 max_steer_queue: 4,
                 store: &store,
@@ -690,6 +697,35 @@ mod tests {
         let after = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
         assert_eq!(after.slot_state, SessionSlotState::Idle);
         assert!(after.can_accept_run());
+    }
+
+    #[tokio::test]
+    async fn closing_without_a_commit_does_not_evict_idle_history() {
+        let coord = Arc::new(SessionCoordinator::new(Arc::new(|_, _| {
+            Box::pin(async { Ok(()) })
+        })));
+        let store = InMemorySessionStore::new();
+        let ctx = StoreCallCtx::default();
+        store.append("kept", 0, Default::default()).await.unwrap();
+        let admit = |session_id| {
+            coord.try_acquire_run(AcquireRunParams {
+                session_id,
+                may_create: true,
+                run_cancel: CancelToken::new(),
+                max_steer_queue: 1,
+                store: &store,
+                max_sessions: 2,
+                max_concurrent_runs: 2,
+                eviction: EvictionPolicy::LruIdle,
+                store_ctx: &ctx,
+            })
+        };
+        let mut failed = admit("failed").await.unwrap();
+        // The terminal observer still owns this slot, but no history was committed.
+        coord.begin_closing_and_take_unconsumed(&mut failed);
+        let _next = admit("new").await.unwrap();
+        assert!(store.contains("kept").await.unwrap());
+        assert_eq!(coord.slot_state("failed"), SessionSlotState::Settling);
     }
 
     #[tokio::test]
@@ -756,6 +792,7 @@ mod tests {
         let admit = |session_id| {
             coord.try_acquire_run(AcquireRunParams {
                 session_id,
+                may_create: true,
                 run_cancel: CancelToken::new(),
                 max_steer_queue: 1,
                 store: &store,
@@ -795,6 +832,7 @@ mod tests {
         let admit = || {
             coord.try_acquire_run(AcquireRunParams {
                 session_id: "new",
+                may_create: true,
                 run_cancel: CancelToken::new(),
                 max_steer_queue: 1,
                 store: &store,

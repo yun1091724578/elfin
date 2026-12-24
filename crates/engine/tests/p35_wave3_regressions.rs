@@ -20,6 +20,113 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[tokio::test(start_paused = true)]
+async fn latch_open_before_subscribe_is_visible_to_future_waiters() {
+    let latch = Latch::new();
+    latch.open();
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(1), latch.wait())
+            .await
+            .expect("open must survive an interval without waiters");
+    }
+}
+
+#[tokio::test]
+async fn final_tool_turn_returns_steers_at_turn_limit() {
+    check_final_tool_steers(
+        TurnBudget {
+            max_turns: Some(1),
+            ..Default::default()
+        },
+        elfin_engine::BudgetExceededReason::MaxTurns,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn final_tool_turn_returns_steers_at_cost_limit() {
+    check_final_tool_steers(
+        TurnBudget {
+            max_cost_usd: Some(0.000001),
+            ..Default::default()
+        },
+        elfin_engine::BudgetExceededReason::MaxCostUsd,
+    )
+    .await;
+}
+
+async fn check_final_tool_steers(budget: TurnBudget, reason: elfin_engine::BudgetExceededReason) {
+    use common::{
+        mount_allow_all_engine, openai_tool_calls_tape, tool_def, MockToolsPlugin, MockToolsService,
+    };
+    use elfin_engine::{ToolExecutionOutput, ToolSpec};
+    use tokio::sync::Notify;
+
+    let app = App::new();
+    let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+        &[("c1", "step", "{}")],
+        "tool_calls",
+        10,
+        5,
+    )]));
+    let mut cfg = provider_cfg_oai();
+    cfg["models"]["m"]["cost"] =
+        json!({"input":1.0,"output":1.0,"cache_read":0.0,"cache_write":0.0});
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay.clone())),
+        cfg,
+    )
+    .await
+    .unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered = started.clone();
+    let released = release.clone();
+    let svc = Arc::new(MockToolsService {
+        specs: vec![ToolSpec::serial(tool_def("step"))],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(move |_| {
+            let released = released.clone();
+            entered.notify_one();
+            Box::pin(async move {
+                released.notified().await;
+                Ok(ToolExecutionOutput::ok_text("done"))
+            })
+        }),
+    });
+    app.plugin(Arc::new(MockToolsPlugin { svc }), serde_json::Value::Null)
+        .await
+        .unwrap();
+    let engine = mount_allow_all_engine(&app).await;
+    let mut req = RunRequest::user_text("last-tool", "start");
+    req.budget = Some(budget);
+    let mut stream = engine.run_stream(req, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for text in ["first", "second"] {
+        let steer = SteerRequest::user_text("last-tool", text);
+        expected.push(steer.content.clone());
+        assert!(engine.steer(steer).unwrap().accepted);
+    }
+    release.notify_one();
+    let mut applied = false;
+    while let Some(ev) = stream.next().await {
+        applied |= matches!(ev.event, AgentEvent::SteerApplied { .. });
+    }
+    let result = stream.result().await.unwrap();
+    let snapshot = engine.get_session("last-tool").await.unwrap();
+    app.close().await;
+    assert_eq!(result.status, RunStatus::BudgetExceeded);
+    assert_eq!(result.budget_reason, Some(reason));
+    assert_eq!(result.unconsumed_steers, expected);
+    assert!(!applied);
+    assert_eq!(replay.captured_requests().len(), 1);
+    common::assert_authoritative_history_invariants(&snapshot.messages);
+    assert!(matches!(snapshot.messages.last(), Some(Message::ToolResult(r)) if !r.is_error));
+}
+
 // ============================================================================
 // 1. Pre-stream steer MUST NOT call record_turn_completed() when 0 LLM calls occurred
 // ============================================================================

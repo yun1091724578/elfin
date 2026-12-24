@@ -23,7 +23,7 @@ use crate::run::turn_context::{
     record_partial_turn_usage, record_turn_usage, retry_context_after_overflow,
     settle_steered_turn, ContextStep, TurnContextEnv,
 };
-use crate::session::{Clock, SessionCoordinator, SessionRunGuard};
+use crate::session::{Clock, SessionCoordinator};
 use corin::core::{CallOptions, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
@@ -32,10 +32,8 @@ use elfin_ir::{
     ProviderErrorKind, StopReason, WireStreamOptions,
 };
 
-/// Bounded grace window to observe the trailing transport-level `Err` frame after a provider
-/// already emitted a terminal `AssistantMessageEvent::Error`. Prevents a broken/stalled provider
-/// from hanging the run indefinitely when neither caller cancel nor wall deadline is configured.
-const ERROR_TRANSPORT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Bound the wait for normal close after Done or transport failure after Error.
+const TRANSPORT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Maximum consecutive recoveries when a reasoning model hits `StopReason::Length` during internal
 /// `Thinking` before emitting any visible `Text` or `ToolCall`.
@@ -294,7 +292,40 @@ pub(crate) async fn call_provider_turn(
                 ProviderStreamOutcome::ProviderError(failure) if failure.from_error_event => {
                     pending_error = Some(failure);
                     error_settle_deadline =
-                        Some(tokio::time::Instant::now() + ERROR_TRANSPORT_SETTLE_TIMEOUT);
+                        Some(tokio::time::Instant::now() + TRANSPORT_SETTLE_TIMEOUT);
+                }
+                ProviderStreamOutcome::Done(message) => {
+                    // Usage is already recorded. Do not commit the assistant or dispatch
+                    // its tools until the transport confirms this was the last event.
+                    let withdrawn_chars = acc.streamed_text_chars();
+                    let reason = tokio::select! {
+                        biased;
+                        _ = state.budget.cancelled() => {
+                            return ProviderStreamOutcome::Cancelled {
+                                partial: acc.snapshot(StopReason::Aborted, clock),
+                                withdrawn_chars,
+                            };
+                        }
+                        _ = state.budget.wait_wall_deadline() => {
+                            return ProviderStreamOutcome::WallTimeExceeded { withdrawn_chars };
+                        }
+                        tail = tokio::time::timeout(TRANSPORT_SETTLE_TIMEOUT, provider_stream.next()) => match tail {
+                            Ok(Ok(None)) => return ProviderStreamOutcome::Done(message),
+                            Ok(Ok(Some(_))) => "emitted another event after Done",
+                            Ok(Err(_)) => "failed after Done",
+                            Err(_) => "did not close after Done",
+                        },
+                    };
+                    return ProviderStreamOutcome::ProviderError(ProviderFailure {
+                        kind: ProviderErrorKind::Protocol,
+                        message: format!("provider@1 stream {reason}"),
+                        status: None,
+                        provider_code: None,
+                        retry_after_ms: None,
+                        partial: acc.snapshot(StopReason::Error, clock),
+                        withdrawn_chars,
+                        from_error_event: false,
+                    });
                 }
                 other => {
                     drop(provider_stream);
@@ -445,7 +476,6 @@ async fn handle_provider_stream_item(
 pub(crate) async fn run_one_turn(
     plan: &FrozenRunPlan,
     env: &mut ToolPhaseContext<'_>,
-    guard: &mut SessionRunGuard,
     state: &mut RunState,
 ) -> TurnDirective {
     let turn = state.budget.turns() + 1;
@@ -922,7 +952,7 @@ pub(crate) async fn run_one_turn(
                     .budget
                     .record_turn_duration_ms(turn_started.elapsed().as_millis() as u64);
                 state.budget.record_turn_completed();
-                return complete_turn(env, guard, turn, assistant_msg, state).await;
+                return complete_turn(env, turn, assistant_msg, state).await;
             }
         }
     }
@@ -932,7 +962,6 @@ pub(crate) async fn run_one_turn(
 /// truncated-tool recovery to [`crate::run::tool_phase`].
 async fn complete_turn(
     env: &ToolPhaseContext<'_>,
-    guard: &mut SessionRunGuard,
     turn: u32,
     mut msg: AssistantMessage,
     state: &mut RunState,
@@ -964,7 +993,7 @@ async fn complete_turn(
                 }
             }
         }
-        RouteAction::CompleteDirect => {
+        RouteAction::CompleteDirect | RouteAction::CompleteWithSteerCheckpoint => {
             state.consecutive_thinking_truncations = 0;
             match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
                 Ok(()) => TurnDirective::Complete {
@@ -976,51 +1005,6 @@ async fn complete_turn(
                         .settle_journal_error(error, Some(msg), env.clock.as_ref())
                         .await
                 }
-            }
-        }
-        RouteAction::CompleteWithSteerCheckpoint => {
-            state.consecutive_thinking_truncations = 0;
-            if let Err(error) =
-                persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await
-            {
-                return state
-                    .settle_journal_error(error, Some(msg), env.clock.as_ref())
-                    .await;
-            }
-            if state.budget.can_continue_turn() {
-                if let Some(steers) = env.coordinator.try_begin_closing_or_drain_steers(guard) {
-                    return match state
-                        .journal
-                        .apply_steers(steers, env.clock.as_ref(), &state.budget)
-                        .await
-                    {
-                        Ok(appended) => {
-                            if !appended.is_empty() {
-                                state.book_boundary_compaction_if_needed();
-                                state
-                                    .sink
-                                    .emit(
-                                        AgentEvent::SteerApplied {
-                                            turn,
-                                            messages: appended,
-                                        },
-                                        &state.budget,
-                                    )
-                                    .await;
-                            }
-                            TurnDirective::Continue
-                        }
-                        Err(error) => {
-                            state
-                                .settle_journal_error(error, None, env.clock.as_ref())
-                                .await
-                        }
-                    };
-                }
-            }
-            TurnDirective::Complete {
-                stop_reason: StopReason::Stop,
-                final_message: msg,
             }
         }
         RouteAction::RecoverTruncatedThinking => {

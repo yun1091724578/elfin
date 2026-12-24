@@ -10,7 +10,7 @@ use elfin_contracts::{
     EngineContractClient, HookContractClient, PermissionContractClient, ProviderContractClient,
     SkillsContractClient, WebContractClient,
 };
-use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
+use elfin_engine::{EngineErrorKind, RunRequest, RunResult, RunStatus};
 use elfin_ir::{
     ClearSessionRulesRequest, ContentBlock, Message, PermissionAuditStatus, PermissionRuleSummary,
     SessionRequest, SteerRequest, StopReason, UserContent,
@@ -80,13 +80,17 @@ async fn consume_engine_stream(
     mut steer_feedback_rx: Option<
         tokio::sync::mpsc::UnboundedReceiver<crate::render::LiveSteerFeedback>,
     >,
-) -> Result<RunResult, String> {
-    let mut terminal = None;
+) -> Result<RunResult, elfin_host::engine_stream::EngineStreamFailure> {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         // Keep one Corin receive in flight across repaints. No independent worker or poll loop.
-        let next = stream.next();
+        let next = elfin_host::engine_stream::next_engine_event(stream, || {
+            // Yield stdin before waiting for transport close or rendering completion.
+            if let Some(stop) = watch_stop {
+                stop.store(true, Ordering::Release);
+            }
+        });
         tokio::pin!(next);
         let received = loop {
             tokio::select! {
@@ -98,27 +102,12 @@ async fn consume_engine_stream(
                 value = &mut next => break value,
             }
         };
-        let value = match received {
-            Ok(Some(value)) => value,
-            Ok(None) => break,
-            Err(err) => return Err(engine_error_message(&err)),
-        };
-        let envelope = serde_json::from_value::<AgentEventEnvelope>(value)
-            .map_err(|err| format!("Protocol: failed to decode engine agent event: {err}"))?;
-        if let Some(result) = envelope.terminal_result() {
-            if terminal.is_some() {
-                return Err("Protocol: engine run stream emitted multiple terminal results".into());
-            }
-            // The user can type as soon as completion is visible. Yield stdin
-            // before rendering that final event, even if stream close is delayed.
-            if let Some(stop) = watch_stop {
-                stop.store(true, Ordering::Release);
-            }
-            terminal = Some(result.clone());
-        }
+        let envelope = received?;
         renderer.on_event(&envelope);
+        if let Some(result) = envelope.terminal_result() {
+            return Ok(result.clone());
+        }
     }
-    terminal.ok_or_else(|| "Protocol: engine run stream closed without a terminal result".into())
 }
 
 #[derive(Debug, Clone)]
@@ -612,10 +601,11 @@ impl CliService {
                     error: last_error,
                 }
             }
-            Err(msg) => {
+            Err(failure) => {
+                let msg = engine_error_message(&failure.error);
                 renderer.render_error(&msg);
                 CliRunSummary {
-                    unconsumed_steers: Vec::new(),
+                    unconsumed_steers: failure.unconsumed_steers,
                     status: None,
                     exit_code: 1,
                     assistant_text,
@@ -819,6 +809,118 @@ impl CliService {
 mod tests {
     use super::*;
     use elfin_ir::{Api, AssistantMessage, ToolResultMessage, Usage};
+
+    #[derive(Default)]
+    struct Output(SyncMutex<String>);
+    impl TerminalIo for Output {
+        fn is_tty(&self) -> bool {
+            false
+        }
+        fn write_out(&self, text: &str) {
+            self.0.lock().push_str(text);
+        }
+        fn write_err(&self, _: &str) {}
+        fn flush(&self) {}
+        fn read_line(&self, _: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_stream_only_publishes_a_confirmed_terminal() {
+        use corin::core::{ErrorPayload, StreamSink};
+        use elfin_ir::{AgentEvent, AgentEventEnvelope};
+        let mut bad = Vec::new();
+        for case in [
+            "completed",
+            "cancelled",
+            "missing",
+            "duplicate",
+            "late event",
+            "transport failure",
+            "cancelled failure",
+            "stalled",
+        ] {
+            let (sink, mut stream) = StreamSink::new(4);
+            let mut result: RunResult = serde_json::from_value(serde_json::json!({
+                "session_id":"s", "run_id":"r", "status":"completed", "turns":2,
+                "tool_calls":0, "usage":{"input":10}, "event_seq_end":1
+            }))
+            .unwrap();
+            let event = if case.starts_with("cancelled") {
+                result.status = RunStatus::Cancelled;
+                result
+                    .unconsumed_steers
+                    .push(vec![UserContent::text("draft")]);
+                AgentEvent::RunCancelled {
+                    result,
+                    partial: None,
+                }
+            } else {
+                AgentEvent::RunCompleted { result }
+            };
+            let mut env = AgentEventEnvelope {
+                v: 1,
+                seq: 1,
+                ts_ms: 1,
+                session_id: "s".into(),
+                run_id: "r".into(),
+                event,
+            };
+            if case != "missing" {
+                let _ = sink.send(serde_json::json!(env)).await;
+            }
+            if matches!(case, "duplicate" | "late event") {
+                env.seq += 1;
+                if case == "late event" {
+                    env.event = AgentEvent::TurnStarted { turn: 3 };
+                }
+                let _ = sink.send(serde_json::json!(env)).await;
+            }
+            if case.ends_with("failure") {
+                sink.fail_after_drain_payload(ErrorPayload::new("lost transport"));
+            } else if case != "stalled" {
+                sink.close();
+            }
+            let io = Arc::new(Output::default());
+            let renderer = Renderer::new(io.clone(), ResolvedUiMode::Json, false, false, false);
+            let mut turn = renderer.start_turn();
+            let stop = AtomicBool::new(false);
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                consume_engine_stream(&mut stream, &mut turn, Some(&stop), None, None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stop.load(Ordering::Acquire), case != "missing");
+            if case == "cancelled failure" {
+                let failure = res.as_ref().unwrap_err();
+                assert_eq!(
+                    failure.unconsumed_steers,
+                    vec![vec![UserContent::text("draft")]]
+                );
+                assert!(failure.error.to_string().contains("lost transport"));
+            }
+            let (_, stats, _) = turn.finish();
+            let lines = io.0.lock().lines().count();
+            if matches!(case, "completed" | "cancelled") {
+                let result = res.unwrap();
+                assert_eq!((lines, stats.input_tokens), (1, 10));
+                if case == "cancelled" {
+                    assert_eq!(
+                        result.unconsumed_steers,
+                        vec![vec![UserContent::text("draft")]]
+                    );
+                }
+            } else if res.is_ok() || lines != 0 || stats.input_tokens != 0 {
+                bad.push((case, res.is_ok(), lines, stats.input_tokens));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "(case, success, emitted lines, input tokens): {bad:?}"
+        );
+    }
 
     fn asst(stop_reason: StopReason, content: Vec<ContentBlock>) -> Message {
         Message::Assistant(AssistantMessage {

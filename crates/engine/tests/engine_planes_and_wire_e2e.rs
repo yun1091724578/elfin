@@ -940,7 +940,19 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
                 let n = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == self.fail_on {
                     return Box::pin(async {
-                        Err(EngineError::protocol("disk full on steer persist"))
+                        let mut err = EngineError::new(
+                            elfin_engine::EngineErrorKind::ResourceExhausted,
+                            "disk full on steer persist",
+                        );
+                        err.remote = Some(Box::new(elfin_engine::EngineRemoteError {
+                            code: "session.io".into(),
+                            category: "business".into(),
+                            certainty: "unknown".into(),
+                            retry: "unknown".into(),
+                            error: err.message.clone(),
+                            detail: json!({"operation": "append"}),
+                        }));
+                        Err(err)
                     });
                 }
                 self.inner.append(session_id, expected_version, delta)
@@ -1024,6 +1036,15 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
             vec![vec![UserContent::text("do not drop me")]],
             "steers drained before a failed persist() must be returned in unconsumed_steers"
         );
+        let err = res.error.unwrap();
+        assert!(err.message.starts_with("failed to persist session state:"));
+        let payload = elfin_engine::to_abi_error_payload(&err);
+        assert_eq!(payload.certainty, "unknown");
+        assert_eq!(payload.code, "session.io");
+        assert_eq!(payload.category, "business");
+        assert_eq!(payload.retry, "unknown");
+        assert_eq!(payload.error, "disk full on steer persist");
+        assert_eq!(payload.detail, json!({"operation": "append"}));
         app.close().await;
     }
 }

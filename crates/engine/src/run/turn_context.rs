@@ -771,6 +771,16 @@ pub(crate) async fn settle_steered_turn(
     state: &mut RunState,
 ) -> TurnDirective {
     let steers = coordinator.drain_steers(session_id);
+    apply_drained_steers(turn, llm_called, steers, clock, state).await
+}
+
+pub(super) async fn apply_drained_steers(
+    turn: u32,
+    llm_called: bool,
+    steers: Vec<Vec<elfin_ir::UserContent>>,
+    clock: &dyn Clock,
+    state: &mut RunState,
+) -> TurnDirective {
     match state
         .journal
         .apply_steers(steers, clock, &state.budget)

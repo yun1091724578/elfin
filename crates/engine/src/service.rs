@@ -286,6 +286,7 @@ impl EngineService {
             .coordinator
             .try_acquire_run(AcquireRunParams {
                 session_id: &req.session_id,
+                may_create: !req.input.is_empty(),
                 run_cancel: run_cancel.clone(),
                 max_steer_queue: cfg.max_steer_queue,
                 store: self.store.as_ref(),

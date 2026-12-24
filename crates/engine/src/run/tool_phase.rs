@@ -297,8 +297,15 @@ pub(crate) async fn run_tool_phase(
                     .await;
                 return TurnDirective::from_abort(abort, None);
             }
-            let steers = env.coordinator.drain_steers(env.cfg.session_id);
-            if state.budget.can_continue_turn() && steers.is_empty() {
+            // The final tool batch still commits, but without another model turn the
+            // queued input belongs to RunResult::unconsumed_steers, not the journal.
+            let can_continue = state.budget.can_continue_turn();
+            let steers = if can_continue {
+                env.coordinator.drain_steers(env.cfg.session_id)
+            } else {
+                Vec::new()
+            };
+            if can_continue && steers.is_empty() {
                 // Single authoritative attachment point for runtime notices: attach directly to
                 // the trailing uncommitted `ToolResult.context_blocks` BEFORE `apply_steers`
                 // flushes to `session@1`, so mid-loop notices NEVER emit wire `role: "user"`

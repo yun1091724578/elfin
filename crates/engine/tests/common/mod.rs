@@ -68,7 +68,7 @@ impl Latch {
     }
 
     pub fn open(&self) {
-        let _ = self.0.send(true);
+        self.0.send_replace(true);
     }
 
     pub async fn wait(&self) {
