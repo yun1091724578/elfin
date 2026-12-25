@@ -165,7 +165,7 @@ pub(crate) fn check_worktree_scope_sync(
 
     let mut paths = BTreeSet::new();
     for line in String::from_utf8_lossy(&status_out.stdout).lines() {
-        if line.len() < 4 {
+        if line.len() < 4 || !line.is_char_boundary(3) {
             continue;
         }
         let raw_path = line[3..].trim();

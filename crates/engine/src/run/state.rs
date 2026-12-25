@@ -67,7 +67,7 @@ pub(crate) struct RunState {
     pub(crate) last_turn_prompt_tokens: Option<usize>,
     pub(crate) cache_telemetry: PromptCacheTelemetry,
     pub(crate) consecutive_thinking_truncations: u32,
-    pub(crate) pending_thinking_truncation_hint: Option<String>,
+    pub(crate) pending_ephemeral_turn_hint: Option<String>,
     pub(crate) cached_skill_restoration: Option<crate::policy::skills::CachedSkillRestoration>,
     /// Active [`elfin_ir::CheckpointOverlay::fingerprint`] attached to `messages[0]` on the most
     /// recent turn, tracked for `UsageCheckpoint` anchoring and KV-cache rewrite telemetry.

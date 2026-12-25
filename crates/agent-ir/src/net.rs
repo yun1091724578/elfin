@@ -6,6 +6,22 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// Returns `true` when the test/CI harness has enabled non-loopback external egress blocking
+/// via `CORIN_TEST_BLOCK_EXTERNAL_EGRESS=1` (`1` / `true` / `yes`, case-insensitive).
+///
+/// Tier-0 Single Source of Truth shared across `elfin-provider`, `elfin-web`, and `elfin-sandbox`
+/// so tests fail closed before performing external DNS lookups or opening non-loopback sockets.
+pub fn env_blocks_external_egress() -> bool {
+    std::env::var("CORIN_TEST_BLOCK_EXTERNAL_EGRESS")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
 /// Returns `true` iff `label` is a valid RFC 1035 / RFC 1123 DNS hostname label:
 /// 1..=63 ASCII alphanumeric or `-` characters, with no leading or trailing `-`.
 pub fn is_valid_hostname_label(label: &str) -> bool {

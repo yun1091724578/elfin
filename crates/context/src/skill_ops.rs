@@ -4,6 +4,7 @@
 //! persisted inside authoritative session history), preserving an acyclic plugin DAG and
 //! byte-identical KV-cache prefix replay.
 
+use crate::config::floor_char_boundary;
 use crate::estimate::user_content_bytes;
 use elfin_ir::{Message, SkillLoadReceipt};
 use std::collections::HashSet;
@@ -96,6 +97,13 @@ pub(crate) fn strip_active_skills_tags(summary: &str) -> String {
     strip_tag_block(summary, "<active-skills>", "</active-skills>")
 }
 
+/// UTF-8 character-boundary safe 12-byte prefix for `SkillLoadReceipt::content_sha256`.
+/// Identical to `&sha[..12]` for valid ASCII hex digests while never panicking on arbitrary
+/// non-ASCII input from untrusted or LLM-rewritten checkpoints.
+pub(crate) fn short_sha_prefix(sha: &str) -> &str {
+    &sha[..floor_char_boundary(sha, 12)]
+}
+
 /// Strip any previously appended `<active-skills>...</active-skills>` block and append the fresh
 /// deterministic MRU ledger so post-compaction checkpoints never drop active skill identities.
 pub(crate) fn append_active_skills_section(summary: &str, active: &[SkillLoadReceipt]) -> String {
@@ -110,7 +118,7 @@ pub(crate) fn append_active_skills_section(summary: &str, active: &[SkillLoadRec
     }
     out.push_str("<active-skills>\n");
     for receipt in active {
-        let short_sha = &receipt.content_sha256[..receipt.content_sha256.len().min(12)];
+        let short_sha = short_sha_prefix(&receipt.content_sha256);
         out.push_str(&format!(
             "- {} (name={}, scope={}, sha256={short_sha})\n",
             receipt.skill_id,

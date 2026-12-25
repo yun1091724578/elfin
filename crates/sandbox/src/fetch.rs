@@ -30,6 +30,12 @@ fn parse(raw: &str) -> io::Result<Url> {
     Ok(url)
 }
 async fn download(url: Url) -> io::Result<Vec<u8>> {
+    if elfin_ir::net::env_blocks_external_egress() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "network egress blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS",
+        ));
+    }
     let domain = url.domain().ok_or_else(|| reject("missing domain"))?;
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, 443))
         .await?

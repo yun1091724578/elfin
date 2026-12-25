@@ -1,4 +1,18 @@
-//! Boundary-safe, case-insensitive XML structural tag escaping for prompt/audit isolation.
+//! Boundary-safe, case-insensitive XML structural tag escaping and UTF-8-safe truncation helpers.
+
+/// Return the greatest byte index `<= max_bytes` that lies on a UTF-8 char boundary in `s`.
+pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Return up to 12 bytes of a SHA-256 hex digest without ever panicking on non-ASCII inputs.
+pub fn short_sha_prefix(sha: &str) -> &str {
+    &sha[..floor_char_boundary(sha, 12)]
+}
 
 struct XmlTagSpec<'a> {
     name: &'a str,

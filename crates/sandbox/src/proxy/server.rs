@@ -950,6 +950,18 @@ async fn handle_http_forward<S>(
             .await;
             return;
         }
+        Err(PinnedHttpError::EgressBlockedInTest) => {
+            shared.stats.forward_denied.fetch_add(1, Ordering::Relaxed);
+            let _ = write_simple_response(
+                stream,
+                403,
+                "Forbidden",
+                "egress_blocked_in_test",
+                "HTTP forward blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS",
+            )
+            .await;
+            return;
+        }
         Err(PinnedHttpError::UpstreamFailed | PinnedHttpError::ForbiddenScheme) => {
             let _ = write_simple_response(
                 stream,
@@ -986,6 +998,12 @@ async fn connect_pinned_addrs(
 ) -> io::Result<TcpStream> {
     let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no pinned addresses");
     for &addr in addrs {
+        if elfin_ir::net::env_blocks_external_egress() && !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("network egress blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS for `{addr}`"),
+            ));
+        }
         let attempt = tokio::select! {
             biased;
             () = cancel.cancelled() => {

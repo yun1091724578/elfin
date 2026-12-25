@@ -6,7 +6,7 @@ use elfin_cli::commands::{parse_slash_command, SlashCommand};
 use elfin_cli::config::{CliArgs, CliParseOutcome, ResolvedUiMode};
 use elfin_cli::settings::{apply_settings_to_args, CliSettings};
 use elfin_cli::tool_display::summarize_tool_metadata;
-use elfin_cli::{bootstrap_app, TerminalIo};
+use elfin_cli::TerminalIo;
 use elfin_ir::{ToolResultDetails, WebSearchResultRef, WEB_SERVICE_KEY};
 use elfin_web::{
     SearchProviderConfig, WebFetchMode, WebPluginConfig, WebSearchConfig, WebSearchMode,
@@ -143,13 +143,16 @@ async fn cli_degrades_with_warning_when_web_credential_missing_and_respects_no_w
         sandbox_mode: elfin_ir::SandboxModeKind::Off,
         api_key: Some("sk-test-dummy".to_string()),
         api_key_explicit: true,
+        no_hooks: true,
+        no_skills: true,
         web_config: Some(bad_web),
         ..Default::default()
     };
 
-    let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
-        .await
-        .expect("CLI startup must degrade gracefully on missing web credential");
+    let app =
+        elfin_cli::bootstrap_app_with_trust(&args, Arc::clone(&io) as Arc<dyn TerminalIo>, None)
+            .await
+            .expect("CLI startup must degrade gracefully on missing web credential");
     assert!(
         app.root.get(WEB_SERVICE_KEY).is_none(),
         "web@1 must not be mounted after preflight failure"
@@ -165,9 +168,10 @@ async fn cli_degrades_with_warning_when_web_credential_missing_and_respects_no_w
     let io2 = Arc::new(CaptureIo::default());
     args.web_config = None;
     args.no_web = true;
-    let app2 = bootstrap_app(&args, Arc::clone(&io2) as Arc<dyn TerminalIo>)
-        .await
-        .expect("--no-web startup");
+    let app2 =
+        elfin_cli::bootstrap_app_with_trust(&args, Arc::clone(&io2) as Arc<dyn TerminalIo>, None)
+            .await
+            .expect("--no-web startup");
     assert!(app2.root.get(WEB_SERVICE_KEY).is_none());
     assert!(!io2.err.lock().contains("[web warning]"));
     app2.close().await;
@@ -175,11 +179,103 @@ async fn cli_degrades_with_warning_when_web_credential_missing_and_respects_no_w
     // 3. Default CLI startup with tools mounts web@1 cleanly
     let io3 = Arc::new(CaptureIo::default());
     args.no_web = false;
-    let app3 = bootstrap_app(&args, Arc::clone(&io3) as Arc<dyn TerminalIo>)
-        .await
-        .expect("default CLI startup mounts web@1");
+    let app3 =
+        elfin_cli::bootstrap_app_with_trust(&args, Arc::clone(&io3) as Arc<dyn TerminalIo>, None)
+            .await
+            .expect("default CLI startup mounts web@1");
     assert!(app3.root.get(WEB_SERVICE_KEY).is_some());
     app3.close().await;
 
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+static PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ProxyEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl ProxyEnvGuard {
+    async fn set(entries: &[(&'static str, Option<&str>)]) -> Self {
+        let lock = PROXY_ENV_LOCK.lock().await;
+        let mut saved = Vec::with_capacity(entries.len());
+        for &(k, v) in entries {
+            saved.push((k, std::env::var_os(k)));
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        Self { saved, _lock: lock }
+    }
+}
+
+impl Drop for ProxyEnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.drain(..) {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+/// Business & Security E2E (Decision 1 / R2-P0-2):
+/// CLI defaults to strictly direct egress (never silently inheriting ambient HTTPS_PROXY or
+/// enabling `allow_fake_ip_dns`), while `--system-proxy` explicitly opts in.
+#[tokio::test]
+async fn system_proxy_is_opt_in_via_flag_and_disabled_by_default() {
+    let default_args = match CliArgs::parse_from(Vec::<String>::new()).expect("parse default") {
+        CliParseOutcome::Run(a) => a,
+        other => panic!("expected Run, got {other:?}"),
+    };
+    assert!(
+        !default_args.system_proxy,
+        "system_proxy must default to false (fail-closed direct egress)"
+    );
+
+    let opt_in_args =
+        match CliArgs::parse_from(["--system-proxy".to_string()]).expect("parse --system-proxy") {
+            CliParseOutcome::Run(a) => a,
+            other => panic!("expected Run, got {other:?}"),
+        };
+    assert!(
+        opt_in_args.system_proxy,
+        "--system-proxy must explicitly opt in"
+    );
+
+    let _env = ProxyEnvGuard::set(&[
+        ("HTTPS_PROXY", Some("http://127.0.0.1:7897")),
+        ("HTTP_PROXY", None),
+        ("ALL_PROXY", None),
+        ("NO_PROXY", None),
+        ("no_proxy", None),
+    ])
+    .await;
+
+    // Default config (system_proxy = None): MUST NOT inherit ambient proxy or fake-IP DNS.
+    let mut default_web = WebPluginConfig::default();
+    elfin_cli::web::apply_cli_default_egress(&mut default_web, corin::core::CancelToken::new())
+        .await;
+    assert_eq!(
+        default_web.egress.proxy_url, None,
+        "default egress must NOT silently inherit HTTPS_PROXY without --system-proxy"
+    );
+    assert!(
+        !default_web.egress.allow_fake_ip_dns,
+        "default egress must NOT silently enable allow_fake_ip_dns"
+    );
+
+    // Explicit opt-in (system_proxy = Some(true)): inherits ambient proxy as requested.
+    let mut opted_in_web = WebPluginConfig::default();
+    opted_in_web.egress.system_proxy = Some(true);
+    elfin_cli::web::apply_cli_default_egress(&mut opted_in_web, corin::core::CancelToken::new())
+        .await;
+    assert_eq!(
+        opted_in_web.egress.proxy_url.as_deref(),
+        Some("http://127.0.0.1:7897"),
+        "explicit system_proxy=true must inherit ambient HTTPS_PROXY"
+    );
 }

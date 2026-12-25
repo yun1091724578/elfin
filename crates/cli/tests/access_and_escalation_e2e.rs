@@ -1,8 +1,8 @@
 use corin::core::{App, BoxFuture, CancelToken};
 use elfin_cli::access::{AccessController, AccessControllerInit};
 use elfin_cli::{
-    bootstrap_app, save_settings_sync, CliArgs, CliParseOutcome, CliService, CliSettings,
-    ProjectAccessSettings, TerminalApprovalProvider, TerminalIo, UiMode,
+    bootstrap_app_with_trust, save_settings_sync, CliArgs, CliParseOutcome, CliService,
+    CliSettings, ProjectAccessSettings, TerminalApprovalProvider, TerminalIo, UiMode,
 };
 use elfin_contracts::{ApprovalProvider, ToolsContractClient};
 use elfin_engine::{EnginePlugin, RunRequest};
@@ -328,9 +328,11 @@ async fn four_tier_live_hot_switch_updates_os_sandbox_and_host_path_boundary_wit
         ephemeral_session: true,
         no_audit_log: true,
         no_web: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
-    let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
+    let app = bootstrap_app_with_trust(&args, Arc::clone(&io) as Arc<dyn TerminalIo>, None)
         .await
         .expect("bootstrap default standard mode");
     let tools = ToolsContractClient::new(&app.root);
@@ -467,12 +469,17 @@ async fn per_project_access_persistence_respects_trust_gate_and_explicit_cli_ove
     };
     assert_eq!(notice, "ok");
 
-    // Boot untrusted via full `bootstrap_app` (non-TTY + system_explicit=false => untrusted).
+    // Boot untrusted via full `bootstrap_app_with_trust` (non-TTY + isolated trust=None => untrusted).
     // Even if settings.json says FullAccess, untrusted workspace stays sandboxed!
-    args.system_explicit = true; // forces workspace_trusted = false deterministically without touching user's real ~/.elfin/trust.json
-    let app_untrusted = bootstrap_app(&args, Arc::clone(&io_untrusted) as Arc<dyn TerminalIo>)
-        .await
-        .expect("bootstrap untrusted");
+    args.no_hooks = true;
+    args.no_skills = true;
+    let app_untrusted = bootstrap_app_with_trust(
+        &args,
+        Arc::clone(&io_untrusted) as Arc<dyn TerminalIo>,
+        None,
+    )
+    .await
+    .expect("bootstrap untrusted");
     let cli_untrusted = CliService::of(&app_untrusted.root).expect("cli");
     assert_eq!(
         cli_untrusted.config().sandbox_status.mode,
@@ -751,12 +758,19 @@ async fn on_demand_sandbox_escalation_supports_once_grant_dir_and_full_access_re
 fn run_offline_cli(base: &Path, cwd: &Path, flags: &[&str], script: &str) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
+    let iso_home = base.join("isolated_home");
+    let _ = std::fs::create_dir_all(&iso_home);
     let mut child = Command::new(env!("CARGO_BIN_EXE_elfin"))
         .current_dir(cwd)
+        .env("HOME", &iso_home)
+        .env("USERPROFILE", &iso_home)
+        .env("APPDATA", &iso_home)
         .env("ELFIN_TRUST_PATH", base.join("trust.json"))
         .args([
             "--cli",
             "--no-web",
+            "--no-hooks",
+            "--no-skills",
             "--ephemeral",
             "--no-color",
             "--no-audit-log",
@@ -926,10 +940,14 @@ async fn read_only_switches_both_directions_and_new_sessions_restore_defaults() 
             ephemeral_session: true,
             no_audit_log: true,
             no_web: true,
+            no_hooks: true,
+            no_skills: true,
             ..Default::default()
         };
         args.apply_access_profile(AccessProfile::parse_cli(initial).unwrap(), true);
-        let app = bootstrap_app(&args, io.clone()).await.unwrap();
+        let app = bootstrap_app_with_trust(&args, io.clone(), None)
+            .await
+            .unwrap();
         let cli = CliService::of(&app.root).unwrap();
         assert_eq!(cli.run_interactive(false).await, 0);
         let tools = ToolsContractClient::new(&app.root);
@@ -984,10 +1002,12 @@ async fn programmatic_session_change_restores_project_access_before_dispatch() {
         ephemeral_session: true,
         no_web: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..Default::default()
     };
     let io = Arc::new(ScriptedIo::new(&["/permissions full", "/exit"], &[]));
-    let app = bootstrap_app(&args, io).await.unwrap();
+    let app = bootstrap_app_with_trust(&args, io, None).await.unwrap();
     let cli = CliService::of(&app.root).unwrap();
     let tools = ToolsContractClient::new(&app.root);
     assert_eq!(cli.run_interactive(false).await, 0);
@@ -1100,9 +1120,11 @@ async fn plain_exit_seven_is_never_a_sandbox_escalation_and_saved_access_keeps_n
             ephemeral_session: true,
             no_audit_log: true,
             no_web: true,
+            no_hooks: true,
+            no_skills: true,
             ..Default::default()
         };
-        let app = bootstrap_app(&args, io).await.unwrap();
+        let app = bootstrap_app_with_trust(&args, io, None).await.unwrap();
         let tools = ToolsContractClient::new(&app.root);
         assert_eq!(
             tools
@@ -1174,9 +1196,11 @@ async fn windows_standard_uses_private_rustup_snapshot_without_broadening_access
         ephemeral_session: true,
         no_audit_log: true,
         no_web: true,
+        no_hooks: true,
+        no_skills: true,
         ..Default::default()
     };
-    let app = bootstrap_app(&args, Arc::new(ScriptedIo::new(&[], &[])))
+    let app = bootstrap_app_with_trust(&args, Arc::new(ScriptedIo::new(&[], &[])), None)
         .await
         .unwrap();
     let tools = ToolsContractClient::new(&app.root);
@@ -1231,10 +1255,12 @@ async fn windows_sandbox_write_dir_allows_appcontainer_write_and_restores_dacl_o
         ephemeral_session: true,
         no_audit_log: true,
         no_web: true,
+        no_hooks: true,
+        no_skills: true,
         permission_mode: PermissionMode::BypassPermissions,
         ..CliArgs::default()
     };
-    let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
+    let app = bootstrap_app_with_trust(&args, Arc::clone(&io) as Arc<dyn TerminalIo>, None)
         .await
         .expect("bootstrap with extra_write_dirs");
     let tools = ToolsContractClient::new(&app.root);

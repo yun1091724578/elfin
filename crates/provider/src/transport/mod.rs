@@ -291,14 +291,7 @@ impl ReqwestTransport {
 }
 
 fn env_blocks_external_egress() -> bool {
-    std::env::var("CORIN_TEST_BLOCK_EXTERNAL_EGRESS")
-        .map(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
+    elfin_ir::net::env_blocks_external_egress()
 }
 
 #[async_trait]

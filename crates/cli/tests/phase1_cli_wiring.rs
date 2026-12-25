@@ -9,9 +9,7 @@ use elfin_cli::config::{
 use elfin_cli::io::TerminalIo;
 use elfin_cli::render::Renderer;
 use elfin_cli::settings::{build_live_provider_config, CliSettings};
-use elfin_cli::{
-    bootstrap_app, build_provider_config, build_provider_config_value, CliPlugin, CliService,
-};
+use elfin_cli::{build_provider_config, build_provider_config_value, CliPlugin, CliService};
 use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, CompactionStage};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -1124,6 +1122,8 @@ async fn third_party_openai_relay_preserves_model_compat_and_cli_aligns_tool_tim
         api_key: Some("test-key".into()),
         sandbox_mode: elfin_ir::SandboxModeKind::Off,
         no_web: true,
+        no_hooks: true,
+        no_skills: true,
         session_dir: None,
         color: false,
         ..CliArgs::default()
@@ -1139,9 +1139,9 @@ async fn third_party_openai_relay_preserves_model_compat_and_cli_aligns_tool_tim
     let without_tools = elfin_cli::app::build_engine_plugin_config(&args, None);
     assert!(without_tools.get("default_tool_timeout_ms").is_none());
 
-    let app = bootstrap_app(&args, Arc::new(CaptureIo::default()))
+    let app = elfin_cli::bootstrap_app_with_trust(&args, Arc::new(CaptureIo::default()), None)
         .await
-        .expect("bootstrap_app");
+        .expect("bootstrap_app_with_trust");
     assert!(app.root.get(elfin_engine::ENGINE_SERVICE_KEY).is_some());
     app.close().await;
     let _ = std::fs::remove_dir_all(&ws);

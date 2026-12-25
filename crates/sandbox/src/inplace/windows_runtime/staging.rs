@@ -2,7 +2,7 @@
 //! toolchain stagers (`rust`, Python, Git). Strictly a leaf submodule under `windows_runtime`.
 
 use crate::inplace::policy::{is_reparse_or_symlink, is_sensitive_or_home_secret};
-use crate::inplace::windows_acl::{self, ensure_allow_ace, TOOLCHAIN_RX_MASK};
+use crate::inplace::windows_acl::{self, ensure_allow_ace, OwnedSid, TOOLCHAIN_RX_MASK};
 use corin::core::sync::Mutex as SyncMutex;
 use elfin_fs::strip_verbatim_prefix;
 use elfin_ir::SensitivePathPolicy;
@@ -11,7 +11,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use windows_sys::Win32::Security::PSID;
 
 pub(super) const MAX_RUNTIME_ENTRIES: usize = 1024;
 pub(super) const MAX_BYTES: u64 = 96 * 1024 * 1024;
@@ -189,7 +188,7 @@ pub(super) fn copy_bounded(
 }
 
 pub(super) struct StagingEnv<'a> {
-    pub(super) sid: PSID,
+    pub(super) sid: &'a OwnedSid,
     pub(super) workspace: &'a Path,
     pub(super) policy: &'a SensitivePathPolicy,
     pub(super) deny: &'a [String],

@@ -9,6 +9,7 @@ pub(super) use staging::RuntimeSnapshots;
 use crate::inplace::policy::{
     is_sensitive_or_home_secret, paths_equal, resolve_sandbox_cwd, ToolchainDiscovery,
 };
+use crate::inplace::windows_acl::OwnedSid;
 use elfin_fs::{strip_verbatim_prefix, user_home_dir};
 use elfin_ir::SensitivePathPolicy;
 use staging::{
@@ -21,7 +22,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use windows_sys::Win32::Security::PSID;
 
 fn python_dll(name: &str) -> bool {
     name.strip_prefix("python3")
@@ -182,7 +182,7 @@ fn git_shim(root: &Path) -> bool {
 }
 
 pub(super) struct Runtime<'a> {
-    pub(super) sid: PSID,
+    pub(super) sid: &'a OwnedSid,
     pub(super) workspace: &'a Path,
     pub(super) policy: &'a SensitivePathPolicy,
     pub(super) roots: &'a [PathBuf],

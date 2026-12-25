@@ -89,6 +89,9 @@ async fn bootstrap_error_after_provider_mount_runs_provider_disposer() {
     let provider = provider_plugin();
     let args = CliArgs {
         workspace: Some(".".to_string()),
+        no_hooks: true,
+        no_skills: true,
+        no_web: true,
         mcp_servers: vec![McpServerConfig {
             name: "bad__name".to_string(),
             command: "unused".to_string(),
@@ -127,6 +130,9 @@ async fn bootstrap_trace_jsonl_records_governed_rpc_and_cli_steer_routes_through
     let provider = provider_plugin();
     let args = CliArgs {
         workspace: None,
+        no_hooks: true,
+        no_skills: true,
+        no_web: true,
         trace_jsonl: Some(trace_path.to_string_lossy().into_owned()),
         ..CliArgs::default()
     };
@@ -157,6 +163,9 @@ async fn bootstrap_success_transfers_live_app_without_closing_it() {
     let provider = provider_plugin();
     let args = CliArgs {
         workspace: None,
+        no_hooks: true,
+        no_skills: true,
+        no_web: true,
         ..CliArgs::default()
     };
 
@@ -211,6 +220,9 @@ async fn read_only_mode_disables_shell_toggle_and_blocks_local_quick_shell() {
     });
     let args = CliArgs {
         workspace: Some(".".to_string()),
+        no_hooks: true,
+        no_skills: true,
+        no_web: true,
         read_only: true,
         enable_shell: true,
         ..CliArgs::default()
@@ -254,6 +266,9 @@ async fn workspace_trust_gates_repo_instructions_in_headless_and_interactive_mod
     let canonical = seed_repo_with_instructions(&ws, "SECRET_REPO_RULE");
     let args = CliArgs {
         workspace: Some(ws.to_string_lossy().into_owned()),
+        no_hooks: true,
+        no_skills: true,
+        no_web: true,
         ..CliArgs::default()
     };
 
@@ -269,7 +284,7 @@ async fn workspace_trust_gates_repo_instructions_in_headless_and_interactive_mod
     .await
     .expect("resolve headless");
     assert!(
-        !trusted_headless,
+        !trusted_headless.trusted,
         "untrusted workspace must fail closed in headless mode"
     );
 
@@ -312,7 +327,7 @@ async fn workspace_trust_gates_repo_instructions_in_headless_and_interactive_mod
     )
     .await
     .expect("resolve tty");
-    assert!(trusted_tty, "answering 'y' must trust workspace");
+    assert!(trusted_tty.trusted, "answering 'y' must trust workspace");
     assert!(
         tty_io.out.lock().contains("[trust?]"),
         "interactive TTY must prompt user before trusting"
@@ -329,7 +344,7 @@ async fn workspace_trust_gates_repo_instructions_in_headless_and_interactive_mod
     .await
     .expect("resolve trusted headless");
     assert!(
-        trusted_after,
+        trusted_after.trusted,
         "persisted trust must apply to subsequent runs"
     );
 
@@ -353,7 +368,7 @@ async fn workspace_trust_gates_repo_instructions_in_headless_and_interactive_mod
     )
     .await
     .expect("resolve padded");
-    assert!(trusted_padded);
+    assert!(trusted_padded.trusted);
     assert!(
         warn_io.out.lock().contains("[trust?]"),
         "whitespace-padded AGENTS.md must still trigger [trust?] prompt"
@@ -391,6 +406,9 @@ async fn n6_bootstrap_skips_spoofed_trust_path_inside_workspace() {
     let io = Arc::new(WarnIo(SyncMutex::new(String::new())));
     let args = CliArgs {
         workspace: Some(ws.to_string_lossy().into_owned()),
+        no_hooks: true,
+        no_skills: true,
+        no_web: true,
         ..CliArgs::default()
     };
     let app = bootstrap_app_with_provider_and_trust(

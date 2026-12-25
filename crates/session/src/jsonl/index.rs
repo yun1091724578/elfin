@@ -298,11 +298,78 @@ pub(crate) fn list(
 const SUMMARY_PREVIEW_MAX_CHARS: usize = 72;
 const SUMMARY_MAX_PARSE_LINE_BYTES: usize = 256 * 1024;
 const SUMMARY_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const SUMMARY_OVERSIZED_PREFIX_BYTES: usize = 512;
+
+enum BoundedLine {
+    Eof,
+    Complete,
+    OversizedPrefix,
+}
+
+/// Read at most `max_keep` bytes of one line into `out`, then discard any remainder up to `\n`
+/// directly from the `BufRead` buffer so an adversarial multi-GB line without `\n` cannot OOM
+/// the scanner. Complete lines (ending in `\n` or EOF within budget) are returned in full;
+/// oversized lines populate `out` with a small UTF-8-safe prefix for cheap append counting.
+fn read_bounded_line_or_skip<R: std::io::BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_keep: usize,
+    total_bytes: &mut usize,
+    max_total: usize,
+) -> std::io::Result<BoundedLine> {
+    out.clear();
+    let remaining_total = max_total.saturating_sub(*total_bytes);
+    if remaining_total == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    let keep_budget = max_keep.min(remaining_total);
+    let mut raw = Vec::new();
+    let n = {
+        use std::io::{BufRead, Read};
+        reader
+            .by_ref()
+            .take(keep_budget as u64)
+            .read_until(b'\n', &mut raw)?
+    };
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    *total_bytes = total_bytes.saturating_add(n);
+    let hit_newline = raw.ends_with(b"\n");
+    let at_eof = !hit_newline && reader.fill_buf()?.is_empty();
+    if hit_newline || at_eof {
+        if let Ok(s) = String::from_utf8(raw) {
+            *out = s;
+        }
+        return Ok(BoundedLine::Complete);
+    }
+    let prefix_len = raw.len().min(SUMMARY_OVERSIZED_PREFIX_BYTES);
+    *out = String::from_utf8_lossy(&raw[..prefix_len]).into_owned();
+    // Drain the remainder of this oversized line directly from `reader`'s buffer without heap allocation.
+    loop {
+        if *total_bytes >= max_total {
+            break;
+        }
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let step = buf.len().min(max_total.saturating_sub(*total_bytes));
+        if let Some(pos) = buf[..step].iter().position(|&b| b == b'\n') {
+            let consume = pos + 1;
+            reader.consume(consume);
+            *total_bytes = total_bytes.saturating_add(consume);
+            break;
+        }
+        reader.consume(step);
+        *total_bytes = total_bytes.saturating_add(step);
+    }
+    Ok(BoundedLine::OversizedPrefix)
+}
 
 /// Best-effort bounded scan of one JSONL session file to extract message count and first user
 /// prompt preview without materializing giant tool-output payloads in memory.
 fn read_session_summary_bounded(path: &Path, cancel: &CancelToken) -> (usize, String) {
-    use std::io::BufRead;
     let Ok(file) = std::fs::File::open(path) else {
         return (0, String::new());
     };
@@ -316,51 +383,56 @@ fn read_session_summary_bounded(path: &Path, cancel: &CancelToken) -> (usize, St
         if cancel.is_cancelled() || total_bytes >= SUMMARY_MAX_TOTAL_BYTES {
             break;
         }
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
+        let Ok(kind) = read_bounded_line_or_skip(
+            &mut reader,
+            &mut line,
+            SUMMARY_MAX_PARSE_LINE_BYTES,
+            &mut total_bytes,
+            SUMMARY_MAX_TOTAL_BYTES,
+        ) else {
             break;
         };
-        if n == 0 {
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(n);
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.contains("\"kind\":\"header\"") {
-            continue;
-        }
-        if trimmed.len() <= SUMMARY_MAX_PARSE_LINE_BYTES {
-            if let Ok(parsed) = serde_json::from_str::<super::codec::JournalLine>(trimmed) {
-                match parsed {
-                    super::codec::JournalLine::Header { .. } => {}
-                    super::codec::JournalLine::Snapshot {
-                        dropped_prefix_messages,
-                        messages,
-                        ..
-                    } => {
-                        message_count = dropped_prefix_messages.saturating_add(messages.len());
-                        if preview.is_empty() {
-                            preview = elfin_ir::extract_session_preview(
-                                &messages,
-                                SUMMARY_PREVIEW_MAX_CHARS,
-                            );
+        match kind {
+            BoundedLine::Eof => break,
+            BoundedLine::Complete => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = serde_json::from_str::<super::codec::JournalLine>(trimmed) {
+                    match parsed {
+                        super::codec::JournalLine::Header { .. } => {}
+                        super::codec::JournalLine::Snapshot {
+                            dropped_prefix_messages,
+                            messages,
+                            ..
+                        } => {
+                            message_count = dropped_prefix_messages.saturating_add(messages.len());
+                            if preview.is_empty() {
+                                preview = elfin_ir::extract_session_preview(
+                                    &messages,
+                                    SUMMARY_PREVIEW_MAX_CHARS,
+                                );
+                            }
                         }
-                    }
-                    super::codec::JournalLine::Append { messages, .. } => {
-                        message_count = message_count.saturating_add(messages.len());
-                        if preview.is_empty() {
-                            preview = elfin_ir::extract_session_preview(
-                                &messages,
-                                SUMMARY_PREVIEW_MAX_CHARS,
-                            );
+                        super::codec::JournalLine::Append { messages, .. } => {
+                            message_count = message_count.saturating_add(messages.len());
+                            if preview.is_empty() {
+                                preview = elfin_ir::extract_session_preview(
+                                    &messages,
+                                    SUMMARY_PREVIEW_MAX_CHARS,
+                                );
+                            }
                         }
                     }
                 }
-                continue;
             }
-        }
-        // Oversized line (e.g. huge tool result): count one message cheaply without full parse.
-        if trimmed.contains("\"kind\":\"append\"") && trimmed.contains("\"messages\":[{") {
-            message_count = message_count.saturating_add(1);
+            BoundedLine::OversizedPrefix => {
+                // Oversized line (e.g. huge tool result): count one message cheaply without full parse.
+                if trimmed.contains("\"kind\":\"append\"") && trimmed.contains("\"messages\":[{") {
+                    message_count = message_count.saturating_add(1);
+                }
+            }
         }
     }
     (message_count, preview)

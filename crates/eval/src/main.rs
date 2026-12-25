@@ -17,7 +17,7 @@ use elfin_eval::{
 use std::process::ExitCode;
 
 fn short_sha(s: &str) -> &str {
-    &s[..s.len().min(12)]
+    elfin_ir::short_sha_prefix(s)
 }
 
 fn write_text_sync(path: &str, raw: &str) -> std::io::Result<()> {
@@ -385,7 +385,7 @@ async fn main() -> ExitCode {
                         "elfin Clean-HEAD Meta-RSI ({}): passed={} base={} proj_p50={}us -> {}us est_p50={}us -> {}us branch={:?} elapsed={}ms",
                         rep.mode,
                         rep.passed,
-                        &rep.base_commit[..12.min(rep.base_commit.len())],
+                        short_sha(&rep.base_commit),
                         rep.baseline.projection_p50_us,
                         rep.final_bench.projection_p50_us,
                         rep.baseline.estimate_p50_us,

@@ -53,26 +53,21 @@ pub fn format_web_capabilities(caps: &WebCapabilities) -> String {
     lines.join("\n")
 }
 
-/// Populate out-of-the-box desktop egress defaults on `cfg` without mutating persisted settings.
+/// Apply explicit opt-in desktop system proxy inheritance without mutating persisted settings.
 ///
-/// When the user did not specify an explicit `egress.proxy_url` and did not opt out via
-/// `egress.system_proxy = false`:
-/// 1. Detect an HTTP(S) proxy from standard environment variables (`HTTPS_PROXY` / `HTTP_PROXY` /
-///    `ALL_PROXY`, honoring `NO_PROXY=*`) or (on Windows) the OS Internet Settings registry, and
-///    enable `proxy_dns = remote` so desktop proxies (Clash/Mihomo/Surge/corporate proxies) work
-///    immediately without extra config.
-/// 2. If no HTTP(S) proxy is configured, enable `allow_fake_ip_dns = true` so transparent pure-TUN
-///    fake-IP setups (`198.18.0.0/15` via OS DNS) also work out-of-the-box while keeping literal IP
-///    URLs and all loopback/LAN/link-local/IMDS ranges strictly blocked.
+/// By default (`system_proxy` is `None` or `Some(false)`), `elfin-cli` keeps `web@1` strictly
+/// direct with full local DNS SSRF IP-pinning (`allow_fake_ip_dns = false`). Only when the user
+/// explicitly opts in via `--system-proxy` or `web.egress.system_proxy = true` (and no explicit
+/// `egress.proxy_url` is configured) does it inspect standard environment variables
+/// (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`, honoring `NO_PROXY=*`) or (on Windows) the OS
+/// Internet Settings registry.
 pub async fn apply_cli_default_egress(cfg: &mut WebPluginConfig, cancel: CancelToken) {
-    if cfg.egress.proxy_url.is_some() || cfg.egress.system_proxy == Some(false) {
+    if cfg.egress.proxy_url.is_some() || cfg.egress.system_proxy != Some(true) {
         return;
     }
     if let Some(proxy) = detect_system_proxy(cancel).await {
         cfg.egress.proxy_url = Some(proxy);
         cfg.egress.proxy_dns = ProxyDnsMode::Remote;
-    } else {
-        cfg.egress.allow_fake_ip_dns = true;
     }
 }
 
@@ -299,7 +294,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_cli_default_egress_respects_explicit_opt_out_and_explicit_proxy() {
+    async fn apply_cli_default_egress_is_direct_by_default_and_respects_explicit_proxy() {
+        let mut default_cfg = WebPluginConfig::default();
+        apply_cli_default_egress(&mut default_cfg, CancelToken::new()).await;
+        assert_eq!(default_cfg.egress.proxy_url, None);
+        assert!(!default_cfg.egress.allow_fake_ip_dns);
+
         let mut opt_out = WebPluginConfig::default();
         opt_out.egress.system_proxy = Some(false);
         apply_cli_default_egress(&mut opt_out, CancelToken::new()).await;

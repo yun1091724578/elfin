@@ -81,7 +81,7 @@ fn validate_ntfs_root(canonical_workspace: &Path) -> Result<(), SandboxError> {
 
 fn resolve_loopback_exemption(
     config: &InPlaceSandboxConfig,
-    sid: PSID,
+    sid: &OwnedSid,
     ensure_profile_on_miss: Option<(&Path, &str)>,
 ) -> Result<bool, SandboxError> {
     if !matches!(
@@ -97,8 +97,8 @@ fn resolve_loopback_exemption(
             let lease_store = WorkspaceAclLeaseStore::default_store()?;
             let _coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
             let ensured = ensure_appcontainer_profile(profile_name)?;
-            if try_add_appcontainer_loopback_exemption(ensured.as_psid()).is_ok() {
-                exempt = is_appcontainer_loopback_exempt(ensured.as_psid()).unwrap_or(true);
+            if try_add_appcontainer_loopback_exemption(&ensured).is_ok() {
+                exempt = is_appcontainer_loopback_exempt(&ensured).unwrap_or(true);
             }
         } else if try_add_appcontainer_loopback_exemption(sid).is_ok() {
             exempt = is_appcontainer_loopback_exempt(sid).unwrap_or(true);
@@ -140,11 +140,8 @@ pub(crate) fn preflight_windows(
     }
     let profile_name = workspace_profile_name(&canonical_workspace)?;
     let sid = derive_appcontainer_sid(&profile_name)?;
-    let loopback_exempt = resolve_loopback_exemption(
-        config,
-        sid.as_psid(),
-        Some((&canonical_workspace, &profile_name)),
-    )?;
+    let loopback_exempt =
+        resolve_loopback_exemption(config, &sid, Some((&canonical_workspace, &profile_name)))?;
     Ok(WindowsPreflight {
         canonical_workspace,
         loopback_exempt,
@@ -182,17 +179,16 @@ impl WindowsInPlaceBackend {
         let coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
         let profile_name = workspace_profile_name(&canonical_workspace)?;
         let sid = Arc::new(ensure_appcontainer_profile(&profile_name)?);
-        let loopback_exempt = resolve_loopback_exemption(&config, sid.as_psid(), None)?;
+        let loopback_exempt = resolve_loopback_exemption(&config, &sid, None)?;
 
         let acl_lease = lease_store.acquire_lease(&ws_id, &canonical_workspace, &coord_lock)?;
 
         // Phase 1 (WAL planning — zero NTFS mutations yet): inspect `.git`, scan sensitive paths,
         // select toolchain / extra read dirs, and capture pre-mutation `SE_DACL_PROTECTED` state.
         let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
-        let pending_git =
-            check_pending_git_carveout(&canonical_workspace, sid.as_psid(), scanner.policy())?;
+        let pending_git = check_pending_git_carveout(&canonical_workspace, &sid, scanner.policy())?;
         let scan = scanner.scan(&canonical_workspace)?;
-        let pending_denies = collect_pending_deny_targets(&scan.targets, sid.as_psid())?;
+        let pending_denies = collect_pending_deny_targets(&scan.targets, &sid)?;
         // Never mutate NTFS ACLs on auto-discovered host `PATH` installations (`windows_runtime`
         // stages private read-only snapshots for Python/Git/worker on demand; Windows system dirs
         // already grant `ALL APPLICATION PACKAGES` RX). Only explicit `--sandbox-read-dir` paths
@@ -204,12 +200,7 @@ impl WindowsInPlaceBackend {
             true,
         );
         let (explicit_read_targets, sanitized_extra_writes, explicit_write_targets) =
-            plan_explicit_extra_dirs(
-                &canonical_workspace,
-                &config,
-                sid.as_psid(),
-                scanner.policy(),
-            );
+            plan_explicit_extra_dirs(&canonical_workspace, &config, &sid, scanner.policy());
 
         // Phase 2 (WAL durability) + Phase 3 (NTFS mutation under `coord_lock` + rollback guard).
         let mut rollback = apply_initial_workspace_acls(
@@ -218,7 +209,7 @@ impl WindowsInPlaceBackend {
             &InitialWorkspaceAclPlan {
                 ws_id: &ws_id,
                 canonical_workspace: &canonical_workspace,
-                sid: sid.as_psid(),
+                sid: &sid,
                 pending_git: pending_git.as_ref(),
                 pending_denies: &pending_denies,
                 explicit_read_targets: &explicit_read_targets,
@@ -230,6 +221,7 @@ impl WindowsInPlaceBackend {
         let private_tmp = create_private_session_temp(&sid)?;
 
         rollback.commit();
+        drop(rollback);
         drop(coord_lock);
 
         Ok(Self {
@@ -254,7 +246,7 @@ impl WindowsInPlaceBackend {
 
     fn runtime(&self) -> super::windows_runtime::Runtime<'_> {
         super::windows_runtime::Runtime {
-            sid: self.sid.as_psid(),
+            sid: &self.sid,
             workspace: &self.canonical_workspace,
             policy: self.scanner.policy(),
             roots: &self.runtime_roots,
@@ -287,7 +279,7 @@ impl WindowsInPlaceBackend {
             &self.canonical_workspace,
             dir,
             false,
-            self.sid.as_psid(),
+            &self.sid,
             &self.config.extra_deny_paths,
             self.acl_lease.as_ref(),
         )?
@@ -299,7 +291,7 @@ impl WindowsInPlaceBackend {
             &self.canonical_workspace,
             dir,
             true,
-            self.sid.as_psid(),
+            &self.sid,
             &self.config.extra_deny_paths,
             self.acl_lease.as_ref(),
         )?
@@ -347,7 +339,7 @@ impl WindowsInPlaceBackend {
             }
             Some(root) => super::windows_runtime::verification_cwd(cmd, &self.private_tmp, root)?,
         };
-        let sid = self.sid.as_psid();
+        let sid = self.sid.as_ref();
         let fast_git =
             check_pending_git_carveout(&self.canonical_workspace, sid, self.scanner.policy())?;
         let mut scan = self.scanner.scan(&self.canonical_workspace)?;
@@ -396,11 +388,7 @@ impl WindowsInPlaceBackend {
 
         let mut env_pairs = build_filtered_child_env(cmd, &self.private_tmp);
         apply_host_injected_env(&mut env_pairs, &self.config.proxy_env_vars);
-        ensure_appcontainer_local_app_data(
-            &mut env_pairs,
-            self.sid.as_psid(),
-            &self.cached_local_app_data,
-        )?;
+        ensure_appcontainer_local_app_data(&mut env_pairs, &self.sid, &self.cached_local_app_data)?;
         let exe = resolve_windows_executable(cmd.get_program(), &env_pairs)?;
         let exe = self.runtime().prepare_runtime(exe, cmd, &mut env_pairs);
         {
@@ -438,7 +426,7 @@ impl Drop for WindowsInPlaceBackend {
             }) = lease.release()
             {
                 if let Some(m) = manifest {
-                    let failed = apply_manifest_teardown(&m.entries, self.sid.as_psid());
+                    let failed = apply_manifest_teardown(&m.entries, &self.sid);
                     let remaining: Vec<_> = failed.into_iter().map(|(entry, _)| entry).collect();
                     let _ = lease.replace_manifest(&remaining, &coord_lock);
                 } else {
@@ -458,8 +446,7 @@ fn create_private_session_temp(sid: &OwnedSid) -> io::Result<PathBuf> {
         .unwrap_or_else(std::env::temp_dir);
     let dir = create_unique_private_dir_with_rng(&base, "elfin-sbx-win", random_hex_128)?;
     let canon = strip_verbatim_prefix(&dir.canonicalize()?);
-    if let Err(err) = ensure_allow_ace(&canon, sid.as_psid(), WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS)
-    {
+    if let Err(err) = ensure_allow_ace(&canon, sid, WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS) {
         let _ = fs::remove_dir_all(&canon);
         return Err(err);
     }
@@ -625,12 +612,12 @@ fn create_well_known_capability_sid(well_known: i32) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn sid_to_string(sid: PSID) -> io::Result<String> {
+fn sid_to_string(sid: &OwnedSid) -> io::Result<String> {
     let mut ptr = null_mut();
-    // SAFETY: `sid` is a valid Win32 SID; `ptr` is freed via `LocalBuffer`.
+    // SAFETY: `sid` is a valid Win32 SID owned by `OwnedSid`; `ptr` is freed via `LocalBuffer`.
     unsafe {
-        ok_bool(ConvertSidToStringSidW(sid, &mut ptr))?;
-        let _guard = LocalBuffer(ptr.cast());
+        ok_bool(ConvertSidToStringSidW(sid.as_psid(), &mut ptr))?;
+        let _guard = LocalBuffer::from_raw(ptr.cast());
         let mut n = 0usize;
         while *ptr.add(n) != 0 {
             n += 1;
@@ -639,7 +626,7 @@ fn sid_to_string(sid: PSID) -> io::Result<String> {
     }
 }
 
-fn profile_local_app_data(sid: PSID) -> io::Result<PathBuf> {
+fn profile_local_app_data(sid: &OwnedSid) -> io::Result<PathBuf> {
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(ptr: *mut c_void);
@@ -675,7 +662,7 @@ fn profile_local_app_data(sid: PSID) -> io::Result<PathBuf> {
 
 fn ensure_appcontainer_local_app_data(
     env_pairs: &mut Vec<(OsString, OsString)>,
-    sid: PSID,
+    sid: &OwnedSid,
     cache: &std::sync::OnceLock<PathBuf>,
 ) -> io::Result<()> {
     let storage = if let Some(cached) = cache.get() {
@@ -1005,29 +992,30 @@ fn get_loopback_exempt_config() -> io::Result<AppContainerConfigGuard> {
 }
 
 /// Read-only probe returning `true` iff `sid` is registered in the Windows WFP loopback exemption list.
-pub fn is_appcontainer_loopback_exempt(sid: PSID) -> io::Result<bool> {
-    Ok(get_loopback_exempt_config()?.contains_sid(sid))
+pub fn is_appcontainer_loopback_exempt(sid: &OwnedSid) -> io::Result<bool> {
+    Ok(get_loopback_exempt_config()?.contains_sid(sid.as_psid()))
 }
 
-fn try_add_appcontainer_loopback_exemption(sid: PSID) -> io::Result<()> {
-    if sid.is_null() {
+fn try_add_appcontainer_loopback_exemption(sid: &OwnedSid) -> io::Result<()> {
+    let psid = sid.as_psid();
+    if psid.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "cannot add null AppContainer SID to loopback exemption list",
         ));
     }
     let guard = get_loopback_exempt_config()?;
-    if guard.contains_sid(sid) {
+    if guard.contains_sid(psid) {
         return Ok(());
     }
     let existing = guard.as_slice();
     let mut updated = Vec::with_capacity(existing.len() + 1);
     updated.extend(existing.iter().copied().filter(|e| !e.Sid.is_null()));
     updated.push(SID_AND_ATTRIBUTES {
-        Sid: sid,
+        Sid: psid,
         Attributes: 0,
     });
-    // SAFETY: All `Sid` pointers inside `updated` stay live (`guard` + caller's `sid`) across the call.
+    // SAFETY: All `Sid` pointers inside `updated` stay live (`guard` + caller's `OwnedSid`) across the call.
     let status =
         unsafe { NetworkIsolationSetAppContainerConfig(updated.len() as u32, updated.as_ptr()) };
     match status {
@@ -1047,12 +1035,12 @@ fn derive_workspace_sid(workspace: &Path) -> io::Result<OwnedSid> {
 
 /// Derive the deterministic per-workspace Windows AppContainer SID string (`S-1-15-2-...`).
 pub fn workspace_appcontainer_sid_string_windows(workspace: &Path) -> io::Result<String> {
-    sid_to_string(derive_workspace_sid(workspace)?.as_psid())
+    sid_to_string(&derive_workspace_sid(workspace)?)
 }
 
 /// Probe whether the deterministic AppContainer SID for `workspace` is loopback-exempt.
 pub fn is_workspace_loopback_exempt_windows(workspace: &Path) -> io::Result<bool> {
-    is_appcontainer_loopback_exempt(derive_workspace_sid(workspace)?.as_psid())
+    is_appcontainer_loopback_exempt(&derive_workspace_sid(workspace)?)
 }
 
 /// Register the deterministic per-workspace AppContainer SID in Windows WFP loopback exemptions.
@@ -1065,8 +1053,8 @@ pub fn enable_workspace_loopback_exemption_windows(
     let lease_store = WorkspaceAclLeaseStore::default_store()?;
     let _coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
     let sid = ensure_appcontainer_profile(&workspace_profile_name(&canonical_ws)?)?;
-    let sid_str = sid_to_string(sid.as_psid())?;
-    try_add_appcontainer_loopback_exemption(sid.as_psid()).map_err(|err| {
+    let sid_str = sid_to_string(&sid)?;
+    try_add_appcontainer_loopback_exemption(&sid).map_err(|err| {
         if err.kind() == io::ErrorKind::PermissionDenied {
             SandboxError::windows_loopback_required(
                 sid_str.clone(),

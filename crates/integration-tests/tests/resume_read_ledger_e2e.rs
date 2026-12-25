@@ -13,7 +13,9 @@
 //!   both degrade cleanly without aborting runs
 
 use corin::core::sync::Mutex as SyncMutex;
-use corin::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin, StreamSink};
+use corin::core::{
+    App, BoxFuture, CallContext, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin, StreamSink,
+};
 use elfin_contracts::{
     EngineContractClient, ProviderContract, ProviderContractService, SessionContractClient,
 };
@@ -22,8 +24,8 @@ use elfin_host::{mount_host_stack, HostSandboxSpec, HostStackConfig};
 use elfin_ir::{
     Api, AssistantMessage, AssistantMessageEvent, ContentBlock, Context, FileReadFingerprint,
     FileReadReceipt, Message, ModelCost, PermissionMode, ProviderCallRequest, RunRequest,
-    RunStatus, SessionForkRequest, StopReason, ToolExecutionOutput, ToolExecutionRequest,
-    ToolSpec, Usage, UserContent, WireModelSummary,
+    RunStatus, SessionForkRequest, StopReason, ToolExecutionOutput, ToolExecutionRequest, ToolSpec,
+    Usage, UserContent, WireModelSummary,
 };
 use elfin_tools::ToolsPluginConfig;
 use serde_json::{json, Value};
@@ -323,7 +325,10 @@ async fn e2e_b1_cross_app_resume_allows_direct_edit_and_apply_patch_without_rere
     assert_eq!(out1.status, RunStatus::Completed);
 
     // Verify JSONL persisted a FileReadReceipt on the ToolResultMessage.
-    let sess1 = engine1.get_session("s-b1").await.expect("session persisted");
+    let sess1 = engine1
+        .get_session("s-b1")
+        .await
+        .expect("session persisted");
     let read_tr = sess1
         .messages
         .iter()
@@ -365,7 +370,10 @@ async fn e2e_b1_cross_app_resume_allows_direct_edit_and_apply_patch_without_rere
     let (err2, text2) = tool_result_texts(&sess2.messages, "c2");
     let (err3, text3) = tool_result_texts(&sess2.messages, "c3");
     assert!(!err2, "direct edit_file after resume must succeed: {text2}");
-    assert!(!err3, "direct apply_patch after resume must succeed: {text3}");
+    assert!(
+        !err3,
+        "direct apply_patch after resume must succeed: {text3}"
+    );
     assert_eq!(
         std::fs::read_to_string(ws.join("src/a.txt")).unwrap(),
         "line1_edited\nline2_patched\n"
@@ -422,7 +430,11 @@ async fn e2e_b2_external_disk_change_between_restarts_fails_closed_until_reread(
                     "edits": [{ "old_text": "externally_changed", "new_text": "nope" }]
                 }),
             ),
-            tool_call("c_patch_stale", "apply_patch", json!({ "patch": patch_text })),
+            tool_call(
+                "c_patch_stale",
+                "apply_patch",
+                json!({ "patch": patch_text }),
+            ),
             tool_call(
                 "c_write_stale",
                 "write_file",
@@ -550,7 +562,10 @@ async fn e2e_b3_write_refreshes_fingerprint_and_delete_invalidates_across_resume
         !fresh_err,
         "edit_file on file created by write_file before resume must succeed: {fresh_text}"
     );
-    assert_eq!(std::fs::read_to_string(ws.join("fresh.txt")).unwrap(), "v2\n");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("fresh.txt")).unwrap(),
+        "v2\n"
+    );
 
     let (gone_err, gone_text) = tool_result_texts(&sess2.messages, "c_edit_gone");
     assert!(
@@ -595,12 +610,7 @@ async fn e2e_b4_session_fork_hydrates_only_prefix_receipts() {
         .run(RunRequest::user_text("s1", "turn 1"), None)
         .await
         .unwrap();
-    let count_after_turn1 = engine1
-        .get_session("s1")
-        .await
-        .unwrap()
-        .messages
-        .len();
+    let count_after_turn1 = engine1.get_session("s1").await.unwrap().messages.len();
 
     engine1
         .run(RunRequest::user_text("s1", "turn 2"), None)
@@ -795,7 +805,10 @@ async fn e2e_b5_tampered_jsonl_file_reads_rejected_by_sandbox_without_crash() {
     assert!(!ok_err, "legitimate ok.txt receipt must survive: {ok_text}");
     assert!(env_err, "tampered .env receipt must fail closed");
     assert!(out_err, "tampered ../outside.txt receipt must fail closed");
-    assert_eq!(std::fs::read_to_string(ws.join("ok.txt")).unwrap(), "world\n");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("ok.txt")).unwrap(),
+        "world\n"
+    );
     assert_eq!(
         std::fs::read_to_string(ws.join(".env")).unwrap(),
         "SECRET=123\n"

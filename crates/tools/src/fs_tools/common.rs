@@ -154,7 +154,11 @@ impl ReadLedger {
             content_hash: fnv1a64(bytes),
             lf_normalized_hash: fnv1a64_lf_normalized(bytes),
         };
-        self.insert_slot(session, canonical_path, ReadLedgerSlot::Stamp(stamp.clone()));
+        self.insert_slot(
+            session,
+            canonical_path,
+            ReadLedgerSlot::Stamp(stamp.clone()),
+        );
         stamp
     }
 
@@ -168,7 +172,11 @@ impl ReadLedger {
     }
 
     pub(crate) fn remove_for(&self, session: &str, canonical_path: &Path) {
-        self.insert_slot(session, canonical_path.to_path_buf(), ReadLedgerSlot::Deleted);
+        self.insert_slot(
+            session,
+            canonical_path.to_path_buf(),
+            ReadLedgerSlot::Deleted,
+        );
     }
 }
 

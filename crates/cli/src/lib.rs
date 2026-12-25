@@ -30,7 +30,7 @@ pub mod trust;
 mod ui_text;
 pub mod web;
 
-pub use app::{bootstrap_app, bootstrap_app_with_cancel};
+pub use app::{bootstrap_app, bootstrap_app_with_cancel, bootstrap_app_with_trust};
 pub use config::{
     cli_help_text, has_configured_api_key, required_api_key_env, resolve_ca_cert_path,
     resolve_ca_cert_with_source, resolve_ca_cert_with_source_from, CaCertSource, CliArgs,

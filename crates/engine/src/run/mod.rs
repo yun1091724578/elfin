@@ -103,7 +103,7 @@ impl RunExecution {
             last_turn_prompt_tokens: None,
             cache_telemetry: cache_telemetry::PromptCacheTelemetry::default(),
             consecutive_thinking_truncations: 0,
-            pending_thinking_truncation_hint: None,
+            pending_ephemeral_turn_hint: None,
             cached_skill_restoration: None,
             active_overlay_fingerprint: None,
         };
@@ -271,6 +271,29 @@ impl RunExecution {
             self.state
                 .journal
                 .stage_user_input(self.plan.initial_input.clone(), self.clock.now_ms());
+        } else if self.plan.resume {
+            if let Some(elfin_ir::Message::Assistant(last_asst)) =
+                self.state.journal.messages().last()
+            {
+                let has_tool_calls = last_asst
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, elfin_ir::ContentBlock::ToolCall { .. }));
+                if !has_tool_calls {
+                    let prompt = if matches!(
+                        last_asst.stop_reason,
+                        elfin_ir::StopReason::Error | elfin_ir::StopReason::Length
+                    ) {
+                        "<resume_continue>The previous assistant response did not complete. Continue from where you left off without repeating text already shown.</resume_continue>"
+                    } else {
+                        "<resume_continue>Continue from the previous assistant message.</resume_continue>"
+                    };
+                    // Attach ephemerally to the outbound wire Context rather than mutating the
+                    // authoritative SessionJournal so resumed transcripts stay clean while still
+                    // ending legally on `role: "user"` across all providers (e.g. Anthropic 4.x).
+                    self.state.pending_ephemeral_turn_hint = Some(prompt.to_string());
+                }
+            }
         }
 
         let mut env = ToolPhaseContext {

@@ -36,13 +36,31 @@ pub fn escape_project_instruction_tags(doc: &str) -> String {
 /// (`AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md`) via filesystem metadata rather than a
 /// truncated prefix read (avoiding misclassification of whitespace-padded files).
 pub fn workspace_has_project_guidance_file(dir: &std::path::Path) -> bool {
+    let canonical_dir =
+        elfin_fs::strip_verbatim_prefix(&dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    let same_dir = |parent: &std::path::Path| {
+        let stripped = elfin_fs::strip_verbatim_prefix(parent);
+        #[cfg(windows)]
+        {
+            stripped
+                .to_string_lossy()
+                .replace('\\', "/")
+                .eq_ignore_ascii_case(&canonical_dir.to_string_lossy().replace('\\', "/"))
+        }
+        #[cfg(not(windows))]
+        {
+            stripped == canonical_dir
+        }
+    };
     ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
         .iter()
         .any(|name| {
             let path = dir.join(name);
             path.symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
-                && path.canonicalize().is_ok_and(|p| p.parent() == Some(dir))
+                && path
+                    .canonicalize()
+                    .is_ok_and(|p| p.parent().is_some_and(same_dir))
         })
 }
 

@@ -7,6 +7,7 @@ pub mod config;
 pub mod convert;
 pub mod credentials;
 pub mod egress;
+mod egress_http1;
 pub mod error;
 pub mod fetch;
 pub mod gzip;

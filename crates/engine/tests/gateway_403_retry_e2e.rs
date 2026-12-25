@@ -121,7 +121,7 @@ async fn e2e_a1_pre_first_chunk_gateway_403_retries_transparently_and_completes(
 }
 
 // ============================================================================
-// E2E-A2: Mid-stream SSE gateway 403 withdraws partial turn & retries cleanly
+// E2E-A2: Mid-stream SSE gateway 403 during reasoning withdraws partial turn & retries cleanly
 // ============================================================================
 
 #[tokio::test]
@@ -133,8 +133,7 @@ async fn e2e_a2_mid_stream_gateway_403_withdraws_partial_turn_and_retries_cleanl
             "choices": [{
                 "index": 0,
                 "delta": {
-                    "reasoning_content": "thinking halfway through...",
-                    "content": "partial draft"
+                    "reasoning_content": "thinking halfway through..."
                 },
                 "finish_reason": null
             }]
@@ -344,11 +343,7 @@ async fn e2e_a4_real_auth_policy_and_quota_403_errors_fail_fast_with_zero_retrie
             .await
             .expect("non-transient auth/policy/quota error settles with RunStatus::Failed");
 
-        assert_eq!(
-            res.status,
-            RunStatus::Failed,
-            "case `{label}` must fail"
-        );
+        assert_eq!(res.status, RunStatus::Failed, "case `{label}` must fail");
         let err = res.error.expect("failed run must carry error");
         assert_eq!(
             replay.captured_requests().len(),
@@ -602,7 +597,7 @@ async fn ext_a2_compound_pre_chunk_and_mid_stream_403_both_recover_in_single_run
             "id": "chatcmpl-mid",
             "choices": [{
                 "index": 0,
-                "delta": { "reasoning_content": "step 1...", "content": "draft" },
+                "delta": { "reasoning_content": "step 1..." },
                 "finish_reason": null
             }]
         })

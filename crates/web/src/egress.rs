@@ -5,6 +5,10 @@
 //! `native-tls`, `tokio-native-tls`, and `corin::core::run_blocking_io` (zero new crates).
 
 use crate::config::{ProxyDnsMode, WebEgressConfig};
+pub use crate::egress_http1::is_redirect_status;
+use crate::egress_http1::{
+    check_status_with_retry_after, send_http1_over_pinned_proxy, PinnedProxyCall, USER_AGENT,
+};
 use crate::error::{WebError, WebResult};
 use crate::gzip::{gunzip_bounded, BODY_LIMIT};
 use crate::policy::DestinationPolicy;
@@ -22,8 +26,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use url::Url;
 
@@ -42,8 +44,6 @@ const PEM_CERT_END: &[u8] = b"-----END CERTIFICATE-----";
 const PEM_TRUSTED_BEGIN: &[u8] = b"-----BEGIN TRUSTED CERTIFICATE-----";
 const PEM_TRUSTED_END: &[u8] = b"-----END TRUSTED CERTIFICATE-----";
 
-const USER_AGENT: &str = "Elfin-Web/1.0";
-
 /// Boxed future returned by [`UpstreamResolver::resolve`].
 pub type ResolveFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>>;
 
@@ -60,8 +60,25 @@ pub struct ProductionDnsResolver;
 impl UpstreamResolver for ProductionDnsResolver {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> ResolveFuture<'a> {
         Box::pin(async move {
+            let blocks_external = elfin_ir::net::env_blocks_external_egress();
             if let Ok(ip) = host.parse::<IpAddr>() {
+                if blocks_external && !ip.is_loopback() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "network egress blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS for `{host}`"
+                        ),
+                    ));
+                }
                 return Ok(vec![SocketAddr::new(ip, port)]);
+            }
+            if blocks_external && !host.eq_ignore_ascii_case("localhost") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "DNS resolution blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS for `{host}`"
+                    ),
+                ));
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
             let mut deduped = Vec::with_capacity(addrs.len());
@@ -254,7 +271,16 @@ impl WebEgressRuntime {
             biased;
             _ = cancel.cancelled() => return Err(WebError::cancelled("web DNS lookup cancelled")),
             res = self.resolver.resolve(host, port) => {
-                res.map_err(|_| WebError::new("dns_failure"))?
+                res.map_err(|err| {
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        && err.to_string().contains("CORIN_TEST_BLOCK_EXTERNAL_EGRESS")
+                    {
+                        WebError::new("egress_blocked_in_test")
+                            .with_hint("DNS resolution blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS")
+                    } else {
+                        WebError::new("dns_failure")
+                    }
+                })?
             }
         };
         if addrs.is_empty() {
@@ -281,6 +307,12 @@ impl WebEgressRuntime {
         req: &WebHttpRequest,
         cancel: &CancelToken,
     ) -> WebResult<WebHttpResponse> {
+        if elfin_ir::net::env_blocks_external_egress()
+            && addrs.iter().any(|addr| !addr.ip().is_loopback())
+        {
+            return Err(WebError::new("egress_blocked_in_test")
+                .with_hint("non-loopback target blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS"));
+        }
         let mut last_err = WebError::new("dns_failure");
         for (idx, &addr) in addrs.iter().enumerate() {
             let is_last = idx + 1 == addrs.len();
@@ -318,6 +350,14 @@ impl WebEgressRuntime {
         req: &WebHttpRequest,
         cancel: &CancelToken,
     ) -> WebResult<WebHttpResponse> {
+        if elfin_ir::net::env_blocks_external_egress()
+            && (!elfin_ir::net::is_loopback_url(proxy_origin)
+                || !elfin_ir::net::is_loopback_url(norm_url))
+        {
+            return Err(WebError::new("egress_blocked_in_test").with_hint(
+                "non-loopback proxy or external target blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS",
+            ));
+        }
         if let Some(ip) = literal_address(host) {
             if ip.is_ipv6() {
                 return Err(WebError::new("proxy_ipv6_unsupported"));
@@ -345,6 +385,17 @@ impl WebEgressRuntime {
         req: &WebHttpRequest,
         cancel: &CancelToken,
     ) -> WebResult<WebHttpResponse> {
+        if elfin_ir::net::env_blocks_external_egress()
+            && (!elfin_ir::net::is_loopback_url(target.proxy_origin)
+                || target
+                    .ipv4_addrs
+                    .iter()
+                    .any(|addr| !addr.ip().is_loopback()))
+        {
+            return Err(WebError::new("egress_blocked_in_test").with_hint(
+                "non-loopback proxy target blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS",
+            ));
+        }
         let parsed_target =
             Url::parse(target.norm_url).map_err(|_| WebError::new("invalid_url"))?;
         let target_is_https = parsed_target.scheme() == "https";
@@ -371,13 +422,26 @@ impl WebEgressRuntime {
                 logical_host: target.logical_host,
                 target_port: target.target_port,
                 parsed_target: &parsed_target,
-                req,
+                method: req.method.as_str(),
+                headers: &req.headers,
+                body: req.body.as_deref(),
+                operation_timeout: req.operation_timeout,
+                decompress_gzip: req.decompress_gzip,
+                allow_redirect_status: req.allow_redirect_status,
                 extra_ca_pems: &self.extra_ca_pems,
                 connect_timeout,
                 cancel,
             });
             match fut.await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    return Ok(WebHttpResponse {
+                        status: resp.status,
+                        content_type: resp.content_type,
+                        location: resp.location,
+                        retry_after: resp.retry_after,
+                        body: resp.body,
+                    });
+                }
                 Err((err, can_try_next)) => {
                     if can_try_next && !is_last {
                         last_err = err;
@@ -546,33 +610,6 @@ pub fn check_status(status: u16) -> WebResult<()> {
     check_status_with_retry_after(status, None)
 }
 
-fn check_status_with_retry_after(status: u16, retry_after: Option<&str>) -> WebResult<()> {
-    if (200..300).contains(&status) {
-        return Ok(());
-    }
-    let code = if status >= 500 {
-        "http_5xx"
-    } else if status >= 400 {
-        "http_4xx"
-    } else {
-        "redirect_not_allowed"
-    };
-    let retryable = matches!(status, 408 | 429) || (500..=599).contains(&status);
-    let parsed_retry_after_ms = retry_after
-        .map(str::trim)
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .map(|secs| (secs.clamp(0.0, 5.0) * 1000.0).round() as u64);
-    Err(WebError::new(code)
-        .with_status(status)
-        .with_retryable(retryable)
-        .with_retry_after_ms(parsed_retry_after_ms))
-}
-
-pub fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
@@ -587,370 +624,6 @@ struct LocalProxyTarget<'a> {
     logical_host: &'a str,
     target_port: u16,
     ipv4_addrs: &'a [SocketAddr],
-}
-
-struct PinnedProxyCall<'a> {
-    proxy_host: &'a str,
-    proxy_port: u16,
-    proxy_is_https: bool,
-    target_addr: SocketAddr,
-    target_is_https: bool,
-    logical_host: &'a str,
-    target_port: u16,
-    parsed_target: &'a Url,
-    req: &'a WebHttpRequest,
-    extra_ca_pems: &'a [Vec<u8>],
-    connect_timeout: Duration,
-    cancel: &'a CancelToken,
-}
-
-trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
-
-async fn send_http1_over_pinned_proxy(
-    call: PinnedProxyCall<'_>,
-) -> Result<WebHttpResponse, (WebError, bool)> {
-    let tcp = tokio::select! {
-        biased;
-        _ = call.cancel.cancelled() => return Err((WebError::cancelled("proxy connect cancelled"), false)),
-        res = tokio::time::timeout(call.connect_timeout, TcpStream::connect((call.proxy_host, call.proxy_port))) => {
-            match res {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(_)) | Err(_) => return Err((WebError::new("connection_failed").with_retryable(true), true)),
-            }
-        }
-    };
-    let mut proxy_stream: Box<dyn AsyncReadWrite> = if call.proxy_is_https {
-        let tls = build_tls_connector(call.extra_ca_pems).map_err(|e| (e, false))?;
-        let s = tokio::select! {
-            biased;
-            _ = call.cancel.cancelled() => return Err((WebError::cancelled("proxy TLS cancelled"), false)),
-            res = tokio::time::timeout(call.connect_timeout, tls.connect(call.proxy_host, tcp)) => {
-                match res {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(_)) => return Err((WebError::new("connection_failed").with_retryable(false), false)),
-                    Err(_) => return Err((WebError::new("connection_failed").with_retryable(true), true)),
-                }
-            }
-        };
-        Box::new(s)
-    } else {
-        Box::new(tcp)
-    };
-
-    let host_header = format_host_header(call.logical_host, call.target_port, call.target_is_https);
-    let path_and_query = match call.parsed_target.query() {
-        Some(q) => format!("{}?{q}", call.parsed_target.path()),
-        None => call.parsed_target.path().to_string(),
-    };
-
-    let (mut stream, request_target): (Box<dyn AsyncReadWrite>, String) = if call.target_is_https {
-        // Tunnel CONNECT to validated numeric IPv4; verify target TLS cert against logical_host.
-        let connect_req = format!(
-            "CONNECT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nProxy-Connection: close\r\n\r\n",
-            call.target_addr, call.target_addr
-        );
-        proxy_stream
-            .write_all(connect_req.as_bytes())
-            .await
-            .map_err(|_| {
-                (
-                    WebError::new("connection_failed").with_retryable(true),
-                    true,
-                )
-            })?;
-        let connect_status = read_connect_status(&mut proxy_stream, call.cancel).await?;
-        if !(200..300).contains(&connect_status) {
-            return Err((
-                WebError::new("connection_failed").with_retryable(false),
-                false,
-            ));
-        }
-        let tls = build_tls_connector(call.extra_ca_pems).map_err(|e| (e, false))?;
-        let inner_tls = tokio::select! {
-            biased;
-            _ = call.cancel.cancelled() => return Err((WebError::cancelled("target TLS cancelled"), false)),
-            res = tokio::time::timeout(call.connect_timeout, tls.connect(call.logical_host, proxy_stream)) => {
-                match res {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(_)) => return Err((WebError::new("connection_failed").with_retryable(false), false)),
-                    Err(_) => return Err((WebError::new("connection_failed").with_retryable(true), true)),
-                }
-            }
-        };
-        (Box::new(inner_tls), path_and_query)
-    } else {
-        let abs_target = format!("http://{}{}", call.target_addr, path_and_query);
-        (proxy_stream, abs_target)
-    };
-
-    let mut raw_req = format!(
-        "{} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n",
-        call.req.method.as_str(),
-        request_target
-    );
-    for (k, v) in &call.req.headers {
-        raw_req.push_str(k);
-        raw_req.push_str(": ");
-        raw_req.push_str(v);
-        raw_req.push_str("\r\n");
-    }
-    if let Some(ref body) = call.req.body {
-        raw_req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    raw_req.push_str("\r\n");
-
-    let io_fut = async {
-        stream
-            .write_all(raw_req.as_bytes())
-            .await
-            .map_err(|_| WebError::new("connection_failed").with_retryable(false))?;
-        if let Some(ref body) = call.req.body {
-            stream
-                .write_all(body)
-                .await
-                .map_err(|_| WebError::new("connection_failed").with_retryable(false))?;
-        }
-        stream
-            .flush()
-            .await
-            .map_err(|_| WebError::new("connection_failed").with_retryable(false))?;
-        read_http1_response(stream, call.req, call.cancel).await
-    };
-
-    tokio::select! {
-        biased;
-        _ = call.cancel.cancelled() => Err((WebError::cancelled("web request cancelled"), false)),
-        res = tokio::time::timeout(call.req.operation_timeout, io_fut) => match res {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(err)) => Err((err, false)),
-            Err(_) => Err((WebError::new("connection_failed").with_retryable(true), false)),
-        }
-    }
-}
-
-fn format_host_header(host: &str, port: u16, is_https: bool) -> String {
-    let default_port = if is_https { 443 } else { 80 };
-    let base = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    if port == default_port {
-        base
-    } else {
-        format!("{base}:{port}")
-    }
-}
-
-fn build_tls_connector(extra_ca_pems: &[Vec<u8>]) -> WebResult<tokio_native_tls::TlsConnector> {
-    let mut builder = native_tls::TlsConnector::builder();
-    for pem in extra_ca_pems {
-        let cert = native_tls::Certificate::from_pem(pem)
-            .map_err(|_| WebError::config("Invalid CA certificate PEM"))?;
-        builder.add_root_certificate(cert);
-    }
-    let inner = builder
-        .build()
-        .map_err(|_| WebError::new("connection_failed"))?;
-    Ok(tokio_native_tls::TlsConnector::from(inner))
-}
-
-async fn read_connect_status(
-    stream: &mut Box<dyn AsyncReadWrite>,
-    cancel: &CancelToken,
-) -> Result<u16, (WebError, bool)> {
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while head.len() < 16 * 1024 {
-        let n = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err((WebError::cancelled("proxy handshake cancelled"), false)),
-            r = stream.read(&mut byte) => r.map_err(|_| (WebError::new("connection_failed").with_retryable(true), true))?,
-        };
-        if n == 0 {
-            return Err((WebError::new("protocol_error"), false));
-        }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            let line = std::str::from_utf8(&head)
-                .ok()
-                .and_then(|s| s.lines().next())
-                .ok_or_else(|| (WebError::new("protocol_error"), false))?;
-            let status = line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(|| (WebError::new("protocol_error"), false))?;
-            return Ok(status);
-        }
-    }
-    Err((WebError::new("protocol_error"), false))
-}
-
-async fn read_http1_response(
-    stream: Box<dyn AsyncReadWrite>,
-    req: &WebHttpRequest,
-    cancel: &CancelToken,
-) -> WebResult<WebHttpResponse> {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|_| WebError::new("connection_failed"))?;
-    if n == 0 {
-        return Err(WebError::new("protocol_error"));
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| WebError::new("protocol_error"))?;
-
-    let mut headers = BTreeMap::new();
-    let mut header_bytes = status_line.len();
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|_| WebError::new("connection_failed"))?;
-        if read == 0 {
-            return Err(WebError::new("protocol_error"));
-        }
-        header_bytes = header_bytes.saturating_add(read);
-        if header_bytes > 64 * 1024 {
-            return Err(WebError::new("protocol_error"));
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_type = headers
-        .get("content-type")
-        .cloned()
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    let location = headers.get("location").cloned();
-    let retry_after = headers.get("retry-after").cloned();
-
-    if req.allow_redirect_status && is_redirect_status(status) {
-        return Ok(WebHttpResponse {
-            status,
-            content_type,
-            location,
-            retry_after,
-            body: Vec::new(),
-        });
-    }
-    check_status_with_retry_after(status, retry_after.as_deref())?;
-
-    let encoding = headers
-        .get("content-encoding")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "identity".to_string());
-    let is_gzip = match (encoding.as_str(), req.decompress_gzip) {
-        ("identity" | "", _) => false,
-        ("gzip", true) => true,
-        _ => return Err(WebError::new("unsupported_content_encoding")),
-    };
-
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
-    let wire = if chunked {
-        read_chunked_body(&mut reader).await?
-    } else if let Some(cl_raw) = headers.get("content-length") {
-        let cl = cl_raw
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| WebError::new("protocol_error"))?;
-        if cl > BODY_LIMIT {
-            return Err(WebError::new("response_too_large"));
-        }
-        let mut buf = vec![0u8; cl];
-        reader
-            .read_exact(&mut buf)
-            .await
-            .map_err(|_| WebError::new("protocol_error"))?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let r = reader
-                .read(&mut chunk)
-                .await
-                .map_err(|_| WebError::new("connection_failed"))?;
-            if r == 0 {
-                break;
-            }
-            if buf.len().saturating_add(r) > BODY_LIMIT {
-                return Err(WebError::new("response_too_large"));
-            }
-            buf.extend_from_slice(&chunk[..r]);
-        }
-        buf
-    };
-
-    let body = if is_gzip {
-        run_blocking_io(cancel.clone(), move |_| gunzip_bounded(&wire, BODY_LIMIT))
-            .await
-            .map_err(|_| WebError::cancelled("gzip decode cancelled"))??
-    } else {
-        wire
-    };
-
-    Ok(WebHttpResponse {
-        status,
-        content_type,
-        location,
-        retry_after,
-        body,
-    })
-}
-
-async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> WebResult<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .await
-            .map_err(|_| WebError::new("protocol_error"))?;
-        if n == 0 {
-            return Err(WebError::new("protocol_error"));
-        }
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size =
-            usize::from_str_radix(size_hex, 16).map_err(|_| WebError::new("protocol_error"))?;
-        if size == 0 {
-            break;
-        }
-        if out.len().saturating_add(size) > BODY_LIMIT {
-            return Err(WebError::new("response_too_large"));
-        }
-        let start = out.len();
-        out.resize(start + size, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .await
-            .map_err(|_| WebError::new("protocol_error"))?;
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .await
-            .map_err(|_| WebError::new("protocol_error"))?;
-        if crlf != *b"\r\n" {
-            return Err(WebError::new("protocol_error"));
-        }
-    }
-    Ok(out)
 }
 
 // ============================================================================

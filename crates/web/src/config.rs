@@ -77,8 +77,8 @@ pub struct WebEgressConfig {
     pub proxy_dns: ProxyDnsMode,
     /// Whether desktop hosts (e.g. `elfin-cli`) may inherit ambient/OS HTTP proxy settings
     /// (`HTTPS_PROXY`/`HTTP_PROXY` or Windows System Proxy) when `proxy_url` is unset.
-    /// `None` lets the host decide (`elfin-cli` enables auto-detection; embedded/server hosts
-    /// stay strictly direct). Set `false` to force direct egress even when a system proxy exists.
+    /// Defaults to `None` (strictly direct egress; fail-closed). Set `true` (or pass
+    /// `--system-proxy` on CLI) to explicitly opt in.
     #[serde(default)]
     pub system_proxy: Option<bool>,
     /// When `true` and `proxy_url` is unset, allow DNS-resolved RFC 2544 `198.18.0.0/15`

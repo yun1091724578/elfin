@@ -406,7 +406,7 @@ pub fn audit_workspace_path_dacl(workspace: &Path, target: &Path) -> io::Result<
     let canonical_ws = elfin_fs::strip_verbatim_prefix(&workspace.canonicalize()?);
     let profile_name = windows_acl::workspace_profile_name(&canonical_ws)?;
     let sid = windows_acl::derive_appcontainer_sid(&profile_name)?;
-    windows_acl::audit_path_appcontainer_dacl(target, sid.as_psid())
+    windows_acl::audit_path_appcontainer_dacl(target, &sid)
 }
 
 /// Remove standing per-workspace OS sandbox ACLs (Windows AppContainer SID ACEs).

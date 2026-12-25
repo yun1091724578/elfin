@@ -27,9 +27,17 @@ const TRUST_FILE_VERSION: u32 = 1;
 /// Normalize a workspace root path string for stable cross-launch trust lookups.
 pub fn normalize_workspace_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_verbatim_prefix(&canonical)
+    let key = strip_verbatim_prefix(&canonical)
         .to_string_lossy()
-        .replace('\\', "/")
+        .replace('\\', "/");
+    #[cfg(windows)]
+    {
+        key.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        key
+    }
 }
 
 fn read_trust_file_for_write(path: &Path) -> Result<TrustFile, String> {

@@ -9,9 +9,7 @@ use elfin_cli::app::prepare_mcp_servers_with_pin_store;
 use elfin_cli::editor::{append_history_sync, load_history_sync, PromptOutcome};
 use elfin_cli::render::{HeaderState, Renderer};
 use elfin_cli::trust::trust_workspace_sync;
-use elfin_cli::{
-    bootstrap_app, CaCertSource, CliArgs, CliPlugin, CliService, ResolvedUiMode, TerminalIo,
-};
+use elfin_cli::{CaCertSource, CliArgs, CliPlugin, CliService, ResolvedUiMode, TerminalIo};
 use elfin_engine::EnginePlugin;
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::McpServerConfig;
@@ -392,10 +390,14 @@ async fn l2_trace_jsonl_uses_private_append_via_elfin_fs() {
     let io: Arc<dyn TerminalIo> = Arc::new(ScriptedIo::new(false, &[]));
     let args = CliArgs {
         workspace: None,
+        no_hooks: true,
+        no_skills: true,
         trace_jsonl: Some(trace_path.to_string_lossy().into_owned()),
         ..CliArgs::default()
     };
-    let app = bootstrap_app(&args, io).await.expect("bootstrap trace");
+    let app = elfin_cli::bootstrap_app_with_trust(&args, io, None)
+        .await
+        .expect("bootstrap trace");
     app.close().await;
 
     assert!(trace_path.is_file(), "trace.jsonl must be created");
@@ -476,16 +478,21 @@ async fn n6_mcp_pin_store_defaults_outside_workspace_and_rejects_in_workspace_ho
     // 4. bootstrap_app rejects workspace-contained settings_path AND MCP pin_store_path.
     let bad_settings_args = CliArgs {
         workspace: Some(ws.to_string_lossy().into_owned()),
+        no_hooks: true,
+        no_skills: true,
         settings_path: Some(ws.join("settings.json").to_string_lossy().into_owned()),
         ..CliArgs::default()
     };
-    let settings_err = match bootstrap_app(&bad_settings_args, Arc::clone(&io_dyn)).await {
-        Ok(app) => {
-            app.close().await;
-            panic!("workspace-contained settings_path must fail bootstrap");
-        }
-        Err(err) => err,
-    };
+    let settings_err =
+        match elfin_cli::bootstrap_app_with_trust(&bad_settings_args, Arc::clone(&io_dyn), None)
+            .await
+        {
+            Ok(app) => {
+                app.close().await;
+                panic!("workspace-contained settings_path must fail bootstrap");
+            }
+            Err(err) => err,
+        };
     assert!(
         settings_err.contains("settings_path") && settings_err.contains("inside workspace"),
         "unexpected settings_path error: {settings_err}"
@@ -493,16 +500,19 @@ async fn n6_mcp_pin_store_defaults_outside_workspace_and_rejects_in_workspace_ho
 
     let bad_mcp_args = CliArgs {
         workspace: Some(ws.to_string_lossy().into_owned()),
+        no_hooks: true,
+        no_skills: true,
         mcp_servers: vec![evil_srv],
         ..CliArgs::default()
     };
-    let mcp_err = match bootstrap_app(&bad_mcp_args, Arc::clone(&io_dyn)).await {
-        Ok(app) => {
-            app.close().await;
-            panic!("workspace-contained MCP pin_store_path must fail bootstrap");
-        }
-        Err(err) => err,
-    };
+    let mcp_err =
+        match elfin_cli::bootstrap_app_with_trust(&bad_mcp_args, Arc::clone(&io_dyn), None).await {
+            Ok(app) => {
+                app.close().await;
+                panic!("workspace-contained MCP pin_store_path must fail bootstrap");
+            }
+            Err(err) => err,
+        };
     assert!(
         mcp_err.contains("pin_store_path") && mcp_err.contains("inside workspace"),
         "unexpected mcp pin_store_path error: {mcp_err}"

@@ -49,6 +49,7 @@ pub(crate) struct ProviderFailure {
     retry_after_ms: Option<u64>,
     partial: Option<AssistantMessage>,
     withdrawn_chars: usize,
+    answer_text_exposed: bool,
     from_error_event: bool,
 }
 
@@ -134,6 +135,7 @@ fn open_provider_stream(
             retry_after_ms: classified.retry_after_ms,
             partial: None,
             withdrawn_chars: 0,
+            answer_text_exposed: false,
             from_error_event: false,
         }))
     })
@@ -262,6 +264,7 @@ pub(crate) async fn call_provider_turn(
                     retry_after_ms: None,
                     partial: failure.partial,
                     withdrawn_chars: failure.withdrawn_chars,
+                    answer_text_exposed: failure.answer_text_exposed,
                     from_error_event: false,
                 }),
                 Ok(Some(_)) => ProviderStreamOutcome::ProviderError(ProviderFailure {
@@ -273,6 +276,7 @@ pub(crate) async fn call_provider_turn(
                     retry_after_ms: None,
                     partial: failure.partial,
                     withdrawn_chars: failure.withdrawn_chars,
+                    answer_text_exposed: failure.answer_text_exposed,
                     from_error_event: false,
                 }),
             };
@@ -324,6 +328,7 @@ pub(crate) async fn call_provider_turn(
                         retry_after_ms: None,
                         partial: acc.snapshot(StopReason::Error, clock),
                         withdrawn_chars,
+                        answer_text_exposed: acc.has_exposed_answer_text(),
                         from_error_event: false,
                     });
                 }
@@ -364,6 +369,7 @@ async fn handle_provider_stream_item(
                         retry_after_ms: None,
                         partial,
                         withdrawn_chars: acc.streamed_text_chars(),
+                        answer_text_exposed: acc.has_exposed_answer_text(),
                         from_error_event: false,
                     }));
                 }
@@ -404,14 +410,20 @@ async fn handle_provider_stream_item(
                         record_partial_turn_usage(state, &partial.usage);
                         *usage_recorded = true;
                     }
+                    let effective_partial = if partial.content.is_empty() {
+                        acc.snapshot(StopReason::Error, clock).or(Some(partial))
+                    } else {
+                        Some(partial)
+                    };
                     Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                         kind: error,
                         message,
                         status,
                         provider_code,
                         retry_after_ms,
-                        partial: Some(partial),
+                        partial: effective_partial,
                         withdrawn_chars: acc.streamed_text_chars(),
+                        answer_text_exposed: acc.has_exposed_answer_text(),
                         from_error_event: true,
                     }))
                 }
@@ -433,6 +445,7 @@ async fn handle_provider_stream_item(
                 retry_after_ms: None,
                 partial,
                 withdrawn_chars: acc.streamed_text_chars(),
+                answer_text_exposed: acc.has_exposed_answer_text(),
                 from_error_event: false,
             }))
         }
@@ -443,6 +456,7 @@ async fn handle_provider_stream_item(
                 StopReason::Error
             };
             let withdrawn_chars = acc.streamed_text_chars();
+            let answer_text_exposed = acc.has_exposed_answer_text();
             let partial = acc.snapshot(stop_reason, clock);
             if !*usage_recorded {
                 add_partial_usage(state, &partial);
@@ -463,6 +477,7 @@ async fn handle_provider_stream_item(
                 retry_after_ms: classified.retry_after_ms,
                 partial,
                 withdrawn_chars,
+                answer_text_exposed,
                 from_error_event: false,
             }))
         }
@@ -492,7 +507,7 @@ pub(crate) async fn run_one_turn(
         policies: env.policies,
     };
 
-    let ephemeral_turn_hint = state.pending_thinking_truncation_hint.take();
+    let ephemeral_turn_hint = state.pending_ephemeral_turn_hint.take();
     state.last_turn_prompt_tokens = None;
     let (mut context, mut sent_bytes, mut ephemeral_projection, mut sent_heuristic_tokens) =
         match assemble_context(plan, &ctx_env, turn, state).await {
@@ -650,11 +665,18 @@ pub(crate) async fn run_one_turn(
                 retry_after_ms,
                 partial,
                 withdrawn_chars,
+                answer_text_exposed,
                 ..
             }) => {
                 // Recovery would start another request. Do not bypass admission
                 // after a partial response consumed an unknown or exhausted budget.
                 if state.budget.missing_metering() || !state.budget.has_remaining_cost_budget() {
+                    if answer_text_exposed {
+                        state
+                            .journal
+                            .persist_exposed_partial_answer_best_effort(partial.as_ref(), &message)
+                            .await;
+                    }
                     return TurnDirective::Failed {
                         error: EngineError::from_provider(kind, message),
                         partial,
@@ -668,6 +690,7 @@ pub(crate) async fn run_one_turn(
                         provider_code: provider_code.as_deref(),
                         retry_after_ms,
                         partial: partial.as_ref(),
+                        answer_text_exposed,
                         budget_aborted: state.budget.is_aborted(),
                         overflow_attempt,
                         transient_retry_attempt,
@@ -882,6 +905,15 @@ pub(crate) async fn run_one_turn(
                         continue;
                     }
                     RecoveryDecision::Fail => {
+                        if answer_text_exposed {
+                            state
+                                .journal
+                                .persist_exposed_partial_answer_best_effort(
+                                    partial.as_ref(),
+                                    &message,
+                                )
+                                .await;
+                        }
                         return TurnDirective::Failed {
                             error: EngineError::from_provider(kind, message),
                             partial,
@@ -1024,7 +1056,7 @@ async fn complete_turn(
                     .sum();
                 emit_turn_withdrawn_if_needed(turn, "thinking_truncated", withdrawn_chars, state)
                     .await;
-                state.pending_thinking_truncation_hint =
+                state.pending_ephemeral_turn_hint =
                     Some(THINKING_TRUNCATED_RECOVERY_HINT.to_string());
                 return TurnDirective::Continue;
             }

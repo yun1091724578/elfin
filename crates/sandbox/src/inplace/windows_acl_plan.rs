@@ -11,7 +11,7 @@ use super::policy::{
     SensitiveTargetKind, ToolchainDiscovery, WorkspaceGitKind,
 };
 use super::windows_acl::{
-    self, AclMutation, DIR_INHERIT_FLAGS, TOOLCHAIN_RX_MASK, WORKSPACE_RWX_MASK,
+    self, AclMutation, OwnedSid, DIR_INHERIT_FLAGS, TOOLCHAIN_RX_MASK, WORKSPACE_RWX_MASK,
 };
 use crate::error::SandboxError;
 use corin_process::{SandboxCapabilities, SandboxPolicy};
@@ -22,7 +22,6 @@ use elfin_ir::{
 };
 use std::io;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Security::PSID;
 
 /// Single-source-of-truth honest [`SandboxStatusReport`] builder shared by eager
 /// [`super::windows::WindowsInPlaceBackend`] and [`crate::DeferredInPlaceSandbox`].
@@ -93,14 +92,14 @@ pub(crate) fn build_windows_capabilities(
 
 /// Tracks newly added ACEs during setup and rolls them back in safe NTFS inheritance order
 /// (non-protected Allow ACEs first, then protected carve-outs parent-before-child) unless committed.
-pub(crate) struct AclRollbackGuard {
-    sid: PSID,
+pub(crate) struct AclRollbackGuard<'a> {
+    sid: &'a OwnedSid,
     touched: Vec<(PathBuf, bool)>,
     committed: bool,
 }
 
-impl AclRollbackGuard {
-    pub(crate) fn new(sid: PSID) -> Self {
+impl<'a> AclRollbackGuard<'a> {
+    pub(crate) fn new(sid: &'a OwnedSid) -> Self {
         Self {
             sid,
             touched: Vec::new(),
@@ -123,7 +122,7 @@ impl AclRollbackGuard {
     }
 }
 
-impl Drop for AclRollbackGuard {
+impl Drop for AclRollbackGuard<'_> {
     fn drop(&mut self) {
         if self.committed {
             return;
@@ -146,7 +145,7 @@ impl Drop for AclRollbackGuard {
 /// Planned protected `.git` read-only carve-out mutation `(git_path, is_dir, will_add_protection)`.
 pub(crate) fn check_pending_git_carveout(
     canonical_workspace: &Path,
-    sid: PSID,
+    sid: &OwnedSid,
     policy: &SensitivePathPolicy,
 ) -> io::Result<Option<(PathBuf, bool, bool)>> {
     if policy
@@ -178,7 +177,7 @@ pub(crate) fn check_pending_git_carveout(
 /// Collect sensitive targets that still require a protected Deny ACE `(path, is_dir, will_add_protection)`.
 pub(crate) fn collect_pending_deny_targets(
     targets: &[SensitiveTarget],
-    sid: PSID,
+    sid: &OwnedSid,
 ) -> io::Result<Vec<(PathBuf, bool, bool)>> {
     let mut pending = Vec::new();
     for target in targets {
@@ -214,8 +213,8 @@ pub(crate) fn collect_pending_deny_targets(
 
 pub(crate) fn apply_pending_git_carveout(
     pending: Option<&(PathBuf, bool, bool)>,
-    sid: PSID,
-    rollback: &mut AclRollbackGuard,
+    sid: &OwnedSid,
+    rollback: &mut AclRollbackGuard<'_>,
 ) -> io::Result<()> {
     let Some((git_path, is_dir, _)) = pending else {
         return Ok(());
@@ -231,8 +230,8 @@ pub(crate) fn apply_pending_git_carveout(
 
 pub(crate) fn apply_pending_deny_targets(
     pending: &[(PathBuf, bool, bool)],
-    sid: PSID,
-    rollback: &mut AclRollbackGuard,
+    sid: &OwnedSid,
+    rollback: &mut AclRollbackGuard<'_>,
 ) -> io::Result<()> {
     for (path, is_dir, _) in pending {
         let mut_res = windows_acl::ensure_deny_ace(path, sid, *is_dir)?;
@@ -245,7 +244,7 @@ pub(crate) fn apply_pending_deny_targets(
 /// RX ACE so WAL recording happens BEFORE any `SetNamedSecurityInfoW` call.
 pub(crate) fn select_toolchain_rx_targets(
     dirs: &[PathBuf],
-    sid: PSID,
+    sid: &OwnedSid,
     policy: &SensitivePathPolicy,
 ) -> Vec<PathBuf> {
     let home = user_home_dir();
@@ -260,8 +259,8 @@ pub(crate) fn select_toolchain_rx_targets(
         {
             continue;
         }
-        if let Some(ref pkg_buf) = app_pkg_sid {
-            if windows_acl::path_already_has_rx_for_sid(dir, pkg_buf.as_ptr() as _, true) {
+        if let Some(ref pkg_sid) = app_pkg_sid {
+            if windows_acl::path_already_has_rx_for_sid(dir, pkg_sid, true) {
                 continue;
             }
         }
@@ -277,8 +276,8 @@ pub(crate) fn select_toolchain_rx_targets(
 
 pub(crate) fn apply_selected_toolchain_rx_aces(
     dirs: &[PathBuf],
-    sid: PSID,
-    rollback: &mut AclRollbackGuard,
+    sid: &OwnedSid,
+    rollback: &mut AclRollbackGuard<'_>,
 ) {
     for dir in dirs {
         if let Ok(true) =
@@ -292,7 +291,7 @@ pub(crate) fn apply_selected_toolchain_rx_aces(
 /// Filter validated explicit writable `extra_write_dirs` that require an RWX ACE before WAL write.
 pub(crate) fn select_extra_write_rwx_targets(
     dirs: &[PathBuf],
-    sid: PSID,
+    sid: &OwnedSid,
     policy: &SensitivePathPolicy,
 ) -> Vec<PathBuf> {
     let home = user_home_dir();
@@ -318,8 +317,8 @@ pub(crate) fn select_extra_write_rwx_targets(
 
 pub(crate) fn apply_selected_extra_write_rwx_aces(
     dirs: &[PathBuf],
-    sid: PSID,
-    rollback: &mut AclRollbackGuard,
+    sid: &OwnedSid,
+    rollback: &mut AclRollbackGuard<'_>,
 ) -> io::Result<()> {
     for dir in dirs {
         if windows_acl::ensure_allow_ace(dir, sid, WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS)? {
@@ -335,7 +334,7 @@ pub(crate) fn ensure_extra_dir_acl(
     canonical_workspace: &Path,
     dir: &Path,
     writable: bool,
-    sid: PSID,
+    sid: &OwnedSid,
     extra_deny_paths: &[String],
     acl_lease: Option<&WorkspaceAclLease>,
 ) -> Result<Option<(PathBuf, bool)>, SandboxError> {
@@ -377,7 +376,7 @@ pub(crate) fn ensure_extra_dir_acl(
 pub(crate) fn plan_explicit_extra_dirs(
     canonical_workspace: &Path,
     config: &InPlaceSandboxConfig,
-    sid: PSID,
+    sid: &OwnedSid,
     policy: &SensitivePathPolicy,
 ) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let home = user_home_dir();
@@ -417,7 +416,7 @@ pub(crate) fn plan_explicit_extra_dirs(
 pub(crate) struct InitialWorkspaceAclPlan<'a> {
     pub ws_id: &'a str,
     pub canonical_workspace: &'a Path,
-    pub sid: PSID,
+    pub sid: &'a OwnedSid,
     pub pending_git: Option<&'a (PathBuf, bool, bool)>,
     pub pending_denies: &'a [(PathBuf, bool, bool)],
     pub explicit_read_targets: &'a [PathBuf],
@@ -427,11 +426,11 @@ pub(crate) struct InitialWorkspaceAclPlan<'a> {
 /// Phase 2 (WAL durability) + Phase 3 (safe-ordered NTFS mutation with rollback guard).
 /// Returns an uncommitted [`AclRollbackGuard`] so the caller can complete post-ACL setup
 /// (such as private temp dir creation) before committing.
-pub(crate) fn apply_initial_workspace_acls(
+pub(crate) fn apply_initial_workspace_acls<'a>(
     lease_store: &WorkspaceAclLeaseStore,
     coord_lock: &elfin_fs::FileLockGuard,
-    plan: &InitialWorkspaceAclPlan<'_>,
-) -> Result<AclRollbackGuard, SandboxError> {
+    plan: &InitialWorkspaceAclPlan<'a>,
+) -> Result<AclRollbackGuard<'a>, SandboxError> {
     let mut wal_entries: Vec<(PathBuf, bool)> = Vec::with_capacity(
         1 + usize::from(plan.pending_git.is_some())
             + plan.pending_denies.len()
@@ -544,7 +543,7 @@ where
 /// protected descendants are deferred rather than exposing an inheritance-reflow window.
 pub(crate) fn apply_manifest_teardown(
     entries: &[AclManifestEntry],
-    sid: PSID,
+    sid: &OwnedSid,
 ) -> Vec<(AclManifestEntry, io::Error)> {
     apply_manifest_teardown_with(entries, |path, restore_unprotected| {
         windows_acl::revoke_sid_aces_with_protection(path, sid, restore_unprotected)
@@ -565,7 +564,7 @@ pub(crate) fn cleanup_workspace_acls_windows_with_extra_denies(
     let (manifest, coord) = store.claim_cleanup(&ws_id)?;
     let mut errors: Vec<String> = Vec::new();
     if let Some(m) = manifest {
-        let failed = apply_manifest_teardown(&m.entries, sid.as_psid());
+        let failed = apply_manifest_teardown(&m.entries, &sid);
         let mut remaining = Vec::with_capacity(failed.len());
         for (entry, err) in failed {
             errors.push(format!("{}: {err}", entry.path));
@@ -577,7 +576,7 @@ pub(crate) fn cleanup_workspace_acls_windows_with_extra_denies(
     // Fallback scan revokes any orphaned ACEs not recorded in the manifest (e.g. from older Elfin
     // versions or manually deleted manifests). Always revoke workspace root first so `.git` and
     // sensitive files never re-inherit Allow ACEs.
-    if let Err(err) = windows_acl::revoke_sid_aces(&canonical_ws, sid.as_psid()) {
+    if let Err(err) = windows_acl::revoke_sid_aces(&canonical_ws, &sid) {
         errors.push(format!("{}: {err}", canonical_ws.display()));
     }
     if matches!(
@@ -585,7 +584,7 @@ pub(crate) fn cleanup_workspace_acls_windows_with_extra_denies(
         WorkspaceGitKind::Directory | WorkspaceGitKind::File
     ) {
         let git_path = canonical_ws.join(".git");
-        if let Err(err) = windows_acl::revoke_sid_aces(&git_path, sid.as_psid()) {
+        if let Err(err) = windows_acl::revoke_sid_aces(&git_path, &sid) {
             errors.push(format!("{}: {err}", git_path.display()));
         }
     }
@@ -593,13 +592,12 @@ pub(crate) fn cleanup_workspace_acls_windows_with_extra_denies(
     if let Ok(targets) = scanner.scan_workspace(&canonical_ws) {
         for target in targets {
             if let Some(canon) = &target.canonical_path {
-                if let Err(err) = windows_acl::revoke_sid_aces(canon, sid.as_psid()) {
+                if let Err(err) = windows_acl::revoke_sid_aces(canon, &sid) {
                     errors.push(format!("{}: {err}", canon.display()));
                 }
             }
             if !target.escapes_workspace {
-                if let Err(err) = windows_acl::revoke_sid_aces(&target.lexical_path, sid.as_psid())
-                {
+                if let Err(err) = windows_acl::revoke_sid_aces(&target.lexical_path, &sid) {
                     errors.push(format!("{}: {err}", target.lexical_path.display()));
                 }
             }
@@ -841,7 +839,7 @@ mod tests {
 
         let profile = windows_acl::workspace_profile_name(&dir).unwrap();
         let sid = windows_acl::ensure_appcontainer_profile(&profile).unwrap();
-        let psid = sid.as_psid();
+        let psid = &sid;
 
         assert!(
             windows_acl::ensure_deny_ace(&hooks_dir, psid, true)

@@ -67,7 +67,24 @@ pub const TOOLCHAIN_RX_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 pub const DIR_INHERIT_FLAGS: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
 
 /// RAII wrapper for a Win32 `LocalAlloc`-allocated buffer freed via `LocalFree`.
-pub struct LocalBuffer(pub *mut c_void);
+pub struct LocalBuffer(*mut c_void);
+
+impl LocalBuffer {
+    /// SAFETY: `ptr` must be null or allocated by a Win32 API owned for release via `LocalFree`.
+    pub(crate) unsafe fn from_raw(ptr: *mut c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+/// Opaque RAII wrapper for a validated Win32 well-known SID buffer (e.g. `ALL APPLICATION PACKAGES`).
+#[derive(Debug, Clone)]
+pub struct WellKnownSid(Vec<u8>);
+
+impl WellKnownSid {
+    fn as_psid(&self) -> PSID {
+        self.0.as_ptr() as PSID
+    }
+}
 
 impl Drop for LocalBuffer {
     fn drop(&mut self) {
@@ -288,7 +305,7 @@ pub fn is_path_dacl_protected(path: &Path) -> io::Result<bool> {
 /// O(1) read-only check whether `path` still needs an explicit Allow ACE for `sid`.
 pub fn path_needs_allow_ace(
     path: &Path,
-    sid: PSID,
+    sid: &OwnedSid,
     mask: u32,
     inheritance: u32,
 ) -> io::Result<bool> {
@@ -297,34 +314,42 @@ pub fn path_needs_allow_ace(
     }
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, _sd_guard) = query_file_dacl(&wide_path)?;
-    Ok(!dacl_has_explicit_allow(dacl, sid, mask, inheritance as u8))
+    Ok(!dacl_has_explicit_allow(
+        dacl,
+        sid.as_psid(),
+        mask,
+        inheritance as u8,
+    ))
 }
 
 /// O(1) read-only check whether `path` still needs a protected RX carve-out ACE for `sid`.
-pub fn path_needs_readonly_carveout(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool> {
+pub fn path_needs_readonly_carveout(path: &Path, sid: &OwnedSid, is_dir: bool) -> io::Result<bool> {
+    let psid = sid.as_psid();
     let inherit = if is_dir { DIR_INHERIT_FLAGS } else { 0 };
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
     let already_ok = is_sd_dacl_protected(sd_guard.0)
-        && dacl_has_explicit_allow(dacl, sid, TOOLCHAIN_RX_MASK, inherit as u8)
-        && !dacl_has_write_or_delete_allow_for_sid(dacl, sid);
+        && dacl_has_explicit_allow(dacl, psid, TOOLCHAIN_RX_MASK, inherit as u8)
+        && !dacl_has_write_or_delete_allow_for_sid(dacl, psid);
     Ok(!already_ok)
 }
 
 /// O(1) read-only check whether `path` still needs a protected Deny ACE for `sid`.
-pub fn path_needs_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool> {
+pub fn path_needs_deny_ace(path: &Path, sid: &OwnedSid, is_dir: bool) -> io::Result<bool> {
+    let psid = sid.as_psid();
     let inherit = if is_dir { DIR_INHERIT_FLAGS } else { 0 };
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
     let already_ok = is_sd_dacl_protected(sd_guard.0)
-        && !dacl_has_any_allow_for_sid(dacl, sid)
-        && dacl_has_explicit_deny(dacl, sid, inherit as u8);
+        && !dacl_has_any_allow_for_sid(dacl, psid)
+        && dacl_has_explicit_deny(dacl, psid, inherit as u8);
     Ok(!already_ok)
 }
 
 /// Inspect the real Win32 NTFS DACL on `path` relative to `sid` (checking any AppContainer ACE,
 /// `SE_DACL_PROTECTED`, and count of non-inherited explicit ACEs).
-pub fn audit_path_appcontainer_dacl(path: &Path, sid: PSID) -> io::Result<PathDaclAudit> {
+pub fn audit_path_appcontainer_dacl(path: &Path, sid: &OwnedSid) -> io::Result<PathDaclAudit> {
+    let psid = sid.as_psid();
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
     let dacl_protected = is_sd_dacl_protected(sd_guard.0);
@@ -333,7 +358,7 @@ pub fn audit_path_appcontainer_dacl(path: &Path, sid: PSID) -> io::Result<PathDa
     if !dacl.is_null() {
         let count = get_acl_ace_count(dacl);
         for idx in 0..count {
-            if ace_matches_sid(dacl, idx, sid, true) {
+            if ace_matches_sid(dacl, idx, psid, true) {
                 has_appcontainer_ace = true;
             }
             if !ace_is_inherited(dacl, idx) {
@@ -372,37 +397,63 @@ fn query_file_dacl(wide_path: &[u16]) -> io::Result<(*mut ACL, LocalBuffer)> {
 
 /// Apply an idempotent explicit `GRANT_ACCESS` ACE for `sid` on `path`.
 /// Returns `Ok(true)` if the DACL was modified, `Ok(false)` on O(1) fast-path skip.
-pub fn ensure_allow_ace(path: &Path, sid: PSID, mask: u32, inheritance: u32) -> io::Result<bool> {
+pub fn ensure_allow_ace(
+    path: &Path,
+    sid: &OwnedSid,
+    mask: u32,
+    inheritance: u32,
+) -> io::Result<bool> {
     if is_drive_or_fs_root(path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing to modify ACL on root path: {}", path.display()),
         ));
     }
+    let psid = sid.as_psid();
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, _sd_guard) = query_file_dacl(&wide_path)?;
 
-    if dacl_has_explicit_allow(dacl, sid, mask, inheritance as u8) {
+    if dacl_has_explicit_allow(dacl, psid, mask, inheritance as u8) {
         return Ok(false);
     }
 
-    let ea = build_explicit_access(sid, mask, SET_ACCESS, inheritance);
+    let ea = build_explicit_access(psid, mask, SET_ACCESS, inheritance);
     apply_explicit_access(&wide_path, dacl, &ea)?;
     Ok(true)
 }
 
 /// Apply an idempotent read-only (`TOOLCHAIN_RX_MASK`) carve-out for `AppContainerSid` on a
-/// workspace-internal directory such as `.git`, preventing the AppContainer from inheriting
-/// workspace write/delete permissions into `.git` while keeping host user ACEs 100% intact.
-pub fn ensure_readonly_carveout_ace(path: &Path, sid: PSID) -> io::Result<AclMutation> {
-    ensure_readonly_carveout_ace_with_inherit(path, sid, DIR_INHERIT_FLAGS)
+/// workspace-internal directory such as `.git`.
+pub fn ensure_readonly_carveout_ace(path: &Path, sid: &OwnedSid) -> io::Result<AclMutation> {
+    ensure_readonly_carveout_ace_with_inherit(path, sid.as_psid(), DIR_INHERIT_FLAGS)
 }
 
 /// Apply an idempotent read-only (`TOOLCHAIN_RX_MASK`) carve-out for `AppContainerSid` on a
-/// workspace-internal regular file (such as a Git worktree/submodule `.git` file) WITHOUT
-/// `DIR_INHERIT_FLAGS`.
-pub fn ensure_readonly_file_carveout_ace(path: &Path, sid: PSID) -> io::Result<AclMutation> {
-    ensure_readonly_carveout_ace_with_inherit(path, sid, 0)
+/// workspace-internal regular file (such as a Git worktree/submodule `.git` file).
+pub fn ensure_readonly_file_carveout_ace(path: &Path, sid: &OwnedSid) -> io::Result<AclMutation> {
+    ensure_readonly_carveout_ace_with_inherit(path, sid.as_psid(), 0)
+}
+
+fn strip_sid_aces_for_protection(dacl: *mut ACL, sid: PSID) -> io::Result<()> {
+    if dacl.is_null() {
+        return Ok(());
+    }
+    let ace_count = get_acl_ace_count(dacl);
+    let mut to_delete = Vec::new();
+    for idx in 0..ace_count {
+        if ace_matches_sid(dacl, idx, sid, true) {
+            to_delete.push(idx);
+        } else {
+            clear_inherited_flag_on_ace(dacl, idx);
+        }
+    }
+    for idx in to_delete.into_iter().rev() {
+        // SAFETY: `dacl` is a valid mutable ACL inside `sd` and `idx < AceCount`.
+        unsafe {
+            ok_bool(DeleteAce(dacl, idx))?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_readonly_carveout_ace_with_inherit(
@@ -430,24 +481,7 @@ fn ensure_readonly_carveout_ace_with_inherit(
         return Ok(AclMutation::default());
     }
 
-    if !dacl.is_null() {
-        let ace_count = get_acl_ace_count(dacl);
-        let mut to_delete = Vec::new();
-        for idx in 0..ace_count {
-            if ace_matches_sid(dacl, idx, sid, true) {
-                to_delete.push(idx);
-            } else {
-                clear_inherited_flag_on_ace(dacl, idx);
-            }
-        }
-        for idx in to_delete.into_iter().rev() {
-            // SAFETY: `dacl` is a valid mutable ACL inside `sd` and `idx < AceCount`.
-            unsafe {
-                ok_bool(DeleteAce(dacl, idx))?;
-            }
-        }
-    }
-
+    strip_sid_aces_for_protection(dacl, sid)?;
     let ea = build_explicit_access(sid, TOOLCHAIN_RX_MASK, GRANT_ACCESS, inherit);
     apply_explicit_access_with_info(
         &wide_path,
@@ -463,10 +497,8 @@ fn ensure_readonly_carveout_ace_with_inherit(
 
 /// Apply an idempotent AppContainer isolation carve-out on a sensitive workspace target:
 /// strips any `AppContainerSid` Allow ACE (preserving all host trustee ACEs verbatim), adds an
-/// explicit `DENY_ACCESS` (`FILE_ALL_ACCESS`) ACE, and marks `PROTECTED_DACL_SECURITY_INFORMATION`
-/// so workspace root `OICI` Allow ACEs cannot re-inherit (Windows `SeAccessCheck` AppContainer
-/// pass requires stripping Package SID Allow ACEs alongside Deny). Returns O(1) no-op if already set.
-pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMutation> {
+/// explicit `DENY_ACCESS` (`FILE_ALL_ACCESS`) ACE, and marks `PROTECTED_DACL_SECURITY_INFORMATION`.
+pub fn ensure_deny_ace(path: &Path, sid: &OwnedSid, is_dir: bool) -> io::Result<AclMutation> {
     if is_drive_or_fs_root(path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -476,6 +508,7 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMu
             ),
         ));
     }
+    let sid = sid.as_psid();
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
 
@@ -488,29 +521,7 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMu
         return Ok(AclMutation::default());
     }
 
-    // Remove ALL existing ACEs (inherited or explicit) matching `AppContainerSid` ONLY, keeping
-    // Owner/Users/Administrators/SYSTEM ACEs 100% intact, and clear `INHERITED_ACE` on the kept
-    // host ACEs so they survive `PROTECTED_DACL_SECURITY_INFORMATION` as explicit ACEs.
-    if !dacl.is_null() {
-        let ace_count = get_acl_ace_count(dacl);
-        let mut to_delete = Vec::new();
-        for idx in 0..ace_count {
-            if ace_matches_sid(dacl, idx, sid, true) {
-                to_delete.push(idx);
-            } else {
-                clear_inherited_flag_on_ace(dacl, idx);
-            }
-        }
-        for idx in to_delete.into_iter().rev() {
-            // SAFETY: `dacl` is a valid mutable ACL inside `sd` and `idx < AceCount`.
-            unsafe {
-                ok_bool(DeleteAce(dacl, idx))?;
-            }
-        }
-    }
-
-    // Add explicit `DENY_ACCESS` (`FILE_ALL_ACCESS`) for `AppContainerSid` ONLY (avoiding
-    // `GENERIC_ALL` split-ACE churn so subsequent checks hit the O(1) fast-path skip).
+    strip_sid_aces_for_protection(dacl, sid)?;
     let ea = build_explicit_access(sid, FILE_ALL_ACCESS, DENY_ACCESS, inherit);
     apply_explicit_access_with_info(
         &wide_path,
@@ -524,7 +535,7 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMu
     })
 }
 
-pub fn create_all_app_packages_sid() -> io::Result<Vec<u8>> {
+pub fn create_all_app_packages_sid() -> io::Result<WellKnownSid> {
     let mut buf = vec![0u8; MAX_WELL_KNOWN_SID_SIZE];
     let mut size = buf.len() as u32;
     // SAFETY: `buf` is sized to hold `WinBuiltinAnyPackageSid` (`S-1-15-2-1`).
@@ -537,10 +548,10 @@ pub fn create_all_app_packages_sid() -> io::Result<Vec<u8>> {
         ))?;
     }
     buf.truncate(size as usize);
-    Ok(buf)
+    Ok(WellKnownSid(buf))
 }
 
-pub fn path_already_has_rx_for_sid(path: &Path, sid: PSID, allow_inherited: bool) -> bool {
+pub fn path_already_has_rx_for_sid(path: &Path, sid: &WellKnownSid, allow_inherited: bool) -> bool {
     let Ok(wide_path) = encode_wide(strip_verbatim_prefix(path)) else {
         return false;
     };
@@ -549,28 +560,27 @@ pub fn path_already_has_rx_for_sid(path: &Path, sid: PSID, allow_inherited: bool
     };
     dacl_has_allow(
         dacl,
-        sid,
+        sid.as_psid(),
         TOOLCHAIN_RX_MASK,
         DIR_INHERIT_FLAGS as u8,
         allow_inherited,
     )
 }
 
-/// Remove ALL explicit (non-inherited) Allow and Deny ACEs for `sid` from `path`, leaving every
-/// other trustee (Owner, Users, Administrators, SYSTEM, Everyone) AND any pre-existing
-/// `SE_DACL_PROTECTED` protection state untouched.
-pub fn revoke_sid_aces(path: &Path, sid: PSID) -> io::Result<bool> {
+/// Remove ALL explicit (non-inherited) Allow and Deny ACEs for `sid` from `path`.
+pub fn revoke_sid_aces(path: &Path, sid: &OwnedSid) -> io::Result<bool> {
     revoke_sid_aces_with_protection(path, sid, false)
 }
 
 pub fn revoke_sid_aces_with_protection(
     path: &Path,
-    sid: PSID,
+    sid: &OwnedSid,
     restore_unprotected: bool,
 ) -> io::Result<bool> {
     if is_drive_or_fs_root(path) || !path.exists() {
         return Ok(false);
     }
+    let sid = sid.as_psid();
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
     let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
     if dacl.is_null() {
@@ -734,27 +744,12 @@ fn clear_inherited_flag_on_ace(dacl: *mut ACL, index: u32) {
 }
 
 fn dacl_has_any_allow_for_sid(dacl: *const ACL, sid: PSID) -> bool {
-    let count = get_acl_ace_count(dacl);
-    for idx in 0..count {
-        let mut ace_ptr: *mut c_void = null_mut();
-        // SAFETY: `idx < count` on valid `dacl`.
-        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-            continue;
-        }
-        // SAFETY: ACE header precedes `ACCESS_ALLOWED_ACE`.
-        unsafe {
-            let header = &*ace_ptr.cast::<ACE_HEADER>();
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-                continue;
-            }
-            let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
-            let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-            if EqualSid(ace_sid, sid) != 0 {
-                return true;
-            }
-        }
-    }
-    false
+    (0..get_acl_ace_count(dacl)).any(|idx| {
+        extract_ace_fields(dacl, idx).is_some_and(|(ty, _, _, ace_sid)| {
+            // SAFETY: Both `ace_sid` and `sid` point to valid live SID buffers.
+            ty == ACCESS_ALLOWED_ACE_TYPE && unsafe { EqualSid(ace_sid, sid) != 0 }
+        })
+    })
 }
 
 fn get_acl_ace_count(dacl: *const ACL) -> u32 {
@@ -915,31 +910,14 @@ fn ace_covered_by_parent_inheritance(
 }
 
 fn ace_matches_sid(dacl: *const ACL, index: u32, sid: PSID, include_inherited: bool) -> bool {
-    let mut ace_ptr: *mut c_void = null_mut();
-    // SAFETY: `index` is bounded by `AceCount` queried from `dacl`.
-    if unsafe { GetAce(dacl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+    let Some((_, flags, _, ace_sid)) = extract_ace_fields(dacl, index) else {
+        return false;
+    };
+    if !include_inherited && (flags & (INHERITED_ACE as u8)) != 0 {
         return false;
     }
-    // SAFETY: Every ACE begins with `ACE_HEADER`; Allow/Deny ACEs have identical `SidStart` offset.
-    unsafe {
-        let header = &*ace_ptr.cast::<ACE_HEADER>();
-        if !include_inherited && (header.AceFlags & (INHERITED_ACE as u8)) != 0 {
-            return false;
-        }
-        match header.AceType {
-            ACCESS_ALLOWED_ACE_TYPE => {
-                let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
-                let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-                EqualSid(ace_sid, sid) != 0
-            }
-            ACCESS_DENIED_ACE_TYPE => {
-                let ace = ace_ptr.cast::<ACCESS_DENIED_ACE>();
-                let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-                EqualSid(ace_sid, sid) != 0
-            }
-            _ => false,
-        }
-    }
+    // SAFETY: Both `ace_sid` and `sid` point to valid live SID buffers.
+    unsafe { EqualSid(ace_sid, sid) != 0 }
 }
 
 fn dacl_has_explicit_allow(dacl: *const ACL, sid: PSID, mask: u32, required_inherit: u8) -> bool {
@@ -953,34 +931,19 @@ fn dacl_has_allow(
     required_inherit: u8,
     allow_inherited: bool,
 ) -> bool {
-    let count = get_acl_ace_count(dacl);
-    for idx in 0..count {
-        let mut ace_ptr: *mut c_void = null_mut();
-        // SAFETY: `idx < count` on valid `dacl`.
-        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-            continue;
-        }
-        // SAFETY: ACE header precedes `ACCESS_ALLOWED_ACE` fields.
-        unsafe {
-            let header = &*ace_ptr.cast::<ACE_HEADER>();
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE
-                || (header.AceFlags & (INHERIT_ONLY_ACE as u8)) != 0
-                || (!allow_inherited && (header.AceFlags & (INHERITED_ACE as u8)) != 0)
-                || (header.AceFlags & required_inherit) != required_inherit
-            {
-                continue;
-            }
-            let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
-            let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-            if EqualSid(ace_sid, sid) != 0
-                && ((*ace).Mask & mask) == mask
-                && (allow_inherited || ((*ace).Mask & FORBIDDEN_APPCONTAINER_ALLOW_BITS) == 0)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    (0..get_acl_ace_count(dacl)).any(|idx| {
+        let Some((ty, flags, ace_mask, ace_sid)) = extract_ace_fields(dacl, idx) else {
+            return false;
+        };
+        ty == ACCESS_ALLOWED_ACE_TYPE
+            && (flags & (INHERIT_ONLY_ACE as u8)) == 0
+            && (allow_inherited || (flags & (INHERITED_ACE as u8)) == 0)
+            && (flags & required_inherit) == required_inherit
+            && (ace_mask & mask) == mask
+            && (allow_inherited || (ace_mask & FORBIDDEN_APPCONTAINER_ALLOW_BITS) == 0)
+            // SAFETY: Both `ace_sid` and `sid` point to valid live SID buffers.
+            && unsafe { EqualSid(ace_sid, sid) != 0 }
+    })
 }
 
 fn dacl_has_write_or_delete_allow_for_sid(dacl: *const ACL, sid: PSID) -> bool {
@@ -993,57 +956,30 @@ fn dacl_has_write_or_delete_allow_for_sid(dacl: *const ACL, sid: PSID) -> bool {
         | FORBIDDEN_APPCONTAINER_ALLOW_BITS
         | GENERIC_WRITE
         | GENERIC_ALL;
-    let count = get_acl_ace_count(dacl);
-    for idx in 0..count {
-        let mut ace_ptr: *mut c_void = null_mut();
-        // SAFETY: `idx < count` on valid `dacl`.
-        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-            continue;
-        }
-        // SAFETY: ACE header precedes `ACCESS_ALLOWED_ACE` fields.
-        unsafe {
-            let header = &*ace_ptr.cast::<ACE_HEADER>();
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-                continue;
-            }
-            let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
-            let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-            if EqualSid(ace_sid, sid) != 0 && ((*ace).Mask & WRITE_OR_DELETE_MASK) != 0 {
-                return true;
-            }
-        }
-    }
-    false
+    (0..get_acl_ace_count(dacl)).any(|idx| {
+        extract_ace_fields(dacl, idx).is_some_and(|(ty, _, mask, ace_sid)| {
+            ty == ACCESS_ALLOWED_ACE_TYPE
+                && (mask & WRITE_OR_DELETE_MASK) != 0
+                // SAFETY: Both `ace_sid` and `sid` point to valid live SID buffers.
+                && unsafe { EqualSid(ace_sid, sid) != 0 }
+        })
+    })
 }
 
 fn dacl_has_explicit_deny(dacl: *const ACL, sid: PSID, required_inherit: u8) -> bool {
     let required_bits = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-    let count = get_acl_ace_count(dacl);
-    for idx in 0..count {
-        let mut ace_ptr: *mut c_void = null_mut();
-        // SAFETY: `idx < count` on valid `dacl`.
-        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-            continue;
-        }
-        // SAFETY: ACE header precedes `ACCESS_DENIED_ACE` fields.
-        unsafe {
-            let header = &*ace_ptr.cast::<ACE_HEADER>();
-            if header.AceType != ACCESS_DENIED_ACE_TYPE
-                || (header.AceFlags & (INHERIT_ONLY_ACE as u8)) != 0
-                || (header.AceFlags & (INHERITED_ACE as u8)) != 0
-                || (header.AceFlags & required_inherit) != required_inherit
-            {
-                continue;
-            }
-            let ace = ace_ptr.cast::<ACCESS_DENIED_ACE>();
-            let ace_sid = std::ptr::addr_of!((*ace).SidStart) as PSID;
-            let norm_mask = normalize_file_rights_mask((*ace).Mask);
-            if EqualSid(ace_sid, sid) != 0 && (norm_mask & required_bits) == required_bits {
-                return true;
-            }
-        }
-    }
-    false
+    (0..get_acl_ace_count(dacl)).any(|idx| {
+        let Some((ty, flags, mask, ace_sid)) = extract_ace_fields(dacl, idx) else {
+            return false;
+        };
+        ty == ACCESS_DENIED_ACE_TYPE
+            && (flags & (INHERIT_ONLY_ACE as u8)) == 0
+            && (flags & (INHERITED_ACE as u8)) == 0
+            && (flags & required_inherit) == required_inherit
+            && (normalize_file_rights_mask(mask) & required_bits) == required_bits
+            // SAFETY: Both `ace_sid` and `sid` point to valid live SID buffers.
+            && unsafe { EqualSid(ace_sid, sid) != 0 }
+    })
 }
 
 pub(super) fn single_link_file(file: &std::fs::File) -> bool {

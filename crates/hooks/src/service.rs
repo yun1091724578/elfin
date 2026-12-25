@@ -252,7 +252,10 @@ impl HooksService {
                     trusted: true,
                     project_file: Some(proj_file.display().to_string()),
                     sha256: Some(sha.clone()),
-                    message: format!("trusted project hooks ({})", &sha[..12.min(sha.len())]),
+                    message: format!(
+                        "trusted project hooks ({})",
+                        elfin_ir::short_sha_prefix(&sha)
+                    ),
                 },
                 Err(err) => HookTrustResult {
                     trusted: false,

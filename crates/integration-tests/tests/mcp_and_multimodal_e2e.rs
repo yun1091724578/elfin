@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const ONE_BY_ONE_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -186,18 +187,25 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     let script_path = write_mcp_server_script(&tmp.0);
 
     // Ensure secret env var is present in parent process so env_probe proves isolation.
+    let env_lock = ENV_LOCK.lock().await;
     let prev_openai_key = std::env::var_os("OPENAI_API_KEY");
     std::env::set_var("OPENAI_API_KEY", "sk-secret-parent-should-not-leak");
-    struct RestoreOpenAiKey(Option<std::ffi::OsString>);
+    struct RestoreOpenAiKey {
+        prev: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
     impl Drop for RestoreOpenAiKey {
         fn drop(&mut self) {
-            match self.0.take() {
+            match self.prev.take() {
                 Some(v) => std::env::set_var("OPENAI_API_KEY", v),
                 None => std::env::remove_var("OPENAI_API_KEY"),
             }
         }
     }
-    let _env_guard = RestoreOpenAiKey(prev_openai_key);
+    let _env_guard = RestoreOpenAiKey {
+        prev: prev_openai_key,
+        _lock: env_lock,
+    };
 
     let local_tools = Arc::new(
         ToolsService::new(

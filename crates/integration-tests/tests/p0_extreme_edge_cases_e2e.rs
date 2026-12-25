@@ -298,7 +298,10 @@ fn ext_b1_scope_caps_count_and_total_path_bytes_keeping_newest_files() {
         })
         .collect();
     let scope_short = ToolExecutionScope::default().with_read_fingerprints(&short_msgs);
-    assert_eq!(scope_short.read_fingerprints.len(), MAX_SCOPE_READ_FINGERPRINTS);
+    assert_eq!(
+        scope_short.read_fingerprints.len(),
+        MAX_SCOPE_READ_FINGERPRINTS
+    );
     assert_eq!(scope_short.read_fingerprints[0].path, "src/file_0088.rs");
     assert_eq!(
         scope_short.read_fingerprints.last().unwrap().path,
@@ -336,9 +339,7 @@ fn ext_b1_scope_caps_count_and_total_path_bytes_keeping_newest_files() {
         total_bytes <= MAX_SCOPE_READ_TOTAL_PATH_BYTES,
         "total path bytes {total_bytes} exceeded cap {MAX_SCOPE_READ_TOTAL_PATH_BYTES}"
     );
-    assert!(
-        scope_long.read_fingerprints.len() < 120 && !scope_long.read_fingerprints.is_empty()
-    );
+    assert!(scope_long.read_fingerprints.len() < 120 && !scope_long.read_fingerprints.is_empty());
     assert!(
         scope_long
             .read_fingerprints
@@ -414,7 +415,10 @@ async fn ext_b2_unicode_bom_crlf_survives_cold_resume_and_catches_single_byte_dr
     );
     let sess2 = engine2.get_session("s-ext-b2").await.unwrap();
     let (err2, text2) = tool_result_texts(&sess2.messages, "c2");
-    assert!(!err2, "cold resume edit on CJK+BOM+CRLF must succeed: {text2}");
+    assert!(
+        !err2,
+        "cold resume edit on CJK+BOM+CRLF must succeed: {text2}"
+    );
     let after_edit = std::fs::read(&full_path).unwrap();
     assert_eq!(
         after_edit,
@@ -539,7 +543,10 @@ async fn ext_b3_apply_patch_move_to_invalidates_old_path_and_stamps_new_path() {
         std::fs::read_to_string(ws.join("moved/new.txt")).unwrap(),
         "moved_v2\n"
     );
-    assert_eq!(std::fs::read_to_string(ws.join("old.txt")).unwrap(), "hello\n");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("old.txt")).unwrap(),
+        "hello\n"
+    );
     close_cleanly(app2).await;
 }
 

@@ -538,11 +538,7 @@ fn is_quota_exhausted_error(msg_lower: &str, code_lower: &str) -> bool {
 /// Any explicit authentication, permission, billing/quota, account-state, or geo/policy signal
 /// immediately disqualifies the response so real 403 errors continue to fail fast as `Auth` or
 /// `BadRequest`. HTTP 401 is never matched here.
-fn is_gateway_wrapped_upstream_403(
-    status: Option<u16>,
-    msg_lower: &str,
-    code_lower: &str,
-) -> bool {
+fn is_gateway_wrapped_upstream_403(status: Option<u16>, msg_lower: &str, code_lower: &str) -> bool {
     if status != Some(403) {
         return false;
     }
@@ -660,11 +656,19 @@ mod tests {
             r#"{"error":{"code":"bad_response_status_code","message":"openai_error","type":"new_api_error"}}"#,
             None,
         );
-        assert_eq!(gw_http.kind, ProviderErrorKind::Upstream { status: Some(403) });
+        assert_eq!(
+            gw_http.kind,
+            ProviderErrorKind::Upstream { status: Some(403) }
+        );
         assert_eq!(gw_http.status, Some(403));
-        assert_eq!(gw_http.provider_code.as_deref(), Some("bad_response_status_code"));
+        assert_eq!(
+            gw_http.provider_code.as_deref(),
+            Some("bad_response_status_code")
+        );
         assert!(gw_http.is_retryable_before_first_chunk(false));
-        assert!(gw_http.kind.is_transient_transport_or_upstream(gw_http.status));
+        assert!(gw_http
+            .kind
+            .is_transient_transport_or_upstream(gw_http.status));
 
         let gw_sse = ProviderError::from_sse_error_object(
             &serde_json::json!({
@@ -674,7 +678,10 @@ mod tests {
             }),
             "fallback",
         );
-        assert_eq!(gw_sse.kind, ProviderErrorKind::Upstream { status: Some(403) });
+        assert_eq!(
+            gw_sse.kind,
+            ProviderErrorKind::Upstream { status: Some(403) }
+        );
         assert!(gw_sse.is_retryable_before_first_chunk(false));
 
         // 401 is NEVER retryable even with gateway code.

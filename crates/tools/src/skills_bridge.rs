@@ -146,7 +146,7 @@ impl SkillsToolsDelegate {
                     escape_xml_attr(&resp.name),
                     escape_xml_attr(resp.scope.as_str()),
                     escape_xml_attr(resp.scope.trust_label()),
-                    escape_xml_attr(&resp.content_sha256[..resp.content_sha256.len().min(12)]),
+                    escape_xml_attr(elfin_ir::short_sha_prefix(&resp.content_sha256)),
                 );
                 if resp.scope == elfin_ir::SkillScope::Project {
                     rendered.push_str(

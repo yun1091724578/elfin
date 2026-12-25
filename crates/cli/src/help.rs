@@ -38,6 +38,7 @@ pub fn cli_help_text() -> String {
         "                             Worker and MCP process boundaries require a restart to change.\n",
         "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
         "  --no-web                   Disable web_search and web_fetch tools (web@1 plugin)\n",
+        "  --system-proxy             Opt in to inheriting ambient HTTP(S)_PROXY / OS system proxy for web@1 (default: off)\n",
         "  --no-hooks                 Disable user and project lifecycle hooks (hooks@1 plugin)\n",
         "  --no-skills                Disable progressive-disclosure Agent Skills (skills@1 plugin)\n",
         "  --sandbox-mode <mode>      OS sandbox mode: workspace | off\n",

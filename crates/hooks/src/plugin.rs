@@ -45,10 +45,21 @@ impl Plugin for HooksPlugin {
         vec![HOOKS_SERVICE_KEY.to_string()]
     }
 
-    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
-        let service = Arc::new(HooksService::new(self.config.clone()));
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
+        let fallback = self.config.clone();
         let mounted = self.mounted.clone();
         Box::pin(async move {
+            let effective = if config.is_null() {
+                fallback
+            } else {
+                serde_json::from_value::<HooksPluginConfig>(config).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid hooks config: {e}"),
+                    )
+                })?
+            };
+            let service = Arc::new(HooksService::new(effective));
             HookContractService::provide(&ctx, Arc::clone(&service))?;
             mounted.publish(&ctx, service)?;
             Ok(())

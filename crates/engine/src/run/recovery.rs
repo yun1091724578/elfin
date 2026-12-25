@@ -45,6 +45,7 @@ pub(crate) struct RecoveryInput<'a> {
     pub provider_code: Option<&'a str>,
     pub retry_after_ms: Option<u64>,
     pub partial: Option<&'a AssistantMessage>,
+    pub answer_text_exposed: bool,
     pub budget_aborted: bool,
     pub overflow_attempt: u32,
     pub transient_retry_attempt: u32,
@@ -132,6 +133,7 @@ pub(crate) fn classify_provider_error_recovery(
         provider_code,
         retry_after_ms,
         partial,
+        answer_text_exposed,
         budget_aborted,
         overflow_attempt,
         transient_retry_attempt,
@@ -140,7 +142,15 @@ pub(crate) fn classify_provider_error_recovery(
         strip_reasoning,
         has_reasoning_effort,
     } = *input;
-    if budget_aborted {
+    let partial_has_answer_text = partial.is_some_and(|p| {
+        p.content.iter().any(|b| {
+            matches!(
+                b,
+                elfin_ir::ContentBlock::Text { text, .. } if !text.is_empty()
+            )
+        })
+    });
+    if budget_aborted || answer_text_exposed || partial_has_answer_text {
         return RecoveryDecision::Fail;
     }
     let empty_partial = partial.is_none_or(|p| p.content.is_empty());
@@ -291,6 +301,7 @@ mod tests {
             provider_code: None,
             retry_after_ms: None,
             partial: None,
+            answer_text_exposed: false,
             budget_aborted: false,
             overflow_attempt: 0,
             transient_retry_attempt: 0,
@@ -326,6 +337,7 @@ mod tests {
                     provider_code: None,
                     retry_after_ms: None,
                     partial: None,
+                    answer_text_exposed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -347,6 +359,7 @@ mod tests {
                     provider_code: None,
                     retry_after_ms: None,
                     partial: None,
+                    answer_text_exposed: false,
                     budget_aborted: false,
                     overflow_attempt: MAX_OVERFLOW_RETRIES_HARD_CAP,
                     transient_retry_attempt: 0,
@@ -384,6 +397,7 @@ mod tests {
                     provider_code: None,
                     retry_after_ms: None,
                     partial: Some(&non_empty_partial),
+                    answer_text_exposed: true,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -423,6 +437,7 @@ mod tests {
                     provider_code: None,
                     retry_after_ms: None,
                     partial: None,
+                    answer_text_exposed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -468,6 +483,7 @@ mod tests {
                     provider_code: None,
                     retry_after_ms: None,
                     partial: None,
+                    answer_text_exposed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -552,6 +568,7 @@ mod tests {
                 provider_code: None,
                 retry_after_ms: None,
                 partial: Some(&thinking_partial),
+                answer_text_exposed: false,
                 budget_aborted: false,
                 overflow_attempt: 0,
                 transient_retry_attempt: 0,
@@ -589,6 +606,7 @@ mod tests {
                 provider_code: None,
                 retry_after_ms: None,
                 partial: Some(&thinking_partial),
+                answer_text_exposed: false,
                 budget_aborted: false,
                 overflow_attempt: 0,
                 transient_retry_attempt: MAX_MID_STREAM_TRANSIENT_RETRIES,
@@ -611,6 +629,7 @@ mod tests {
                 provider_code: None,
                 retry_after_ms: None,
                 partial: None,
+                answer_text_exposed: false,
                 budget_aborted: false,
                 overflow_attempt: 0,
                 transient_retry_attempt: 0,
@@ -638,6 +657,7 @@ mod tests {
                     provider_code: None,
                     retry_after_ms: None,
                     partial: Some(&thinking_partial),
+                    answer_text_exposed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,

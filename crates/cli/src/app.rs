@@ -128,13 +128,20 @@ pub fn prepare_mcp_servers_with_pin_store(
     Ok(prepared)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct WorkspaceTrustDecision {
+    trusted: bool,
+    has_guidance: bool,
+    user_declined: bool,
+}
+
 async fn resolve_workspace_trust(
     canonical_workspace: &str,
     args: &CliArgs,
     io: &Arc<dyn TerminalIo>,
     trust_path: Option<PathBuf>,
     cancel: CancelToken,
-) -> Result<bool, String> {
+) -> Result<WorkspaceTrustDecision, String> {
     if cancel.is_cancelled() {
         return Err("startup cancelled".to_string());
     }
@@ -146,14 +153,11 @@ async fn resolve_workspace_trust(
     .await
     .map_err(|e| e.to_string())?;
     if already_trusted {
-        return Ok(true);
-    }
-
-    // In headless, scripted, `--json`, or non-TTY modes, skip untrusted repository instructions
-    // cleanly without blocking on stdin.
-    let interactive_tty = io.is_tty() && !args.json_output && args.prompts.is_empty();
-    if !interactive_tty {
-        return Ok(false);
+        return Ok(WorkspaceTrustDecision {
+            trusted: true,
+            has_guidance: false,
+            user_declined: false,
+        });
     }
 
     let ws_for_guidance = PathBuf::from(canonical_workspace);
@@ -178,8 +182,18 @@ async fn resolve_workspace_trust(
     })
     .await
     .map_err(|e| e.to_string())?;
-    if !has_guidance && saved_access.is_none() {
-        return Ok(false);
+
+    // In headless, scripted, `--json`, non-TTY, or explicit `--system` modes, skip interactive
+    // trust prompts cleanly without blocking on stdin while preserving `has_guidance` so startup
+    // access resolution never performs a second racy filesystem scan.
+    let interactive_tty =
+        io.is_tty() && !args.json_output && args.prompts.is_empty() && !args.system_explicit;
+    if !interactive_tty || (!has_guidance && saved_access.is_none()) {
+        return Ok(WorkspaceTrustDecision {
+            trusted: false,
+            has_guidance,
+            user_declined: false,
+        });
     }
 
     let access = saved_access
@@ -209,10 +223,18 @@ async fn resolve_workspace_trust(
                     }
                 }
             }
-            Ok(true)
+            Ok(WorkspaceTrustDecision {
+                trusted: true,
+                has_guidance,
+                user_declined: false,
+            })
         }
         Err(_) if cancel.is_cancelled() => Err("startup cancelled".to_string()),
-        _ => Ok(false),
+        _ => Ok(WorkspaceTrustDecision {
+            trusted: false,
+            has_guidance,
+            user_declined: true,
+        }),
     }
 }
 
@@ -268,6 +290,23 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
     bootstrap_app_with_cancel(args, io, CancelToken::new()).await
 }
 
+/// Host/test entrypoint allowing explicit isolation of the persisted workspace trust store
+/// path (`None` disables reading or writing `~/.elfin/trust.json`).
+pub async fn bootstrap_app_with_trust(
+    args: &CliArgs,
+    io: Arc<dyn TerminalIo>,
+    trust_path: Option<PathBuf>,
+) -> Result<App, String> {
+    bootstrap_app_with_provider_and_trust(
+        args,
+        io,
+        Arc::new(ProviderPlugin::new()),
+        trust_path,
+        CancelToken::new(),
+    )
+    .await
+}
+
 pub async fn bootstrap_app_with_cancel(
     args: &CliArgs,
     io: Arc<dyn TerminalIo>,
@@ -289,14 +328,7 @@ async fn bootstrap_app_with_provider(
     io: Arc<dyn TerminalIo>,
     provider_plugin: Arc<ProviderPlugin>,
 ) -> Result<App, String> {
-    bootstrap_app_with_provider_and_trust(
-        args,
-        io,
-        provider_plugin,
-        default_trust_path(),
-        CancelToken::new(),
-    )
-    .await
+    bootstrap_app_with_provider_and_trust(args, io, provider_plugin, None, CancelToken::new()).await
 }
 
 async fn bootstrap_app_with_provider_and_trust(
@@ -392,16 +424,21 @@ async fn bootstrap_app_inner(
         (tp, _) => tp,
     };
 
-    let workspace_trusted = match canonical_workspace_str.as_deref() {
-        Some(ws) if !args.system_explicit => {
+    let trust = match canonical_workspace_str.as_deref() {
+        Some(ws) => {
             resolve_workspace_trust(ws, args, &io, trust_path.clone(), cancel.clone()).await?
         }
-        _ => false,
+        None => WorkspaceTrustDecision::default(),
     };
+    let workspace_trusted = trust.trusted;
 
     // Apply per-project saved access posture AFTER workspace trust verification (never auto-elevate
-    // an untrusted repository, and never override explicit CLI access/sandbox flags).
+    // an untrusted repository, never re-scan guidance files after an explicit decline, and never
+    // override explicit CLI access/sandbox flags).
     let interactive = io.is_tty() && !args.json_output && args.prompts.is_empty();
+    let interactive_default = interactive
+        && (trust.trusted
+            || (canonical_workspace_str.is_some() && !trust.has_guidance && !trust.user_declined));
     let startup_args = args.clone();
     let workspace_key = canonical_workspace_str.clone();
     let (effective_args, notice) = run_blocking_io(cancel.clone(), move |_| {
@@ -409,11 +446,7 @@ async fn bootstrap_app_inner(
             startup_args,
             workspace_key.as_deref(),
             workspace_trusted,
-            interactive
-                && (workspace_trusted
-                    || workspace_key
-                        .as_deref()
-                        .is_some_and(|ws| !workspace_has_project_guidance_file(Path::new(ws)))),
+            interactive_default,
         )
     })
     .await
@@ -492,6 +525,9 @@ async fn bootstrap_app_inner(
 
     let web_config = if tools_config.is_some() && !args.no_web {
         let mut candidate = args.web_config.clone().unwrap_or_default();
+        if args.system_proxy && candidate.egress.system_proxy.is_none() {
+            candidate.egress.system_proxy = Some(true);
+        }
         if candidate.egress.ca_cert_path.is_none() {
             candidate.egress.ca_cert_path =
                 crate::config::resolve_ca_cert_path(args.ca_cert_path.as_deref());

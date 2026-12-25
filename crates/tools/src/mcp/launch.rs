@@ -123,12 +123,12 @@ pub fn validate_mcp_pin_store_path(
         ));
     }
     if let Some(ws) = workspace_root.filter(|p| !p.as_os_str().is_empty()) {
-        if elfin_fs::is_path_inside_root(ws, pin_path) {
-            return Err(format!(
-                "pin_store_path `{trimmed}` must not reside inside workspace root `{}`",
+        elfin_fs::ensure_path_strictly_outside_root(ws, pin_path).map_err(|reason| {
+            format!(
+                "pin_store_path `{trimmed}` must not reside inside workspace root `{}` ({reason})",
                 ws.display()
-            ));
-        }
+            )
+        })?;
     }
     Ok(())
 }

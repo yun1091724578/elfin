@@ -111,6 +111,14 @@ impl SharedPinnedClient {
         if req.https_only && url.scheme() != "https" {
             return Err(PinnedHttpError::ForbiddenScheme);
         }
+        if elfin_ir::net::env_blocks_external_egress()
+            && req
+                .resolved_addrs
+                .iter()
+                .any(|addr| !addr.ip().is_loopback())
+        {
+            return Err(PinnedHttpError::EgressBlockedInTest);
+        }
         self.pin_host(&req.host, req.resolved_addrs)
             .map_err(|_| PinnedHttpError::UpstreamFailed)?;
 
@@ -215,6 +223,7 @@ pub(crate) struct PinnedHttpResponse {
 pub(crate) enum PinnedHttpError {
     InvalidRequest(&'static str),
     ForbiddenScheme,
+    EgressBlockedInTest,
     UpstreamFailed,
     ResponseTooLarge,
     BodyReadFailed,

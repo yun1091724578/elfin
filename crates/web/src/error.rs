@@ -148,6 +148,7 @@ fn default_category(code: &str) -> &'static str {
         | "http_not_allowed"
         | "origin_not_allowed"
         | "private_address_blocked"
+        | "egress_blocked_in_test"
         | "capability_disabled" => "permission",
         "invalid_input" | "invalid_url" | "invalid_request" | "budget_too_small" => "validation",
         "config_error" => "config",
@@ -166,6 +167,7 @@ fn default_certainty(code: &str) -> &'static str {
         | "http_not_allowed"
         | "origin_not_allowed"
         | "private_address_blocked"
+        | "egress_blocked_in_test"
         | "capability_disabled"
         | "call_budget_exceeded"
         | "queue_timeout"

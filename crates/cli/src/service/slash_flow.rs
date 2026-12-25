@@ -543,7 +543,7 @@ impl CliService {
                         let short = status
                             .project_sha256
                             .as_deref()
-                            .map(|s| &s[..12.min(s.len())])
+                            .map(elfin_ir::short_sha_prefix)
                             .unwrap_or("-");
                         lines.push(format!("  project: {f} [{trust}, sha256={short}]"));
                     }

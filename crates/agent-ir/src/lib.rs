@@ -66,6 +66,7 @@ pub use engine::{
 pub use error::{
     EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase, ToolErrorKind,
 };
+pub use file_reads::{FileReadFingerprint, FileReadReceipt};
 pub use hooks::{
     HookDecision, HookEvent, HookExecutionRecord, HookFailurePolicy, HookRuleSummary,
     HookRunOutcome, HookRunRequest, HookScope, HookStatus, HookTrustResult, HOOKS_SERVICE_KEY,
@@ -97,7 +98,7 @@ pub use sandbox_types::{
     SandboxBlockInfo, SandboxBlockedKind, SandboxEnforcementLevel, SandboxModeKind,
     SandboxNetworkMode, SandboxStatusReport,
 };
-pub use sanitize::escape_xml_tags;
+pub use sanitize::{escape_xml_tags, floor_char_boundary, short_sha_prefix};
 pub use secret::{serialize_wire_opt, SecretString};
 pub use session_summary::{extract_session_preview, SessionSummary};
 pub use skills::{
@@ -107,11 +108,7 @@ pub use skills::{
     SkillSearchResponse, SkillStatusEntry, SkillStatusReport, SkillTrustOutcome,
     SKILLS_SERVICE_KEY, SKILL_XML_BLOCKED_TAGS,
 };
-pub use file_reads::{FileReadFingerprint, FileReadReceipt};
-pub use tool_result::{
-    ContractVerdict, DeliverySnapshot, TestOutputSignal,
-    ToolResultDetails,
-};
+pub use tool_result::{ContractVerdict, DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
     message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
     AssistantMessageEvent, CacheRetention, CheckObservation, ContentBlock, Context, ImageContent,

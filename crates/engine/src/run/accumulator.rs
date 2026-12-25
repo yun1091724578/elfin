@@ -10,18 +10,33 @@ pub(crate) struct PartialAccumulator {
     base: Option<AssistantMessage>,
     blocks: BTreeMap<usize, ContentBlock>,
     saw_block_events: bool,
+    exposed_answer_text: bool,
+}
+
+fn blocks_have_visible_answer_text(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Text { text, .. } if !text.is_empty()))
 }
 
 impl PartialAccumulator {
     pub(crate) fn on_event(&mut self, ev: &AssistantMessageEvent) {
         match ev {
             AssistantMessageEvent::Start { partial } => {
+                if blocks_have_visible_answer_text(&partial.content) {
+                    self.exposed_answer_text = true;
+                }
                 self.base = Some(partial.clone());
             }
             AssistantMessageEvent::Error { partial, .. } => {
+                if blocks_have_visible_answer_text(&partial.content) {
+                    self.exposed_answer_text = true;
+                }
                 self.base = Some(partial.clone());
-                self.blocks.clear();
-                self.saw_block_events = false;
+                if !partial.content.is_empty() {
+                    self.blocks.clear();
+                    self.saw_block_events = false;
+                }
             }
             AssistantMessageEvent::TextStart { content_index } => {
                 self.on_text_start(*content_index);
@@ -85,8 +100,18 @@ impl PartialAccumulator {
                     parse_error.as_ref(),
                 );
             }
-            AssistantMessageEvent::Done { .. } => {}
+            AssistantMessageEvent::Done { message, .. } => {
+                if blocks_have_visible_answer_text(&message.content) {
+                    self.exposed_answer_text = true;
+                }
+            }
         }
+    }
+
+    /// Monotonic latch: returns `true` once any non-empty visible answer text block has been
+    /// streamed or observed in this pass, and is never reset by subsequent empty-partial errors.
+    pub(crate) fn has_exposed_answer_text(&self) -> bool {
+        self.exposed_answer_text
     }
 
     fn on_text_start(&mut self, idx: usize) {
@@ -103,6 +128,9 @@ impl PartialAccumulator {
 
     fn on_text_delta(&mut self, idx: usize, delta: &str) {
         self.saw_block_events = true;
+        if !delta.is_empty() {
+            self.exposed_answer_text = true;
+        }
         match self.blocks.get_mut(&idx) {
             Some(ContentBlock::Text { text, .. }) => text.push_str(delta),
             _ => {
@@ -121,6 +149,9 @@ impl PartialAccumulator {
 
     fn on_text_end(&mut self, idx: usize, content: &str) {
         self.saw_block_events = true;
+        if !content.is_empty() {
+            self.exposed_answer_text = true;
+        }
         match self.blocks.get_mut(&idx) {
             Some(ContentBlock::Text { text, .. }) => *text = content.to_string(),
             _ => {

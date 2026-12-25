@@ -19,6 +19,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static REMOTE_WS_SEQ: AtomicU64 = AtomicU64::new(1);
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvVarGuard {
+    async fn set(key: &'static str, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self {
+            key,
+            prev,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 const WORKER_BIN: &str = env!("CARGO_BIN_EXE_elfin-tools-worker");
 
@@ -184,7 +213,8 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
     std::fs::write(ws.path().join("ignored.secret"), "draft\n").unwrap();
 
     // Secret in host process must NEVER enter worker process or shell grandchildren.
-    std::env::set_var("CORIN_TEST_REMOTE_SECRET_KEY", "sk-remote-secret-777");
+    let _secret_env =
+        EnvVarGuard::set("CORIN_TEST_REMOTE_SECRET_KEY", "sk-remote-secret-777").await;
     let env_cmd = if cfg!(windows) {
         "echo KEY=[%CORIN_TEST_REMOTE_SECRET_KEY%]"
     } else {
@@ -279,7 +309,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
         .run(RunRequest::user_text("rem-1", "update readme"), None)
         .await
         .unwrap();
-    std::env::remove_var("CORIN_TEST_REMOTE_SECRET_KEY");
+    drop(_secret_env);
 
     assert_eq!(r1.status, RunStatus::Completed);
     assert_eq!(r1.turns, 2);

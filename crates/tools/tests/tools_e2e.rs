@@ -16,6 +16,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static WS_SEQ: AtomicU64 = AtomicU64::new(1);
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvVarGuard {
+    async fn set(key: &'static str, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self {
+            key,
+            prev,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 struct TempWorkspace {
     path: PathBuf,
@@ -620,8 +649,8 @@ async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() 
     .unwrap();
 
     // 1. Secret env vars in the parent process must NEVER leak into `shell` under default allowlist.
-    // SAFETY: test-local unique env var name set before spawning subprocess.
-    std::env::set_var("CORIN_TEST_DEEPSEEK_API_KEY", "sk-super-secret-value-999");
+    let _secret_env =
+        EnvVarGuard::set("CORIN_TEST_DEEPSEEK_API_KEY", "sk-super-secret-value-999").await;
     let env_cmd = if cfg!(windows) {
         "echo KEY=[%CORIN_TEST_DEEPSEEK_API_KEY%]"
     } else {
@@ -639,7 +668,7 @@ async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() 
         !env_txt.contains("sk-super-secret-value-999"),
         "parent API key leaked into shell child: {env_txt}"
     );
-    std::env::remove_var("CORIN_TEST_DEEPSEEK_API_KEY");
+    drop(_secret_env);
 
     // 2. Quoted compound shell command with metacharacters executes cleanly (no MSVCRT quote bug).
     let quoted_cmd = r#"echo "alpha & beta" && echo "gamma | delta""#;

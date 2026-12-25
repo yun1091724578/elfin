@@ -80,7 +80,23 @@ impl UpstreamResolver for ProductionDnsResolver {
             if let Ok(ip) = stripped.parse::<IpAddr>() {
                 let addrs = vec![SocketAddr::new(ip, port)];
                 validate_resolved_public_addrs(stripped, &addrs)?;
+                if elfin_ir::net::env_blocks_external_egress() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "network egress blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS for `{host}`"
+                        ),
+                    ));
+                }
                 return Ok(addrs);
+            }
+            if elfin_ir::net::env_blocks_external_egress() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "DNS resolution blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS for `{host}`"
+                    ),
+                ));
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((stripped, port)).await?.collect();
             validate_resolved_public_addrs(stripped, &addrs)?;

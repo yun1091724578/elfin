@@ -1,5 +1,5 @@
 use super::*;
-use crate::{bootstrap_app, CliArgs, CliService, TerminalIo, UiMode};
+use crate::{CliArgs, CliService, TerminalIo, UiMode};
 use corin::core::{App, CallInterceptor, CallInvocation, Config, ErrorPayload, InterceptDecision};
 use elfin_contracts::ToolsContractClient;
 use std::collections::VecDeque;
@@ -69,6 +69,8 @@ impl Fixture {
             mode: UiMode::Cli,
             color: false,
             no_web: !web,
+            no_hooks: true,
+            no_skills: true,
             no_audit_log: true,
             ephemeral_session: true,
             settings_path: Some(base.join("settings.json").to_string_lossy().into_owned()),
@@ -76,7 +78,9 @@ impl Fixture {
         };
         args.apply_access_profile(initial, true);
         let io = Arc::new(Io::default());
-        let app = bootstrap_app(&args, io.clone()).await.unwrap();
+        let app = crate::app::bootstrap_app_with_trust(&args, io.clone(), None)
+            .await
+            .unwrap();
         let ctrl = CliService::of(&app.root)
             .unwrap()
             .access_controller

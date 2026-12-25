@@ -276,11 +276,19 @@ pub fn validate_host_state_path_outside_workspace(
     workspace_root: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(ws) = workspace_root {
-        if elfin_fs::is_path_inside_root(ws, state_path) {
-            return Err(format!(
-                "host state `{label}` path `{}` must not resolve inside workspace `{}`",
+        elfin_fs::ensure_path_strictly_outside_root(ws, state_path).map_err(|reason| {
+            format!(
+                "host state `{label}` path `{}` must not resolve inside workspace `{}` ({reason})",
                 state_path.display(),
                 ws.display()
+            )
+        })?;
+    } else {
+        let raw = state_path.to_string_lossy();
+        if raw.trim().is_empty() || raw.contains('\0') || raw.starts_with('~') {
+            return Err(format!(
+                "host state `{label}` path `{}` is invalid (fail-closed)",
+                state_path.display()
             ));
         }
     }

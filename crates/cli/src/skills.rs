@@ -59,7 +59,7 @@ pub fn format_skills_status(report: &SkillStatusReport) -> String {
         let short_sha = report
             .project_sha256
             .as_deref()
-            .map(|s| &s[..12.min(s.len())])
+            .map(elfin_ir::short_sha_prefix)
             .unwrap_or("-");
         lines.push(format!(
             "  project: {root} [{trust_label}, sha256={short_sha}]"
@@ -84,7 +84,7 @@ pub fn format_skills_status(report: &SkillStatusReport) -> String {
             } else {
                 format!(" [{}]", tags.join(", "))
             };
-            let short_sha = &s.content_sha256[..12.min(s.content_sha256.len())];
+            let short_sha = elfin_ir::short_sha_prefix(&s.content_sha256);
             lines.push(format!(
                 "  - [{}] {} (resources={}, sha256={short_sha}){badge}: {}",
                 s.scope.as_str(),

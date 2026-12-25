@@ -9,7 +9,7 @@ use crate::estimate::{
     tool_result_len_and_tokens, user_content_bytes, EstimateOptions, HistoryScan,
     MESSAGE_FRAMING_TOKENS,
 };
-use crate::skill_ops::{protected_skill_fold_indices, MAX_PRESERVED_SKILL_BYTES};
+use crate::skill_ops::{protected_skill_fold_indices, short_sha_prefix, MAX_PRESERVED_SKILL_BYTES};
 use elfin_ir::{
     AssistantMessage, CheckpointOverlay, CompactionCheckpoint, ContentBlock, Message,
     ToolResultMessage, UserContent,
@@ -466,7 +466,7 @@ fn try_fold_tool_result_content(
     }
     if skill_aware_stub {
         if let Some(receipt) = tr.skill.as_ref() {
-            let short_sha = &receipt.content_sha256[..receipt.content_sha256.len().min(12)];
+            let short_sha = short_sha_prefix(&receipt.content_sha256);
             let stub = format!(
                 "[folded skill \"{}\" ({}, sha256={short_sha}, {orig_bytes}B): call skill(action=\"load\", name=\"{}\") if you still need its full instructions]",
                 receipt.name, receipt.skill_id, receipt.skill_id

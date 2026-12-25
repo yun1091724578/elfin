@@ -578,6 +578,37 @@ impl SessionJournal {
         self.flush_delta_terminal_best_effort().await;
     }
 
+    /// Best-effort terminal persistence of visible answer text already streamed to a frontend
+    /// before a terminal mid-stream failure (iCode `keep_partial_answer` invariant).
+    ///
+    /// Retains ONLY non-empty `ContentBlock::Text` blocks (stripping incomplete/orphan `ToolCall`
+    /// and unsigned/incomplete `Thinking` blocks so Anthropic/OpenAI wire replay never 400s),
+    /// records `StopReason::Length` (truncated response retained by `transform_messages`) along
+    /// with `error_message`, and flushes atomically with any staged Turn-1 user prompt.
+    pub(crate) async fn persist_exposed_partial_answer_best_effort(
+        &mut self,
+        partial: Option<&AssistantMessage>,
+        error_message: &str,
+    ) {
+        let Some(raw) = partial else {
+            return;
+        };
+        let mut sanitized = raw.clone();
+        sanitized
+            .content
+            .retain(|b| matches!(b, ContentBlock::Text { text, .. } if !text.is_empty()));
+        if sanitized.content.is_empty() {
+            return;
+        }
+        sanitized.stop_reason = elfin_ir::StopReason::Length;
+        if sanitized.error_message.is_none() && !error_message.is_empty() {
+            sanitized.error_message = Some(error_message.to_string());
+        }
+        self.record.messages.push(Message::Assistant(sanitized));
+        self.cached_prefix_fp = None;
+        self.flush_delta_terminal_best_effort().await;
+    }
+
     /// Best-effort terminal flush for staged deltas (e.g. persisting Turn-1 user input when a
     /// budget circuit breaker trips after the model already completed a turn).
     pub(crate) async fn flush_delta_terminal_best_effort(&mut self) {

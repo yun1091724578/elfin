@@ -125,6 +125,10 @@ impl BrokerUpstreamTransport for ReqwestHttpsTransport {
                         io::ErrorKind::PermissionDenied,
                         "credential broker refuses non-HTTPS upstream transport",
                     ),
+                    PinnedHttpError::EgressBlockedInTest => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "broker upstream blocked by CORIN_TEST_BLOCK_EXTERNAL_EGRESS",
+                    ),
                     PinnedHttpError::ResponseTooLarge => io::Error::new(
                         io::ErrorKind::InvalidData,
                         "broker upstream response exceeds max_broker_body_bytes",

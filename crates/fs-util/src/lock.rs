@@ -120,6 +120,16 @@ impl FileLockGuard {
                         if !locked_file_matches_path(&file, lock_path) {
                             let _ = file.unlock();
                             drop(file);
+                            let elapsed = start.elapsed();
+                            if elapsed >= timeout {
+                                return Err(LockAcquireError::Timeout {
+                                    path: lock_path.to_path_buf(),
+                                    timeout,
+                                });
+                            }
+                            let remaining = timeout.saturating_sub(elapsed);
+                            std::thread::sleep(backoff.min(remaining));
+                            backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                             break;
                         }
                         return Ok(Self {
@@ -266,9 +276,12 @@ fn locked_file_matches_path(file: &File, lock_path: &Path) -> bool {
         let Ok(fd_meta) = file.metadata() else {
             return false;
         };
-        let Ok(path_meta) = std::fs::metadata(lock_path) else {
+        let Ok(path_meta) = std::fs::symlink_metadata(lock_path) else {
             return false;
         };
+        if path_meta.file_type().is_symlink() {
+            return false;
+        }
         fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
     }
     #[cfg(not(unix))]

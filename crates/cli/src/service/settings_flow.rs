@@ -85,6 +85,8 @@ impl CliService {
             let preserved_active_profile = settings.active_profile;
             let preserved_perm = settings.permission_mode;
             let preserved_web = settings.web;
+            let preserved_projects = settings.projects;
+            let preserved_skills = settings.skills;
             settings = CliSettings::default();
             settings.mcp_servers = preserved_mcp;
             settings.spill_dir = preserved_spill;
@@ -92,6 +94,8 @@ impl CliService {
             settings.active_profile = preserved_active_profile;
             settings.permission_mode = preserved_perm;
             settings.web = preserved_web;
+            settings.projects = preserved_projects;
+            settings.skills = preserved_skills;
         }
         if let Some(cli_provider) = self.config.provider.as_deref() {
             settings.provider = Some(cli_provider.to_string());

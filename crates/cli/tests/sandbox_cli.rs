@@ -2,7 +2,7 @@ use corin::core::{App, BoxFuture, CancelToken};
 use elfin_cli::config::{resolve_ui_mode, validate_cli_config};
 use elfin_cli::render::{HeaderState, Renderer};
 use elfin_cli::{
-    bootstrap_app, cli_help_text, CliArgs, CliParseOutcome, CliPluginConfig, CliService,
+    bootstrap_app_with_trust, cli_help_text, CliArgs, CliParseOutcome, CliPluginConfig, CliService,
     ProviderPreset, ResolvedUiMode, TerminalIo, UiMode,
 };
 use elfin_contracts::ToolsContractClient;
@@ -22,6 +22,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: String,
+    previous: Option<std::ffi::OsString>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvVarGuard {
+    async fn set_async(key: impl Into<String>, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let key = key.into();
+        let previous = std::env::var_os(&key);
+        std::env::set_var(&key, value);
+        Self {
+            key,
+            previous,
+            _lock: lock,
+        }
+    }
+
+    fn remove_sync(key: impl Into<String>) -> Self {
+        let lock = ENV_LOCK.blocking_lock();
+        let key = key.into();
+        let previous = std::env::var_os(&key);
+        std::env::remove_var(&key);
+        Self {
+            key,
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(v) => std::env::set_var(&self.key, v),
+            None => std::env::remove_var(&self.key),
+        }
+    }
+}
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -396,12 +438,18 @@ async fn bootstrap_and_settings_show_surface_real_sandbox_posture() {
         color: false,
         ephemeral_session: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
 
-    let app_full = bootstrap_app(&args_full, Arc::clone(&io_full) as Arc<dyn TerminalIo>)
-        .await
-        .expect("bootstrap default in-place sandbox");
+    let app_full = bootstrap_app_with_trust(
+        &args_full,
+        Arc::clone(&io_full) as Arc<dyn TerminalIo>,
+        None,
+    )
+    .await
+    .expect("bootstrap default in-place sandbox");
     let cli_full = CliService::of(&app_full.root).expect("cli@1 mounted");
     let full_status = cli_full.config().sandbox_status.clone();
     assert_eq!(full_status.mode, SandboxModeKind::InPlaceWorkspace);
@@ -428,11 +476,14 @@ async fn bootstrap_and_settings_show_surface_real_sandbox_posture() {
         color: false,
         ephemeral_session: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
-    let app_partial = bootstrap_app(
+    let app_partial = bootstrap_app_with_trust(
         &args_partial,
         Arc::clone(&io_partial) as Arc<dyn TerminalIo>,
+        None,
     )
     .await
     .expect("bootstrap partial network sandbox");
@@ -464,11 +515,14 @@ async fn bootstrap_and_settings_show_surface_real_sandbox_posture() {
         color: false,
         ephemeral_session: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
-    let app_off = bootstrap_app(&args_off, Arc::clone(&io_off) as Arc<dyn TerminalIo>)
-        .await
-        .expect("bootstrap unconfined");
+    let app_off =
+        bootstrap_app_with_trust(&args_off, Arc::clone(&io_off) as Arc<dyn TerminalIo>, None)
+            .await
+            .expect("bootstrap unconfined");
     let cli_off = CliService::of(&app_off.root).expect("cli@1 mounted");
     assert_eq!(
         cli_off.config().sandbox_status,
@@ -611,9 +665,11 @@ async fn h1_bypass_permission_mode_still_enforces_default_in_place_os_sandbox() 
         color: false,
         ephemeral_session: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
-    let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
+    let app = bootstrap_app_with_trust(&args, Arc::clone(&io) as Arc<dyn TerminalIo>, None)
         .await
         .expect("bootstrap bypass + default in-place OS sandbox");
     let cli = CliService::of(&app.root).expect("cli@1 mounted");
@@ -950,7 +1006,7 @@ fn phase3b_conflicting_and_invalid_proxy_flags_fail_closed() {
 
     // Missing host environment variable must fail closed when building EgressProxyPolicy.
     let missing_var = "ELFIN_TEST_MISSING_CRED_ENV_99999";
-    std::env::remove_var(missing_var);
+    let _missing_guard = EnvVarGuard::remove_sync(missing_var);
     let CliParseOutcome::Run(args_missing) =
         parse(&["--sandbox-credential", &format!("github@{missing_var}")])
             .expect("syntax is valid")
@@ -971,7 +1027,7 @@ async fn phase3b_bootstrap_proxy_and_credential_broker_keep_secrets_host_only_an
     let ws = unique_temp_dir("phase3b_proxy");
     let secret_env = format!("ELFIN_TEST_P3B_SECRET_{}", std::process::id());
     let real_secret = "elfin-real-host-secret-never-leak-7742";
-    std::env::set_var(&secret_env, real_secret);
+    let _secret_guard = EnvVarGuard::set_async(&secret_env, real_secret).await;
 
     let raw_args = vec![
         "--workspace".to_string(),
@@ -990,14 +1046,15 @@ async fn phase3b_bootstrap_proxy_and_credential_broker_keep_secrets_host_only_an
     ];
     let CliParseOutcome::Run(mut args) = CliArgs::parse_from(raw_args).expect("parse phase3b args")
     else {
-        std::env::remove_var(&secret_env);
         panic!("expected Run outcome");
     };
+    args.no_hooks = true;
+    args.no_skills = true;
 
     // The test harness itself cannot serve --internal-proxy-bridge.
     args.proxy_bridge_binary = Some(env!("CARGO_BIN_EXE_elfin").into());
     let io = Arc::new(ScriptedIo::new(&["/settings show", "/exit"]));
-    let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
+    let app = bootstrap_app_with_trust(&args, Arc::clone(&io) as Arc<dyn TerminalIo>, None)
         .await
         .expect("bootstrap_app with loopback proxy + credential broker");
 
@@ -1118,7 +1175,6 @@ async fn phase3b_bootstrap_proxy_and_credential_broker_keep_secrets_host_only_an
         );
     }
 
-    std::env::remove_var(&secret_env);
     let _ = cleanup_workspace_acls(&ws);
     let _ = std::fs::remove_dir_all(&ws);
 }
@@ -1186,11 +1242,14 @@ async fn wave4b_no_tools_skips_mcp_and_bootstrap_mounts_elfin_host_stack() {
         }],
         ephemeral_session: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
-    let app_no_tools = bootstrap_app(
+    let app_no_tools = bootstrap_app_with_trust(
         &args_no_tools,
         Arc::clone(&io_no_tools) as Arc<dyn TerminalIo>,
+        None,
     )
     .await
     .expect("--no-tools must skip mounting unsandboxed MCP servers");
@@ -1230,11 +1289,14 @@ async fn wave4b_no_tools_skips_mcp_and_bootstrap_mounts_elfin_host_stack() {
         sandbox_mode: SandboxModeKind::Off,
         ephemeral_session: true,
         no_audit_log: true,
+        no_hooks: true,
+        no_skills: true,
         ..CliArgs::default()
     };
-    let app_ws = bootstrap_app(&args_ws, Arc::clone(&io_ws) as Arc<dyn TerminalIo>)
-        .await
-        .expect("bootstrap_app via elfin-host must succeed");
+    let app_ws =
+        bootstrap_app_with_trust(&args_ws, Arc::clone(&io_ws) as Arc<dyn TerminalIo>, None)
+            .await
+            .expect("bootstrap_app via elfin-host must succeed");
     assert!(app_ws.root.get(elfin_ir::TOOLS_SERVICE_KEY).is_some());
     assert!(app_ws.root.get(elfin_ir::PERMISSION_SERVICE_KEY).is_some());
     assert!(app_ws.root.get(elfin_ir::CONTEXT_SERVICE_KEY).is_some());
