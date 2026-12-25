@@ -166,7 +166,7 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
                         model.reasoning && !options.disable_reasoning,
                         same_chat_model,
                     ) {
-                        wire_messages.push(v);
+                        push_or_merge_openai_assistant(&mut wire_messages, v);
                     }
                 }
             }
@@ -418,6 +418,38 @@ fn encode_assistant_message(
         obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
     }
     Some(Value::Object(obj))
+}
+
+/// Coalesce adjacent pure-text `role: "assistant"` wire messages (e.g., an `Interrupted` partial
+/// answer followed by its bare-resume continuation) so strict role-alternating OpenAI-compatible
+/// gateways never reject consecutive assistant messages with HTTP 400.
+fn push_or_merge_openai_assistant(wire_messages: &mut Vec<Value>, next: Value) {
+    if let (Some(Value::Object(prev_obj)), Value::Object(next_obj)) =
+        (wire_messages.last_mut(), &next)
+    {
+        let both_pure_text_assistant = prev_obj.get("role").and_then(Value::as_str)
+            == Some("assistant")
+            && next_obj.get("role").and_then(Value::as_str) == Some("assistant")
+            && !prev_obj.contains_key("tool_calls")
+            && !next_obj.contains_key("tool_calls")
+            && !prev_obj.contains_key("reasoning_content")
+            && !next_obj.contains_key("reasoning_content")
+            && prev_obj.get("content").and_then(Value::as_str).is_some()
+            && next_obj.get("content").and_then(Value::as_str).is_some();
+        if both_pure_text_assistant {
+            if let (Some(Value::String(prev_text)), Some(next_text)) = (
+                prev_obj.get_mut("content"),
+                next_obj.get("content").and_then(Value::as_str),
+            ) {
+                if !prev_text.is_empty() && !next_text.is_empty() {
+                    prev_text.push('\n');
+                }
+                prev_text.push_str(next_text);
+                return;
+            }
+        }
+    }
+    wire_messages.push(next);
 }
 
 fn flush_pending_tool_images(pending: &mut Vec<(&str, &elfin_ir::ImageContent)>) -> Option<Value> {

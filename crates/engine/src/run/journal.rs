@@ -583,8 +583,8 @@ impl SessionJournal {
     ///
     /// Retains ONLY non-empty `ContentBlock::Text` blocks (stripping incomplete/orphan `ToolCall`
     /// and unsigned/incomplete `Thinking` blocks so Anthropic/OpenAI wire replay never 400s),
-    /// records `StopReason::Length` (truncated response retained by `transform_messages`) along
-    /// with `error_message`, and flushes atomically with any staged Turn-1 user prompt.
+    /// records honest `StopReason::Interrupted` along with `error_message`, and flushes atomically
+    /// with any staged Turn-1 user prompt.
     pub(crate) async fn persist_exposed_partial_answer_best_effort(
         &mut self,
         partial: Option<&AssistantMessage>,
@@ -600,7 +600,7 @@ impl SessionJournal {
         if sanitized.content.is_empty() {
             return;
         }
-        sanitized.stop_reason = elfin_ir::StopReason::Length;
+        sanitized.stop_reason = elfin_ir::StopReason::Interrupted;
         if sanitized.error_message.is_none() && !error_message.is_empty() {
             sanitized.error_message = Some(error_message.to_string());
         }

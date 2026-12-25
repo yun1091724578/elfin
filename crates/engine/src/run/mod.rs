@@ -282,7 +282,9 @@ impl RunExecution {
                 if !has_tool_calls {
                     let prompt = if matches!(
                         last_asst.stop_reason,
-                        elfin_ir::StopReason::Error | elfin_ir::StopReason::Length
+                        elfin_ir::StopReason::Interrupted
+                            | elfin_ir::StopReason::Error
+                            | elfin_ir::StopReason::Length
                     ) {
                         "<resume_continue>The previous assistant response did not complete. Continue from where you left off without repeating text already shown.</resume_continue>"
                     } else {

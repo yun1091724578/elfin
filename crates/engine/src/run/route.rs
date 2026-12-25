@@ -51,6 +51,9 @@ pub(crate) fn route_done_message(stop_reason: StopReason, shape: TurnOutputShape
         (StopReason::Error, _) => RouteAction::ProtocolError(
             "provider@1 returned Done event with abnormal stop_reason `Error`",
         ),
+        (StopReason::Interrupted, _) => RouteAction::ProtocolError(
+            "provider@1 returned Done event with abnormal stop_reason `Interrupted`",
+        ),
         (StopReason::Aborted, _) => RouteAction::ProtocolError(
             "provider@1 returned Done event with abnormal stop_reason `Aborted`",
         ),

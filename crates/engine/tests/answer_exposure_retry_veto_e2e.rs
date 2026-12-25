@@ -345,7 +345,7 @@ async fn empty_partial_error_after_streamed_text_delta_vetoes_recovery_retry() {
             m,
             elfin_ir::Message::Assistant(a)
                 if a.text() == "already displayed to user"
-                    && a.stop_reason == StopReason::Length
+                    && a.stop_reason == StopReason::Interrupted
                     && a.error_message.is_some()
         )),
         "keep_partial_answer must persist displayed partial answer into SessionJournal: {:?}",
@@ -493,7 +493,7 @@ async fn keep_partial_answer_persists_and_bare_resume_continues_legally_on_anthr
         &snap1.messages[1],
         elfin_ir::Message::Assistant(a)
             if a.text() == "Half of the explanation..."
-                && a.stop_reason == StopReason::Length
+                && a.stop_reason == StopReason::Interrupted
                 && a.error_message.is_some()
     ));
 
@@ -590,5 +590,85 @@ async fn keep_partial_answer_strips_incomplete_orphan_tool_calls_before_persisti
         .await
         .expect("resume after stripped partial");
     assert_eq!(r2.status, RunStatus::Completed);
+    app.close().await;
+}
+
+/// Business & Wire-Contract E2E (Pillar 2 — strict OpenAI role alternation after bare resume):
+/// Run 1 exposes partial text and fails -> persists partial answer;
+/// Run 2 bare-resumes and completes -> durable journal has `[User, PartialAssistant, ResumedAssistant]`;
+/// Run 3 sends a new user message on OpenAI Completions -> wire `messages` MUST coalesce adjacent
+/// non-tool assistant fragments into a single `role: "assistant"` turn so strict role-alternating
+/// OpenAI-compatible gateways never reject Run 3 with HTTP 400.
+#[tokio::test]
+async fn openai_completions_coalesces_consecutive_resumed_assistant_turns_on_wire() {
+    let partial_chunk = format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-raii-1",
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "Part 1 of RAII..." },
+                "finish_reason": null
+            }]
+        })
+    );
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        sse_tape_entry(&[partial_chunk, gateway_403_sse_frame()]),
+        openai_text_tape("Part 2 of RAII.", "stop", 40, 10),
+        openai_text_tape("Here is a Drop example.", "stop", 60, 12),
+    ]));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay.clone())),
+        provider_cfg_with_retry(fast_retry(2)),
+    )
+    .await
+    .expect("mount provider");
+    let engine = mount_allow_all_engine(&app).await;
+
+    let r1 = engine
+        .run(RunRequest::user_text("s-oai-merge", "Explain RAII"), None)
+        .await
+        .expect("run 1");
+    assert_eq!(r1.status, RunStatus::Failed);
+
+    let r2 = engine
+        .run(RunRequest::resume("s-oai-merge"), None)
+        .await
+        .expect("run 2 resume");
+    assert_eq!(r2.status, RunStatus::Completed);
+
+    let r3 = engine
+        .run(
+            RunRequest::user_text("s-oai-merge", "Give an example"),
+            None,
+        )
+        .await
+        .expect("run 3 follow-up");
+    assert_eq!(r3.status, RunStatus::Completed);
+
+    let captured = replay.captured_requests();
+    assert_eq!(captured.len(), 3);
+    let wire3: Value = serde_json::from_str(&captured[2].2).expect("valid Run 3 wire JSON");
+    let roles: Vec<&str> = wire3["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|m| m["role"].as_str())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant", "user"],
+        "Run 3 on OpenAI Completions must coalesce consecutive non-tool assistant fragments: {wire3}"
+    );
+    let merged_asst = wire3["messages"][1]["content"]
+        .as_str()
+        .expect("merged assistant string content");
+    assert!(
+        merged_asst.contains("Part 1 of RAII...") && merged_asst.contains("Part 2 of RAII."),
+        "merged assistant content must preserve both partial and resumed fragments: {merged_asst:?}"
+    );
+
     app.close().await;
 }
