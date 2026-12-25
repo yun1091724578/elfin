@@ -275,6 +275,16 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
+        name: "elfin-driver",
+        dir_name: "driver",
+        crate_ident: "elfin_driver",
+        tier: 2,
+        allowed_deps_only: Some(&[]),
+        allowed_same_tier_deps: &[],
+        forbidden_deps: &[],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
         name: "elfin-engine",
         dir_name: "engine",
         crate_ident: "elfin_engine",
@@ -282,6 +292,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         allowed_deps_only: None,
         allowed_same_tier_deps: &[],
         forbidden_deps: &[
+            "elfin-driver",
             "elfin-context",
             "elfin-permission",
             "elfin-hooks",
@@ -303,6 +314,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         allowed_deps_only: None,
         allowed_same_tier_deps: &[],
         forbidden_deps: &[
+            "elfin-driver",
             "elfin-engine",
             "elfin-hooks",
             "elfin-cli",

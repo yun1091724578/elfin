@@ -1,0 +1,10 @@
+[package]
+name = "elfin-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Goal transitions and settlement policy for the optional Elfin driver"
+
+[lints]
+workspace = true

@@ -1,4 +1,6 @@
 mod common;
+#[path = "driver/probes.rs"]
+mod driver_probes;
 
 use corin::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ExternService, Plugin,

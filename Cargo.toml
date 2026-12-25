@@ -13,6 +13,7 @@ members = [
     "crates/skills",
     "crates/session",
     "crates/engine",
+    "crates/driver",
     "crates/sandbox",
     "crates/host",
     "crates/cli",
@@ -21,7 +22,7 @@ members = [
     "xtask",
 ]
 # Default bare `cargo check` / `cargo build` targets core product crates;
-# `--workspace` (and `xtask ci`) continues to build and test all 17 members.
+# `--workspace` (and `xtask ci`) continues to build and test all members.
 default-members = [
     "crates/fs-util",
     "crates/agent-ir",
@@ -35,6 +36,7 @@ default-members = [
     "crates/skills",
     "crates/session",
     "crates/engine",
+    "crates/driver",
     "crates/sandbox",
     "crates/host",
     "crates/cli",
@@ -60,6 +62,7 @@ elfin-skills = { path = "crates/skills" }
 elfin-session = { path = "crates/session" }
 elfin-sandbox = { path = "crates/sandbox" }
 elfin-engine = { path = "crates/engine" }
+elfin-driver = { path = "crates/driver" }
 elfin-host = { path = "crates/host" }
 corin = "1.5.0"
 corin-process = "1.5.0"
