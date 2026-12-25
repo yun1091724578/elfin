@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use crate::rules::{CrateRule, CRATE_RULES};
+use crate::rules::{CrateRule, CRATE_RULES, DEV_DEP_CROSS_TIER_ALLOWLIST};
 
 // ============================================================================
 // 1. Crate DAG & Tier-0 Purity
@@ -73,7 +73,13 @@ pub(crate) fn check_workspace_crate_dag(repo_root: &Path) -> Vec<String> {
         Ok(v) => v,
         Err(err) => return vec![format!("解析 cargo metadata JSON 失败: {err}")],
     };
-    check_metadata_dag(&metadata, repo_root, CRATE_RULES)
+    check_metadata_dag_with(
+        &metadata,
+        repo_root,
+        CRATE_RULES,
+        DEV_DEP_CROSS_TIER_ALLOWLIST,
+        true,
+    )
 }
 
 fn is_under_crates_dir(manifest_path: &str, repo_root: &Path) -> bool {
@@ -91,10 +97,27 @@ fn is_under_crates_dir(manifest_path: &str, repo_root: &Path) -> bool {
     norm_manifest.starts_with(&prefix)
 }
 
+#[cfg(test)]
 pub(crate) fn check_metadata_dag(
     metadata: &JsonValue,
     repo_root: &Path,
     rules: &[CrateRule],
+) -> Vec<String> {
+    check_metadata_dag_with(
+        metadata,
+        repo_root,
+        rules,
+        DEV_DEP_CROSS_TIER_ALLOWLIST,
+        false,
+    )
+}
+
+pub(crate) fn check_metadata_dag_with(
+    metadata: &JsonValue,
+    repo_root: &Path,
+    rules: &[CrateRule],
+    dev_dep_allowlist: &[(&str, &str)],
+    check_liveness: bool,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     let rule_map: BTreeMap<&str, &CrateRule> = rules.iter().map(|r| (r.name, r)).collect();
@@ -102,7 +125,14 @@ pub(crate) fn check_metadata_dag(
         return vec!["cargo metadata 缺少 packages 数组".to_string()];
     };
 
+    let dev_allow_set: BTreeSet<(&str, &str)> = dev_dep_allowlist.iter().copied().collect();
+    if dev_allow_set.len() != dev_dep_allowlist.len() {
+        violations.push("DEV_DEP_CROSS_TIER_ALLOWLIST 存在重复条目".to_string());
+    }
+
     let mut seen_crates: BTreeSet<String> = BTreeSet::new();
+    let mut seen_same_tier_edges: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_cross_tier_dev_edges: BTreeSet<(String, String)> = BTreeSet::new();
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for pkg in packages {
@@ -128,13 +158,23 @@ pub(crate) fn check_metadata_dag(
                 let Some(dep_name) = dep.get("name").and_then(JsonValue::as_str) else {
                     continue;
                 };
-                // Test fixtures can compose concrete plugins, but must never
-                // introduce a reverse path into their own dependency graph.
+                // Test fixtures can compose lower-tier plugins, must never form cycles, and
+                // upward/same-tier dev-dependencies are ratcheted via DEV_DEP_CROSS_TIER_ALLOWLIST.
                 if dep.get("kind").and_then(JsonValue::as_str) == Some("dev") {
-                    if rule_map.contains_key(dep_name) {
+                    if let Some(target_rule) = rule_map.get(dep_name) {
                         adj.entry(name.to_string())
                             .or_default()
                             .push(dep_name.to_string());
+                        if target_rule.tier >= rule.tier {
+                            seen_cross_tier_dev_edges
+                                .insert((name.to_string(), dep_name.to_string()));
+                            if !dev_allow_set.contains(&(name, dep_name)) {
+                                violations.push(format!(
+                                    "dev-dependencies 跨层/同层违规：{name} (tier {}) 不得在 dev-dependencies 中依赖 {dep_name} (tier {})（跨插件集成测试请放到 Tier-5 elfin-integration-tests）",
+                                    rule.tier, target_rule.tier
+                                ));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -175,6 +215,14 @@ pub(crate) fn check_metadata_dag(
                             "逆向跨层依赖：{name} (tier {}) 不得依赖 {dep_name} (tier {})",
                             rule.tier, target_rule.tier
                         ));
+                    } else if target_rule.tier == rule.tier {
+                        seen_same_tier_edges.insert((name.to_string(), dep_name.to_string()));
+                        if !rule.allowed_same_tier_deps.contains(&dep_name) {
+                            violations.push(format!(
+                                "未授权同层依赖：{name} (tier {}) 不得依赖同层 {dep_name} (tier {})（默认拒绝同层互依；如确需放行请在 CRATE_RULES.allowed_same_tier_deps 中显式登记）",
+                                rule.tier, target_rule.tier
+                            ));
+                        }
                     }
                 }
             }
@@ -211,8 +259,8 @@ pub(crate) fn check_metadata_dag(
         }
     }
 
-    // Liveness-pin `forbidden_deps` so deleted workspace crates (`elfin-*`) and duplicates cannot
-    // silently rot inside `CRATE_RULES`.
+    // Liveness-pin `forbidden_deps`, `allowed_same_tier_deps`, and `DEV_DEP_CROSS_TIER_ALLOWLIST`
+    // so deleted workspace crates (`elfin-*`), duplicates, and stale exemptions cannot silently rot.
     for rule in rules {
         let mut seen_forbidden = BTreeSet::new();
         for &dep in rule.forbidden_deps {
@@ -226,6 +274,43 @@ pub(crate) fn check_metadata_dag(
                 violations.push(format!(
                     "CRATE_RULES[{}].forbidden_deps 引用了不存在的 workspace crate `{dep}`（请清理僵尸条目）",
                     rule.name
+                ));
+            }
+        }
+        let mut seen_same_allow = BTreeSet::new();
+        for &dep in rule.allowed_same_tier_deps {
+            if !seen_same_allow.insert(dep) {
+                violations.push(format!(
+                    "CRATE_RULES[{}].allowed_same_tier_deps 存在重复条目 `{dep}`",
+                    rule.name
+                ));
+            }
+            match rule_map.get(dep) {
+                None => violations.push(format!(
+                    "CRATE_RULES[{}].allowed_same_tier_deps 引用了不存在的 workspace crate `{dep}`",
+                    rule.name
+                )),
+                Some(target) if target.tier != rule.tier => violations.push(format!(
+                    "CRATE_RULES[{}].allowed_same_tier_deps 中的 `{dep}` (tier {}) 与 `{}` (tier {}) 非同层",
+                    rule.name, target.tier, rule.name, rule.tier
+                )),
+                Some(_) if check_liveness
+                    && !seen_same_tier_edges.contains(&(rule.name.to_string(), dep.to_string())) =>
+                {
+                    violations.push(format!(
+                        "CRATE_RULES[{}].allowed_same_tier_deps 条目 `{dep}` 已过期（实际已无该同层依赖）。Fix: 删除过期白名单",
+                        rule.name
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if check_liveness {
+        for &(src, dst) in dev_dep_allowlist {
+            if !seen_cross_tier_dev_edges.contains(&(src.to_string(), dst.to_string())) {
+                violations.push(format!(
+                    "DEV_DEP_CROSS_TIER_ALLOWLIST 条目 (`{src}`, `{dst}`) 已过期（实际已无该跨层/同层 dev-dependency）。Fix: 删除过期白名单"
                 ));
             }
         }
@@ -354,4 +439,334 @@ fn is_forbidden_windows_sys_version(version: &str) -> bool {
         return false;
     };
     ((major == 0 && minor >= 61) || major >= 1) && version != "0.61.2"
+}
+
+// ============================================================================
+// 5. `deny.toml` <-> Workspace Crates License Clarification Sync Guard
+// ============================================================================
+
+const EXPECTED_MITNC_EXPRESSION: &str = "LicenseRef-MITNC-1.0";
+const EXPECTED_MITNC_LICENSE_HASH: &str = "0xe0e15232";
+
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return &raw[..idx];
+        }
+    }
+    raw
+}
+
+fn extract_toml_key_string<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = block.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    while i + kbytes.len() < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && bytes[i..].starts_with(kbytes) {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            let after_key = &block[i + kbytes.len()..];
+            let next_ok = after_key
+                .bytes()
+                .next()
+                .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-'));
+            if prev_ok && next_ok {
+                let rest = after_key.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    let after_eq = after_eq.trim_start();
+                    if let Some(after_q) = after_eq.strip_prefix('"') {
+                        if let Some(end_q) = after_q.find('"') {
+                            return Some(&after_q[..end_q]);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_inline_tables(array_body: &str) -> Vec<String> {
+    let mut tables = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in array_body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if in_quotes {
+            continue;
+        }
+        if ch == '{' {
+            if depth == 0 {
+                start = Some(idx);
+            }
+            depth += 1;
+        } else if ch == '}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(s) = start.take() {
+                    tables.push(array_body[s..=idx].to_string());
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn extract_licenses_array_body(deny_toml: &str, field: &str) -> Vec<String> {
+    let mut in_licenses = false;
+    let mut collecting = false;
+    let mut bracket_depth = 0usize;
+    let mut buf = String::new();
+    let mut table_blocks: Vec<String> = Vec::new();
+    let mut current_table: Option<String> = None;
+    let table_header = format!("[[licenses.{field}]]");
+
+    for raw in deny_toml.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !collecting && line == table_header {
+            if let Some(prev) = current_table.take() {
+                table_blocks.push(prev);
+            }
+            in_licenses = false;
+            current_table = Some(String::new());
+            continue;
+        }
+        if !collecting && line.starts_with('[') && line.ends_with(']') {
+            if let Some(prev) = current_table.take() {
+                table_blocks.push(prev);
+            }
+            in_licenses = line == "[licenses]";
+            continue;
+        }
+        if let Some(ref mut tb) = current_table {
+            tb.push_str(line);
+            tb.push('\n');
+            continue;
+        }
+        if !in_licenses {
+            continue;
+        }
+        let chunk = if !collecting {
+            let Some(rest) = line.strip_prefix(field) else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let after_eq = after_eq.trim_start();
+            let Some(open_idx) = after_eq.find('[') else {
+                continue;
+            };
+            collecting = true;
+            &after_eq[open_idx..]
+        } else {
+            line
+        };
+
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in chunk.chars() {
+            buf.push(ch);
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quotes {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if !in_quotes {
+                if ch == '[' {
+                    bracket_depth += 1;
+                } else if ch == ']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    if bracket_depth == 0 {
+                        collecting = false;
+                        break;
+                    }
+                }
+            }
+        }
+        buf.push('\n');
+    }
+    if let Some(prev) = current_table.take() {
+        table_blocks.push(prev);
+    }
+
+    let mut entries = split_top_level_inline_tables(&buf);
+    entries.extend(table_blocks);
+    entries
+}
+
+pub(crate) fn check_deny_toml_workspace_sync_str(
+    deny_toml: &str,
+    expected_crates: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let exception_blocks = extract_licenses_array_body(deny_toml, "exceptions");
+    let clarify_blocks = extract_licenses_array_body(deny_toml, "clarify");
+
+    if exception_blocks.is_empty() || clarify_blocks.is_empty() {
+        violations.push(
+            "deny.toml: 未解析到 [licenses].exceptions 或 [licenses].clarify 列表（fail closed）"
+                .to_string(),
+        );
+        return violations;
+    }
+
+    let mut exceptions: BTreeSet<String> = BTreeSet::new();
+    for block in &exception_blocks {
+        let Some(crate_name) = extract_toml_key_string(block, "crate") else {
+            continue;
+        };
+        if !exceptions.insert(crate_name.to_string()) {
+            violations.push(format!(
+                "deny.toml: [licenses].exceptions 存在重复的 workspace crate 条目 `{crate_name}`"
+            ));
+        }
+        if expected_crates.contains(crate_name)
+            && !block.contains(&format!("\"{EXPECTED_MITNC_EXPRESSION}\""))
+        {
+            violations.push(format!(
+                "deny.toml: [licenses].exceptions 中 `{crate_name}` 必须授权 `{EXPECTED_MITNC_EXPRESSION}`"
+            ));
+        }
+    }
+
+    let mut clarify: BTreeSet<String> = BTreeSet::new();
+    for block in &clarify_blocks {
+        let Some(crate_name) = extract_toml_key_string(block, "crate") else {
+            continue;
+        };
+        if !clarify.insert(crate_name.to_string()) {
+            violations.push(format!(
+                "deny.toml: [licenses].clarify 存在重复的 workspace crate 条目 `{crate_name}`"
+            ));
+        }
+        if expected_crates.contains(crate_name) {
+            let expr = extract_toml_key_string(block, "expression");
+            if expr != Some(EXPECTED_MITNC_EXPRESSION) {
+                violations.push(format!(
+                    "deny.toml: [licenses].clarify 中 `{crate_name}` 的 expression 必须为 `{EXPECTED_MITNC_EXPRESSION}`（当前为 {expr:?}）"
+                ));
+            }
+            let expected_path = if crate_name == "xtask" {
+                "../LICENSE"
+            } else {
+                "../../LICENSE"
+            };
+            let actual_path = extract_toml_key_string(block, "path");
+            if actual_path != Some(expected_path) {
+                violations.push(format!(
+                    "deny.toml: [licenses].clarify 中 `{crate_name}` 的 license-files path 必须为 `{expected_path}`（当前为 {actual_path:?}）"
+                ));
+            }
+            if !block
+                .to_ascii_lowercase()
+                .contains(EXPECTED_MITNC_LICENSE_HASH)
+            {
+                violations.push(format!(
+                    "deny.toml: [licenses].clarify 中 `{crate_name}` 的 LICENSE hash 与预期 `{EXPECTED_MITNC_LICENSE_HASH}` 不一致"
+                ));
+            }
+        }
+    }
+
+    for krate in expected_crates {
+        if !exceptions.contains(krate) {
+            violations.push(format!(
+                "deny.toml: [licenses].exceptions 缺少 workspace crate `{krate}`（会导致 CI `cargo deny` 失败）。Fix: 同步登记 {EXPECTED_MITNC_EXPRESSION}"
+            ));
+        }
+        if !clarify.contains(krate) {
+            violations.push(format!(
+                "deny.toml: [licenses].clarify 缺少 workspace crate `{krate}`（会导致 CI `cargo deny` 失败）。Fix: 同步登记 LICENSE 哈希澄清"
+            ));
+        }
+    }
+    for extra in exceptions.difference(expected_crates) {
+        if extra.starts_with("elfin-") || extra == "xtask" {
+            violations.push(format!(
+                "deny.toml: [licenses].exceptions 包含已不存在的过期 workspace crate `{extra}`。Fix: 清理过期条目"
+            ));
+        }
+    }
+    for extra in clarify.difference(expected_crates) {
+        if extra.starts_with("elfin-") || extra == "xtask" {
+            violations.push(format!(
+                "deny.toml: [licenses].clarify 包含已不存在的过期 workspace crate `{extra}`。Fix: 清理过期条目"
+            ));
+        }
+    }
+    violations
+}
+
+pub(crate) fn check_deny_toml_workspace_sync(repo_root: &Path, rules: &[CrateRule]) -> Vec<String> {
+    let deny_path = repo_root.join("deny.toml");
+    let text = match std::fs::read_to_string(&deny_path) {
+        Ok(t) => t,
+        Err(err) => {
+            return vec![format!(
+                "缺少或无法读取 deny.toml（{}）: {err}",
+                deny_path.display()
+            )];
+        }
+    };
+    let mut expected: BTreeSet<String> = rules.iter().map(|r| r.name.to_string()).collect();
+    expected.insert("xtask".to_string());
+    check_deny_toml_workspace_sync_str(&text, &expected)
 }

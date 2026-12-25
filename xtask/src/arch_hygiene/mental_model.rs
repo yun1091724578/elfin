@@ -38,8 +38,8 @@ pub(crate) const RAW_CORIN_CALL_ALLOWLIST: &[MentalModelAllowEntry] = &[
     },
     MentalModelAllowEntry {
         file: "crates/eval/src/soak.rs",
-        count: 10,
-        reason: "Raw T3 corin-process soak harness invoking synthetic echo@1 worker",
+        count: 12,
+        reason: "Raw T3 corin-process soak harness invoking synthetic echo@1 worker (including tokio::join! dual-canary calls)",
     },
 ];
 
@@ -259,6 +259,86 @@ impl<'ast> Visit<'ast> for BypassApiVisitor {
             }
         }
         visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.scan_macro_tokens(node);
+        visit::visit_macro(self, node);
+    }
+}
+
+impl BypassApiVisitor {
+    fn scan_macro_tokens(&mut self, mac: &syn::Macro) {
+        fn scan_stream(
+            input: syn::parse::ParseStream<'_>,
+            visitor: &mut BypassApiVisitor,
+        ) -> syn::Result<()> {
+            let mut prev_ident: Option<String> = None;
+            while !input.is_empty() {
+                if input.peek(syn::token::Brace) {
+                    let content;
+                    syn::braced!(content in input);
+                    scan_stream(&content, visitor)?;
+                    prev_ident = None;
+                } else if input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    scan_stream(&content, visitor)?;
+                    prev_ident = None;
+                } else if input.peek(syn::token::Bracket) {
+                    let content;
+                    syn::bracketed!(content in input);
+                    scan_stream(&content, visitor)?;
+                    prev_ident = None;
+                } else if input.peek(syn::Token![.]) {
+                    let _: syn::Token![.] = input.parse()?;
+                    if input.peek(syn::Ident) {
+                        let id: syn::Ident = input.parse()?;
+                        let name = crate::ast_util::ident_name(&id);
+                        if RAW_CORIN_METHOD_NAMES.contains(&name.as_str()) {
+                            visitor.raw_call_count += 1;
+                        } else if ADVANCED_CORIN_METHOD_NAMES.contains(&name.as_str())
+                            || (name == "emit"
+                                && prev_ident
+                                    .as_deref()
+                                    .is_some_and(|p| p == "ctx" || p == "root"))
+                        {
+                            visitor.advanced_api_count += 1;
+                        }
+                        prev_ident = Some(name);
+                    } else {
+                        prev_ident = None;
+                    }
+                } else if input.peek(syn::Token![::]) {
+                    let _: syn::Token![::] = input.parse()?;
+                    if input.peek(syn::Ident) {
+                        let id: syn::Ident = input.parse()?;
+                        let name = crate::ast_util::ident_name(&id);
+                        if name == "local_direct" && input.peek(syn::token::Paren) {
+                            visitor.raw_call_count += 1;
+                        }
+                        prev_ident = Some(name);
+                    } else {
+                        prev_ident = None;
+                    }
+                } else if input.peek(syn::Ident) {
+                    let id: syn::Ident = input.parse()?;
+                    prev_ident = Some(crate::ast_util::ident_name(&id));
+                } else {
+                    input.step(|cursor| match cursor.token_tree() {
+                        Some((_, next)) => Ok(((), next)),
+                        None => Err(cursor.error("unexpected eof")),
+                    })?;
+                    prev_ident = None;
+                }
+            }
+            Ok(())
+        }
+
+        let _ = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream<'_>| scan_stream(input, self),
+            mac.tokens.clone(),
+        );
     }
 }
 

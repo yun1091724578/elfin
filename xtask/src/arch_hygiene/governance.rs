@@ -1,3 +1,7 @@
+use super::ffi_policy::{
+    check_unsafe_item_ratchet_with, check_windows_ffi_soundness_boundaries as check_ffi_boundaries,
+    count_lint_suppressions_in_file, UNSAFE_ITEM_RATCHETS,
+};
 use super::model::ParsedCrateSources;
 use crate::ast_util::{collect_rs_files, has_cfg_test, rel_posix};
 use crate::rules::MAX_SRC_FILE_LINES;
@@ -102,89 +106,8 @@ fn root_unsafe_lint(attrs: &[Attribute]) -> RootUnsafeLint {
     RootUnsafeLint::None
 }
 
-struct AttrLintCounter {
-    target_lint: &'static str,
-    count: usize,
-}
-
-impl AttrLintCounter {
-    fn check_attrs(&mut self, attrs: &[Attribute]) {
-        for attr in attrs {
-            if attr_mentions_lint(attr, "allow", self.target_lint) {
-                self.count += 1;
-            }
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for AttrLintCounter {
-    fn visit_item(&mut self, node: &'ast syn::Item) {
-        let attrs = match node {
-            syn::Item::Fn(i) => Some(&i.attrs),
-            syn::Item::Mod(i) => Some(&i.attrs),
-            syn::Item::Impl(i) => Some(&i.attrs),
-            syn::Item::Struct(i) => Some(&i.attrs),
-            syn::Item::Enum(i) => Some(&i.attrs),
-            syn::Item::Trait(i) => Some(&i.attrs),
-            syn::Item::ForeignMod(i) => Some(&i.attrs),
-            syn::Item::Static(i) => Some(&i.attrs),
-            syn::Item::Const(i) => Some(&i.attrs),
-            syn::Item::Type(i) => Some(&i.attrs),
-            syn::Item::Use(i) => Some(&i.attrs),
-            _ => None,
-        };
-        if let Some(a) = attrs {
-            if has_cfg_test(a) {
-                return;
-            }
-            self.check_attrs(a);
-        }
-        visit::visit_item(self, node);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if has_cfg_test(&node.attrs) {
-            return;
-        }
-        self.check_attrs(&node.attrs);
-        visit::visit_impl_item_fn(self, node);
-    }
-
-    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
-        if has_cfg_test(&node.attrs) {
-            return;
-        }
-        self.check_attrs(&node.attrs);
-        visit::visit_trait_item_fn(self, node);
-    }
-
-    fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
-        self.check_attrs(&node.attrs);
-        visit::visit_expr_unsafe(self, node);
-    }
-
-    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
-        match node {
-            syn::Stmt::Local(l) => self.check_attrs(&l.attrs),
-            syn::Stmt::Expr(syn::Expr::Block(b), _) => self.check_attrs(&b.attrs),
-            _ => {}
-        }
-        visit::visit_stmt(self, node);
-    }
-}
-
 fn count_allow_lint_in_file(ast: &syn::File, target_lint: &'static str) -> usize {
-    let mut visitor = AttrLintCounter {
-        target_lint,
-        count: 0,
-    };
-    for attr in &ast.attrs {
-        if attr_mentions_lint(attr, "allow", target_lint) {
-            visitor.count += 1;
-        }
-    }
-    visitor.visit_file(ast);
-    visitor.count
+    count_lint_suppressions_in_file(ast, target_lint)
 }
 
 pub(crate) fn check_unsafe_code_policy_with(
@@ -280,7 +203,13 @@ pub(crate) fn check_unsafe_code_policy_with(
 }
 
 pub(crate) fn check_unsafe_code_policy(parsed_crates: &[ParsedCrateSources]) -> Vec<String> {
-    check_unsafe_code_policy_with(parsed_crates, UNSAFE_DENY_CRATES, UNSAFE_ALLOW_SITES)
+    let mut violations =
+        check_unsafe_code_policy_with(parsed_crates, UNSAFE_DENY_CRATES, UNSAFE_ALLOW_SITES);
+    violations.extend(check_unsafe_item_ratchet_with(
+        parsed_crates,
+        UNSAFE_ITEM_RATCHETS,
+    ));
+    violations
 }
 
 // ============================================================================
@@ -901,4 +830,11 @@ pub(crate) fn check_test_level_triggered_handshakes(
         }
     }
     violations
+}
+
+pub(crate) fn check_windows_ffi_soundness_boundaries(
+    parsed_crates: &[ParsedCrateSources],
+) -> Vec<String> {
+    let files: Vec<&str> = UNSAFE_ALLOW_SITES.iter().map(|s| s.file).collect();
+    check_ffi_boundaries(parsed_crates, &files)
 }

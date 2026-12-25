@@ -18,7 +18,7 @@ use elfin_permission::interceptor::{build_core_method_allow_list, FRONTEND_PERMI
 /// - `elfin-eval` → `engine@1`, `provider@1::list_models`,
 ///   `permission@1::{get_mode, set_mode, cycle_mode, list_rules, grant_rule, clear_session_rules, audit_status}`
 ///   (never `tools@1`)
-/// - `elfin-context` → `provider@1::complete`, `session@1::put_artifact`
+/// - `elfin-context` → `provider@1::{complete, list_models}`, `session@1::put_artifact`
 /// - `elfin-tools`, `elfin-composite-tools`, `elfin-tools-remote` → `session@1::read_artifact`
 /// - `elfin-permission` → `approval@1::decide`, `provider@1::complete`
 /// - `elfin-approval`, `elfin-sandbox` → zero outbound plugin-to-plugin RPC grants (default-deny)
@@ -91,9 +91,13 @@ mod tests {
             assert!(list.check(&caller, APPROVAL_SERVICE_KEY, "decide").is_err());
         }
 
-        // Context & tool carriers only have narrow artifact/completion grants.
+        // Context & tool carriers only have narrow artifact/completion/model-capability grants.
         let ctx = plugin_caller("elfin-context");
         assert!(list.check(&ctx, PROVIDER_SERVICE_KEY, "complete").is_ok());
+        assert!(list
+            .check(&ctx, PROVIDER_SERVICE_KEY, "list_models")
+            .is_ok());
+        assert!(list.check(&ctx, PROVIDER_SERVICE_KEY, "stream").is_err());
         assert!(list
             .check(&ctx, SESSION_SERVICE_KEY, "put_artifact")
             .is_ok());

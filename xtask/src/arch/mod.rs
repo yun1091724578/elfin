@@ -62,6 +62,7 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         repo_root,
         CRATE_RULES,
     ));
+    violations.extend(dag::check_deny_toml_workspace_sync(repo_root, CRATE_RULES));
     violations.extend(dag::check_workspace_crate_dag(repo_root));
     violations.extend(boundaries::check_adapter_boundaries(repo_root));
     violations.extend(boundaries::check_engine_boundaries(repo_root));
@@ -92,6 +93,9 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         &parsed_src,
     ));
     violations.extend(crate::arch_hygiene::check_unsafe_code_policy(&parsed_src));
+    violations.extend(crate::arch_hygiene::check_windows_ffi_soundness_boundaries(
+        &parsed_src,
+    ));
     violations.extend(crate::arch_hygiene::check_sync_primitive_discipline(
         &parsed_src,
     ));

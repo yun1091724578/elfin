@@ -147,6 +147,145 @@ fn dag_guard_rejects_production_path_attr_child_parent_backedge_and_subtree_cycl
 }
 
 #[test]
+fn dag_guard_catches_macro_hidden_cycles_root_backedges_multihop_reexports_and_include() {
+    // 1. Macro-hidden bidirectional cycle (`tokio::select!` / `format!`) must be caught.
+    let macro_cycle = synthetic_crate(
+        "engine",
+        "elfin_engine",
+        &[
+            (
+                "a.rs",
+                "pub async fn a() { tokio::select! { _ = crate::b::b() => {} } }",
+            ),
+            (
+                "b.rs",
+                "pub async fn b() { let _ = format!(\"{}\", crate::a::tag()); }",
+            ),
+        ],
+    );
+    let v_macro_cycle = check_crate_module_dag_and_tiers(&macro_cycle, &[], true);
+    assert!(
+        v_macro_cycle.iter().any(|m| m.contains("依赖环")),
+        "macro-hidden module cycle must be caught: {v_macro_cycle:?}"
+    );
+
+    // 2. Macro-hidden upward role edge (`domain -> service` inside `format!`) must fail.
+    let macro_upward = synthetic_crate(
+        "demo",
+        "elfin_demo",
+        &[
+            (
+                "domain_a.rs",
+                "pub fn f() -> String { format!(\"{}\", crate::service::LABEL) }",
+            ),
+            ("service.rs", "pub const LABEL: &str = \"svc\";"),
+        ],
+    );
+    let v_macro_up = check_crate_module_dag_and_tiers(&macro_upward, &[], true);
+    assert!(
+        v_macro_up
+            .iter()
+            .any(|m| m.contains("逆向跨层依赖") && m.contains("domain_a")),
+        "macro-hidden upward role edge must be caught: {v_macro_up:?}"
+    );
+
+    // 3. Root `lib.rs` defining business types + submodule reaching back (`lib.rs <-> plugin.rs`)
+    //    must fail closed!
+    let fat_lib = synthetic_crate(
+        "sandbox",
+        "elfin_sandbox",
+        &[
+            (
+                "lib.rs",
+                "pub mod plugin; pub use plugin::SandboxPlugin; pub struct ToolBoundary;",
+            ),
+            (
+                "plugin.rs",
+                "use crate::ToolBoundary; pub struct SandboxPlugin(pub ToolBoundary);",
+            ),
+        ],
+    );
+    let v_lib = check_crate_module_dag_and_tiers(&fat_lib, &[], true);
+    assert!(
+        v_lib
+            .iter()
+            .any(|m| m.contains("lib.rs") && (m.contains("门面") || m.contains("回引"))),
+        "fat lib.rs / lib.rs <-> plugin.rs back-edge must fail: {v_lib:?}"
+    );
+
+    // 4. Binary `main.rs` defining an item imported back by a submodule (`main.rs <-> worker.rs`)
+    //    must fail closed!
+    let main_backedge = synthetic_crate(
+        "eval",
+        "elfin_eval",
+        &[
+            (
+                "main.rs",
+                "mod worker; pub struct MainCfg; fn main() { worker::run(); }",
+            ),
+            (
+                "worker.rs",
+                "use crate::MainCfg; pub fn run() { let _ = MainCfg; }",
+            ),
+        ],
+    );
+    let v_main = check_crate_module_dag_and_tiers(&main_backedge, &[], true);
+    assert!(
+        v_main
+            .iter()
+            .any(|m| m.contains("worker.rs") && m.contains("回引")),
+        "submodule back-edge into main.rs must fail: {v_main:?}"
+    );
+
+    // 5. Multi-hop `mod.rs` + `pub use ...::*` glob re-export cycle must resolve to true owner:
+    //    `lib.rs` (`pub use a::*`) <- `a/mod.rs` (`pub use inner::*`) <- `a/inner.rs` (`X`, calls `b`)
+    //    and `a/sibling.rs` imports `crate::X` while `a/inner.rs` calls `a::sibling::f`!
+    let multihop_glob = synthetic_crate(
+        "driver",
+        "elfin_driver",
+        &[
+            ("lib.rs", "pub mod a; pub use a::*;"),
+            (
+                "a/mod.rs",
+                "pub mod inner; pub mod sibling; pub use inner::*;",
+            ),
+            (
+                "a/inner.rs",
+                "pub struct X; pub fn run() { super::sibling::f(); }",
+            ),
+            ("a/sibling.rs", "use crate::X; pub fn f() { let _ = X; }"),
+        ],
+    );
+    let v_mh = check_crate_module_dag_and_tiers(&multihop_glob, &[], true);
+    assert!(
+        v_mh.iter().any(|m| m.contains("依赖环")),
+        "multi-hop mod.rs + glob pub use cycle must be caught: {v_mh:?}"
+    );
+
+    // 6. Production `include!(...)` must be rejected while `#[cfg(test)]` `include!` is allowed.
+    let inc_bad = synthetic_crate(
+        "demo",
+        "elfin_demo",
+        &[(
+            "a.rs",
+            "include!(\"hidden.rs\");\n#[cfg(test)]\nmod tests { include!(\"ok_test.rs\"); }",
+        )],
+    );
+    let v_inc = check_crate_module_dag_and_tiers(&inc_bad, &[], true);
+    assert!(
+        v_inc
+            .iter()
+            .any(|m| m.contains("include!") && m.contains("a.rs")),
+        "production include! must fail closed: {v_inc:?}"
+    );
+    assert_eq!(
+        v_inc.iter().filter(|m| m.contains("include!")).count(),
+        1,
+        "test-only include! must not trigger: {v_inc:?}"
+    );
+}
+
+#[test]
 fn xtask_itself_satisfies_strict_unidirectional_acyclic_dag() {
     let root = crate::workspace_root();
     let (bundle, parse_errors) = parse_xtask_src(&root);

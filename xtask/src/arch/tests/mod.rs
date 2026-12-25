@@ -687,6 +687,107 @@ fn spawn_scoped_guard_rejects_discarded_cancel_token() {
 }
 
 #[test]
+fn crate_dag_guard_default_denies_same_tier_and_unregistered_cross_tier_dev_deps() {
+    let root = PathBuf::from("/repo");
+    // 1. Default-deny same-tier normal deps: even without manual `forbidden_deps` duplication,
+    //    `elfin-provider (T1) -> elfin-hooks (T1)` and `elfin-driver (T2) -> elfin-engine (T2)`
+    //    MUST fail closed!
+    // 2. Unregistered upward/lateral dev-dep (`elfin-hooks (T1) --dev--> elfin-engine (T2)`)
+    //    MUST fail closed!
+    let packages = CRATE_RULES
+        .iter()
+        .map(|rule| {
+            let (normal, dev): (&[&str], &[&str]) = match rule.name {
+                "elfin-ir" => (&["serde"], &[]),
+                "elfin-contracts" => (&["elfin-ir", "corin"], &[]),
+                "elfin-provider" => (&["elfin-ir", "elfin-hooks"], &[]),
+                "elfin-hooks" => (&["elfin-ir"], &["elfin-engine"]),
+                "elfin-engine" => (&["elfin-ir", "corin"], &[]),
+                "elfin-sandbox" => (&["elfin-tools", "corin-sandbox"], &[]),
+                _ => (&[], &[]),
+            };
+            let deps = normal
+                .iter()
+                .map(|name| json!({"name": name, "kind": null, "features": []}))
+                .chain(
+                    dev.iter()
+                        .map(|name| json!({"name": name, "kind": "dev", "features": []})),
+                )
+                .collect::<Vec<_>>();
+            json!({
+                "name": rule.name,
+                "manifest_path": format!("/repo/crates/{}/Cargo.toml", rule.dir_name),
+                "dependencies": deps
+            })
+        })
+        .collect::<Vec<_>>();
+    let bad_meta = json!({ "packages": packages });
+    let violations = check_metadata_dag(&bad_meta, &root, CRATE_RULES);
+    assert!(
+        violations.iter().any(|v| v.contains("elfin-provider")
+            && v.contains("elfin-hooks")
+            && v.contains("同层")),
+        "same-tier elfin-provider -> elfin-hooks must be denied by default: {violations:?}"
+    );
+    assert!(
+        violations.iter().any(|v| v.contains("elfin-hooks")
+            && v.contains("elfin-engine")
+            && v.contains("dev-dependencies")),
+        "unregistered upward dev-dep elfin-hooks -> elfin-engine must fail closed: {violations:?}"
+    );
+
+    // 3. Stale `allowed_same_tier_deps` and stale `DEV_DEP_CROSS_TIER_ALLOWLIST` entries must fail
+    //    when liveness checking is enabled.
+    let stale_rules = [
+        CrateRule {
+            name: "elfin-a",
+            dir_name: "a",
+            crate_ident: "elfin_a",
+            tier: 1,
+            allowed_deps_only: None,
+            allowed_same_tier_deps: &["elfin-b"],
+            forbidden_deps: &[],
+            forbidden_tokio_features: &["full"],
+        },
+        CrateRule {
+            name: "elfin-b",
+            dir_name: "b",
+            crate_ident: "elfin_b",
+            tier: 1,
+            allowed_deps_only: None,
+            allowed_same_tier_deps: &[],
+            forbidden_deps: &[],
+            forbidden_tokio_features: &["full"],
+        },
+    ];
+    let stale_meta = json!({
+        "packages": [
+            { "name": "elfin-a", "manifest_path": "/repo/crates/a/Cargo.toml", "dependencies": [] },
+            { "name": "elfin-b", "manifest_path": "/repo/crates/b/Cargo.toml", "dependencies": [] }
+        ]
+    });
+    let stale_v = check_metadata_dag_with(
+        &stale_meta,
+        &root,
+        &stale_rules,
+        &[("elfin-a", "elfin-b")],
+        true,
+    );
+    assert!(
+        stale_v
+            .iter()
+            .any(|v| v.contains("allowed_same_tier_deps") && v.contains("已过期")),
+        "stale allowed_same_tier_deps must fail: {stale_v:?}"
+    );
+    assert!(
+        stale_v
+            .iter()
+            .any(|v| v.contains("DEV_DEP_CROSS_TIER_ALLOWLIST") && v.contains("已过期")),
+        "stale DEV_DEP_CROSS_TIER_ALLOWLIST must fail: {stale_v:?}"
+    );
+}
+
+#[test]
 fn crate_dag_guard_rejects_zombie_and_duplicate_forbidden_deps() {
     let repo = Path::new("repo");
     let rules = [CrateRule {
@@ -695,6 +796,7 @@ fn crate_dag_guard_rejects_zombie_and_duplicate_forbidden_deps() {
         crate_ident: "elfin_alpha",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &["elfin-ghost", "tokio", "tokio"],
         forbidden_tokio_features: &["full"],
     }];
@@ -772,4 +874,114 @@ fn corin_dependencies_must_resolve_without_local_overrides() {
     let errors = super::dag::check_lockfile_str(&patched);
     assert_eq!(errors.len(), 1);
     assert!(errors[0].contains("corin-sandbox"));
+}
+
+#[test]
+fn deny_toml_workspace_sync_guard_catches_missing_duplicate_and_stale_crates() {
+    use std::collections::BTreeSet;
+
+    let expected: BTreeSet<String> = ["elfin-ir", "elfin-driver", "xtask"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    let clean = r#"
+[licenses]
+version = 2
+exceptions = [
+    { crate = "elfin-ir", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-driver", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "xtask", allow = ["LicenseRef-MITNC-1.0"] },
+]
+clarify = [
+    { crate = "elfin-ir", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-driver", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "xtask", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../LICENSE", hash = 0xe0e15232 }] },
+]
+"#;
+    assert!(
+        check_deny_toml_workspace_sync_str(clean, &expected).is_empty(),
+        "clean deny.toml must pass"
+    );
+
+    let drifted = r#"
+[licenses]
+version = 2
+exceptions = [
+    { crate = "elfin-ir", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-ir", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "elfin-ghost", allow = ["LicenseRef-MITNC-1.0"] },
+    { crate = "xtask", allow = ["LicenseRef-MITNC-1.0"] },
+]
+clarify = [
+    { crate = "elfin-ir", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "xtask", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../LICENSE", hash = 0xe0e15232 }] },
+]
+"#;
+    let v = check_deny_toml_workspace_sync_str(drifted, &expected);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("exceptions") && m.contains("elfin-driver")),
+        "missing crate in exceptions must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("clarify") && m.contains("elfin-driver")),
+        "missing crate in clarify must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("重复") && m.contains("elfin-ir")),
+        "duplicate crate entry must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("过期") && m.contains("elfin-ghost")),
+        "stale workspace crate entry must fail: {v:?}"
+    );
+
+    let empty = "[advisories]\nversion = 2\n";
+    let v_empty = check_deny_toml_workspace_sync_str(empty, &expected);
+    assert!(
+        v_empty.iter().any(|m| m.contains("fail closed")),
+        "unparseable/missing licenses lists must fail closed: {v_empty:?}"
+    );
+
+    // Wrong license path (`../LICENSE` on a crates/* member), wrong hash, and wrong expression
+    // must all fail; single-line array with inline comments must parse cleanly.
+    let bad_meta = r#"
+[licenses]
+version = 2
+exceptions = [{ crate = "elfin-ir", allow = ["MIT"] }, { crate = "elfin-driver", allow = ["LicenseRef-MITNC-1.0"] }, { crate = "xtask", allow = ["LicenseRef-MITNC-1.0"] }]
+clarify = [
+    { crate = "elfin-ir", expression = "MIT", license-files = [{ path = "../../LICENSE", hash = 0xe0e15232 }] },
+    { crate = "elfin-driver", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../LICENSE", hash = 0xdeadbeef }] },
+    { crate = "xtask", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "../LICENSE", hash = 0xe0e15232 }] },
+]
+"#;
+    let v_meta = check_deny_toml_workspace_sync_str(bad_meta, &expected);
+    assert!(
+        v_meta
+            .iter()
+            .any(|m| m.contains("elfin-ir") && m.contains("exceptions")),
+        "wrong allow expression in exceptions must fail: {v_meta:?}"
+    );
+    assert!(
+        v_meta
+            .iter()
+            .any(|m| m.contains("elfin-ir") && m.contains("expression")),
+        "wrong expression in clarify must fail: {v_meta:?}"
+    );
+    assert!(
+        v_meta
+            .iter()
+            .any(|m| m.contains("elfin-driver") && m.contains("../../LICENSE")),
+        "wrong LICENSE relative path must fail: {v_meta:?}"
+    );
+    assert!(
+        v_meta
+            .iter()
+            .any(|m| m.contains("elfin-driver") && m.contains("0xe0e15232")),
+        "wrong LICENSE hash must fail: {v_meta:?}"
+    );
 }

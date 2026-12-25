@@ -13,7 +13,9 @@
 
 mod async_io;
 mod docs_lints;
+mod ffi_policy;
 mod governance;
+mod inherent_impls;
 mod mental_model;
 mod model;
 mod path_resolve;
@@ -33,6 +35,7 @@ pub(crate) use governance::{
     check_contributing_governance_sync, check_readme_corin_version_sync,
     check_sync_primitive_discipline, check_test_level_triggered_handshakes,
     check_too_many_arguments_ratchet, check_unsafe_code_policy,
+    check_windows_ffi_soundness_boundaries,
 };
 pub(crate) use mental_model::{check_corin_mental_model_bypasses, check_corin_service_contracts};
 pub(crate) use model::{parse_workspace_src_once, parse_xtask_src};

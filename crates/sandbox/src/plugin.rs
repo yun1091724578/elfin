@@ -1,7 +1,9 @@
 //! Corin lifecycle plugin (`"elfin-sandbox"`) owning an [`Arc<ToolBoundary>`] and registering
-//! cooperative `Disposable::sync` teardown on its own Corin fiber (`mod_tier("sandbox", "plugin", 6)`).
+//! cooperative `Disposable::sync` teardown on its own Corin fiber (automatic Corin role 3).
 
-use crate::{EgressProxyPolicy, InPlaceSandboxConfig, ToolBoundary};
+use crate::boundary::ToolBoundary;
+use crate::inplace::InPlaceSandboxConfig;
+use crate::proxy::EgressProxyPolicy;
 use corin::core::{run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin};
 use elfin_ir::SandboxStatusReport;
 use std::sync::Arc;

@@ -187,16 +187,57 @@ pub(crate) fn check_root_unwrap_deny_lint(
                     file.rel_posix
                 ));
             }
+            for lint in ["clippy::unwrap_used", "clippy::expect_used"] {
+                let suppressed =
+                    super::ffi_policy::count_lint_suppressions_in_file(&file.ast, lint);
+                if suppressed > 0 {
+                    violations.push(format!(
+                        "{}: 生产代码禁止局部豁免 `{lint}`（发现 {suppressed} 处 allow/expect/cfg_attr）。Fix: 改用显式错误处理",
+                        file.rel_posix
+                    ));
+                }
+            }
         }
     }
     let xtask_main = repo_root.join("xtask").join("src").join("main.rs");
-    if let Ok(src) = std::fs::read_to_string(&xtask_main) {
-        if let Ok(ast) = syn::parse_file(&src) {
+    match std::fs::read_to_string(&xtask_main)
+        .map_err(|e| format!("xtask/src/main.rs: 读取失败: {e}"))
+        .and_then(|src| {
+            syn::parse_file(&src).map_err(|e| format!("xtask/src/main.rs: syn 解析失败: {e}"))
+        }) {
+        Ok(ast) => {
             if !ast.attrs.iter().any(attr_has_non_test_unwrap_expect_deny) {
                 violations.push(
                     "xtask/src/main.rs: 根文件缺少 `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`"
                         .to_string(),
                 );
+            }
+        }
+        Err(err) => violations.push(err),
+    }
+    let xtask_src = repo_root.join("xtask").join("src");
+    if xtask_src.is_dir() {
+        let mut paths = Vec::new();
+        crate::ast_util::collect_rs_files(&xtask_src, &mut paths);
+        for path in paths {
+            let label = crate::ast_util::rel_posix(&path, repo_root);
+            match std::fs::read_to_string(&path)
+                .map_err(|e| format!("{label}: 读取失败: {e}"))
+                .and_then(|src| {
+                    syn::parse_file(&src).map_err(|e| format!("{label}: syn 解析失败: {e}"))
+                }) {
+                Ok(ast) => {
+                    for lint in ["clippy::unwrap_used", "clippy::expect_used"] {
+                        let suppressed =
+                            super::ffi_policy::count_lint_suppressions_in_file(&ast, lint);
+                        if suppressed > 0 {
+                            violations.push(format!(
+                                "{label}: xtask 生产代码禁止局部豁免 `{lint}`（发现 {suppressed} 处）"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => violations.push(err),
             }
         }
     }

@@ -45,9 +45,24 @@ pub(crate) struct CrateRule {
     pub(crate) tier: u8,
     /// If `Some`, ONLY these normal/build dependencies are permitted (Tier-0 exact purity).
     pub(crate) allowed_deps_only: Option<&'static [&'static str]>,
+    /// Explicitly authorized same-tier workspace dependencies (default-deny: same-tier peers are
+    /// forbidden unless liveness-pinned here).
+    pub(crate) allowed_same_tier_deps: &'static [&'static str],
     pub(crate) forbidden_deps: &'static [&'static str],
     pub(crate) forbidden_tokio_features: &'static [&'static str],
 }
+
+/// Liveness-pinned allowlist for existing upward or same-tier workspace `[dev-dependencies]`
+/// (`(crate_name, dev_dep_name)`). New multi-plugin composition tests should live in Tier-5
+/// `elfin-integration-tests` rather than introducing cross-tier `dev-dependencies` on Tier-1 crates.
+pub(crate) const DEV_DEP_CROSS_TIER_ALLOWLIST: &[(&str, &str)] = &[
+    ("elfin-context", "elfin-provider"),
+    ("elfin-session", "elfin-engine"),
+    ("elfin-session", "elfin-provider"),
+    ("elfin-session", "elfin-tools"),
+    ("elfin-tools", "elfin-engine"),
+    ("elfin-tools", "elfin-provider"),
+];
 
 pub(crate) const CRATE_RULES: &[CrateRule] = &[
     CrateRule {
@@ -56,6 +71,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_fs",
         tier: 0,
         allowed_deps_only: Some(&[]),
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "tokio",
             "reqwest",
@@ -72,6 +88,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_ir",
         tier: 0,
         allowed_deps_only: Some(&["serde", "serde_json", "thiserror", "zeroize", "base64"]),
+        allowed_same_tier_deps: &[],
         forbidden_deps: &["tokio", "reqwest", "corin", "corin-core"],
         forbidden_tokio_features: &["full"],
     },
@@ -81,6 +98,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_contracts",
         tier: 0,
         allowed_deps_only: Some(&["elfin-ir", "corin", "serde", "serde_json"]),
+        allowed_same_tier_deps: &["elfin-ir"],
         forbidden_deps: &[
             "tokio",
             "reqwest",
@@ -104,6 +122,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_context",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-permission",
             "elfin-provider",
@@ -122,6 +141,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_permission",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-provider",
@@ -140,6 +160,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_hooks",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
@@ -159,6 +180,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_provider",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
@@ -177,6 +199,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_tools",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
@@ -195,6 +218,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_web",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
@@ -214,6 +238,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_skills",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
@@ -235,6 +260,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_session",
         tier: 1,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
@@ -254,9 +280,11 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_engine",
         tier: 2,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-context",
             "elfin-permission",
+            "elfin-hooks",
             "elfin-provider",
             "elfin-tools",
             "elfin-web",
@@ -273,8 +301,10 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_sandbox",
         tier: 2,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[
             "elfin-engine",
+            "elfin-hooks",
             "elfin-cli",
             "elfin-eval",
             "elfin-provider",
@@ -292,6 +322,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_host",
         tier: 3,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &["elfin-cli", "elfin-eval", "elfin-integration-tests"],
         forbidden_tokio_features: &["full"],
     },
@@ -301,6 +332,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_cli",
         tier: 4,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &["elfin-eval"],
         forbidden_tokio_features: &["full"],
     },
@@ -310,6 +342,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_integration_tests",
         tier: 5,
         allowed_deps_only: Some(&[]),
+        allowed_same_tier_deps: &[],
         forbidden_deps: &[],
         forbidden_tokio_features: &["full"],
     },
@@ -319,6 +352,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_eval",
         tier: 4,
         allowed_deps_only: None,
+        allowed_same_tier_deps: &[],
         forbidden_deps: &["elfin-cli"],
         forbidden_tokio_features: &["full"],
     },

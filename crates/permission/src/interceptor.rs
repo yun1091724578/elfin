@@ -68,7 +68,11 @@ pub fn build_core_method_allow_list() -> MethodAllowList {
             PERMISSION_SERVICE_KEY,
             FRONTEND_PERMISSION_METHODS,
         )
-        .allow_plugin_method("elfin-context", PROVIDER_SERVICE_KEY, "complete")
+        .allow_plugin_methods(
+            "elfin-context",
+            PROVIDER_SERVICE_KEY,
+            ["complete", "list_models"],
+        )
         .allow_plugin_method("elfin-context", SESSION_SERVICE_KEY, "put_artifact")
         .allow_plugin_method("elfin-tools", SESSION_SERVICE_KEY, "read_artifact")
         .allow_plugin_method(
