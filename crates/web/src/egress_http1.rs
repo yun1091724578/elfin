@@ -2,25 +2,43 @@
 //!
 //! Extracted as a leaf helper module under `elfin-web` to keep `egress.rs` focused and ensure:
 //! - Strict CRLF / NUL / forbidden framing header validation BEFORE opening a proxy socket;
-//! - Bounded timeouts on `CONNECT` handshake write and response status reads;
-//! - Strictly bounded line reads (`take(limit)`) on status, headers, and chunk-size lines;
-//! - Incremental bounded `Content-Length` body reads without upfront full-limit zero allocation.
+//! - Bounded timeouts on TCP connect, TLS handshakes, and `CONNECT` tunnel setup;
+//! - RFC 9110 / RFC 9112 compliant HTTP/1.1 request/response framing via `hyper::client::conn::http1`
+//!   (interim `1xx` handling, duplicate/conflicting `Content-Length` rejection, bounded header and
+//!   chunked framing) driven inline on the current task without spawning detached background tasks;
+//! - Strictly bounded response bodies (`http_body_util::Limited` with `BODY_LIMIT`).
 
 use crate::error::{WebError, WebResult};
 use crate::gzip::{gunzip_bounded, BODY_LIMIT};
+use bytes::Bytes;
 use corin::core::{run_blocking_io, CancelToken};
+use futures_util::FutureExt;
+use http::header::{
+    HeaderName, HeaderValue, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    LOCATION, RETRY_AFTER, TRANSFER_ENCODING, USER_AGENT as HDR_USER_AGENT,
+};
+use http::{Method, Request, Uri, Version};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use url::Url;
 
 pub(crate) const USER_AGENT: &str = "Elfin-Web/1.0";
 
-const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_TOTAL_BYTES: usize = 64 * 1024;
-const MAX_CHUNK_SIZE_LINE_BYTES: usize = 1024;
+const MAX_RESPONSE_HEADERS: usize = 128;
+const MAX_CHUNK_FRAMING_SLACK_BYTES: usize = 4096;
+const MAX_CHUNK_READ_SLICE_BYTES: usize = 2048;
+const MAX_CHUNK_FRAME_OVERHEAD_ALLOWANCE: usize = 32;
 
 pub(crate) struct PinnedProxyCall<'a> {
     pub proxy_host: &'a str,
@@ -52,6 +70,113 @@ pub(crate) struct Http1ProxyResponse {
 
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
+/// Shared byte-budget state for [`WireAccountingStream`], bounding total wire bytes read during
+/// header parsing and preventing zero-payload chunked-framing DoS (e.g. unbounded leading zeros
+/// or chunk extensions that `hyper`'s chunked decoder skips without yielding body frames).
+struct WireBudget {
+    bytes_read: AtomicUsize,
+    read_limit: AtomicUsize,
+    slice_reads: AtomicBool,
+}
+
+impl WireBudget {
+    fn new_for_headers() -> Arc<Self> {
+        Arc::new(Self {
+            bytes_read: AtomicUsize::new(0),
+            read_limit: AtomicUsize::new(MAX_HEADER_TOTAL_BYTES + MAX_CHUNK_FRAMING_SLACK_BYTES),
+            slice_reads: AtomicBool::new(true),
+        })
+    }
+
+    fn bytes_read(&self) -> usize {
+        self.bytes_read.load(Ordering::Acquire)
+    }
+
+    fn set_body_budget(&self, extra_bytes: usize, slice_reads: bool) {
+        let now = self.bytes_read();
+        self.read_limit
+            .store(now.saturating_add(extra_bytes), Ordering::Release);
+        self.slice_reads.store(slice_reads, Ordering::Release);
+    }
+
+    fn set_absolute_limit(&self, limit: usize, slice_reads: bool) {
+        self.read_limit.store(limit, Ordering::Release);
+        self.slice_reads.store(slice_reads, Ordering::Release);
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.bytes_read.load(Ordering::Acquire) >= self.read_limit.load(Ordering::Acquire)
+    }
+
+    fn grant_chunk_payload(&self, payload_len: usize, hard_cap: usize) {
+        let delta = payload_len.saturating_add(MAX_CHUNK_FRAME_OVERHEAD_ALLOWANCE);
+        let _ = self
+            .read_limit
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta).min(hard_cap))
+            });
+    }
+}
+
+struct WireAccountingStream {
+    inner: Box<dyn AsyncReadWrite>,
+    budget: Arc<WireBudget>,
+}
+
+impl AsyncRead for WireAccountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let read = self.budget.bytes_read.load(Ordering::Acquire);
+        let limit = self.budget.read_limit.load(Ordering::Acquire);
+        let remaining_budget = limit.saturating_sub(read);
+        if remaining_budget == 0 {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP/1.1 wire framing limit exceeded",
+            )));
+        }
+        let max_slice = if self.budget.slice_reads.load(Ordering::Acquire) {
+            remaining_budget.min(MAX_CHUNK_READ_SLICE_BYTES)
+        } else {
+            remaining_budget
+        };
+        let cap = buf.remaining().min(max_slice);
+        let slice = buf.initialize_unfilled_to(cap);
+        let mut sub = ReadBuf::new(slice);
+        match Pin::new(&mut *self.inner).poll_read(cx, &mut sub) {
+            Poll::Ready(Ok(())) => {
+                let n = sub.filled().len();
+                buf.advance(n);
+                self.budget.bytes_read.fetch_add(n, Ordering::AcqRel);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for WireAccountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
 
 pub fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -93,7 +218,10 @@ fn is_http_token_byte(b: u8) -> bool {
     )
 }
 
-fn validate_http1_headers(headers: &BTreeMap<String, String>) -> WebResult<()> {
+fn validate_and_parse_headers(
+    headers: &BTreeMap<String, String>,
+) -> WebResult<Vec<(HeaderName, HeaderValue)>> {
+    let mut parsed = Vec::with_capacity(headers.len());
     for (k, v) in headers {
         if k.is_empty() || !k.bytes().all(is_http_token_byte) {
             return Err(WebError::new("invalid_header").with_hint("invalid HTTP header name"));
@@ -112,8 +240,13 @@ fn validate_http1_headers(headers: &BTreeMap<String, String>) -> WebResult<()> {
             return Err(WebError::new("invalid_header")
                 .with_hint("HTTP header value contains forbidden control or CRLF bytes"));
         }
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| WebError::new("invalid_header").with_hint("invalid HTTP header name"))?;
+        let val = HeaderValue::from_str(v)
+            .map_err(|_| WebError::new("invalid_header").with_hint("invalid HTTP header value"))?;
+        parsed.push((name, val));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 fn format_host_header(host: &str, port: u16, is_https: bool) -> String {
@@ -146,12 +279,30 @@ fn build_tls_connector(extra_ca_pems: &[Vec<u8>]) -> WebResult<tokio_native_tls:
 pub(crate) async fn send_http1_over_pinned_proxy(
     call: PinnedProxyCall<'_>,
 ) -> Result<Http1ProxyResponse, (WebError, bool)> {
-    // Validate caller-supplied headers BEFORE opening any proxy socket so CRLF/smuggling inputs
-    // fail closed locally with zero bytes sent on the wire.
-    validate_http1_headers(call.headers).map_err(|e| (e, false))?;
+    // Validate caller-supplied headers and method BEFORE opening any proxy socket so
+    // CRLF/smuggling inputs fail closed locally with zero bytes sent on the wire.
+    let validated_headers = validate_and_parse_headers(call.headers).map_err(|e| (e, false))?;
     if call.method.is_empty() || !call.method.bytes().all(is_http_token_byte) {
         return Err((WebError::new("invalid_header"), false));
     }
+    let method = Method::from_bytes(call.method.as_bytes())
+        .map_err(|_| (WebError::new("invalid_header"), false))?;
+    let host_header = format_host_header(call.logical_host, call.target_port, call.target_is_https);
+    let host_header_val = HeaderValue::from_str(&host_header)
+        .map_err(|_| (WebError::new("invalid_header"), false))?;
+
+    let path_and_query = match call.parsed_target.query() {
+        Some(q) => format!("{}?{q}", call.parsed_target.path()),
+        None => call.parsed_target.path().to_string(),
+    };
+    let request_target = if call.target_is_https {
+        path_and_query
+    } else {
+        format!("http://{}{}", call.target_addr, path_and_query)
+    };
+    let uri: Uri = request_target
+        .parse()
+        .map_err(|_| (WebError::new("invalid_url"), false))?;
 
     let tcp = tokio::select! {
         biased;
@@ -181,13 +332,7 @@ pub(crate) async fn send_http1_over_pinned_proxy(
         Box::new(tcp)
     };
 
-    let host_header = format_host_header(call.logical_host, call.target_port, call.target_is_https);
-    let path_and_query = match call.parsed_target.query() {
-        Some(q) => format!("{}?{q}", call.parsed_target.path()),
-        None => call.parsed_target.path().to_string(),
-    };
-
-    let (mut stream, request_target): (Box<dyn AsyncReadWrite>, String) = if call.target_is_https {
+    let stream: Box<dyn AsyncReadWrite> = if call.target_is_https {
         let connect_req = format!(
             "CONNECT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nProxy-Connection: close\r\n\r\n",
             call.target_addr, call.target_addr
@@ -237,50 +382,36 @@ pub(crate) async fn send_http1_over_pinned_proxy(
                 }
             }
         };
-        (Box::new(inner_tls), path_and_query)
+        Box::new(inner_tls)
     } else {
-        let abs_target = format!("http://{}{}", call.target_addr, path_and_query);
-        (proxy_stream, abs_target)
+        proxy_stream
     };
 
-    let mut raw_req = format!(
-        "{} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n",
-        call.method, request_target
+    let mut req_builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .version(Version::HTTP_11)
+        .header(HOST, host_header_val)
+        .header(HDR_USER_AGENT, HeaderValue::from_static(USER_AGENT))
+        .header(CONNECTION, HeaderValue::from_static("close"));
+    for (name, val) in validated_headers {
+        req_builder = req_builder.header(name, val);
+    }
+    let req_body = match call.body {
+        Some(bytes) => Full::new(Bytes::copy_from_slice(bytes)),
+        None => Full::new(Bytes::new()),
+    };
+    let req = req_builder
+        .body(req_body)
+        .map_err(|_| (WebError::new("invalid_header"), false))?;
+
+    let io_fut = execute_hyper_http1_exchange(
+        stream,
+        req,
+        call.decompress_gzip,
+        call.allow_redirect_status,
+        call.cancel,
     );
-    for (k, v) in call.headers {
-        raw_req.push_str(k);
-        raw_req.push_str(": ");
-        raw_req.push_str(v);
-        raw_req.push_str("\r\n");
-    }
-    if let Some(body) = call.body {
-        raw_req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    raw_req.push_str("\r\n");
-
-    let io_fut = async {
-        stream
-            .write_all(raw_req.as_bytes())
-            .await
-            .map_err(|_| WebError::new("connection_failed").with_retryable(false))?;
-        if let Some(body) = call.body {
-            stream
-                .write_all(body)
-                .await
-                .map_err(|_| WebError::new("connection_failed").with_retryable(false))?;
-        }
-        stream
-            .flush()
-            .await
-            .map_err(|_| WebError::new("connection_failed").with_retryable(false))?;
-        read_http1_response(
-            stream,
-            call.decompress_gzip,
-            call.allow_redirect_status,
-            call.cancel,
-        )
-        .await
-    };
 
     tokio::select! {
         biased;
@@ -291,6 +422,208 @@ pub(crate) async fn send_http1_over_pinned_proxy(
             Err(_) => Err((WebError::new("connection_failed").with_retryable(true), false)),
         }
     }
+}
+
+async fn execute_hyper_http1_exchange(
+    stream: Box<dyn AsyncReadWrite>,
+    req: Request<Full<Bytes>>,
+    decompress_gzip: bool,
+    allow_redirect_status: bool,
+    cancel: &CancelToken,
+) -> WebResult<Http1ProxyResponse> {
+    let budget = WireBudget::new_for_headers();
+    let io = TokioIo::new(WireAccountingStream {
+        inner: stream,
+        budget: Arc::clone(&budget),
+    });
+    let (mut sender, conn) = http1::Builder::new()
+        .title_case_headers(true)
+        .max_buf_size(MAX_HEADER_TOTAL_BYTES)
+        .max_header_size(MAX_HEADER_TOTAL_BYTES)
+        .max_headers(MAX_RESPONSE_HEADERS)
+        .handshake(io)
+        .await
+        .map_err(|err| map_hyper_err(&err))?;
+
+    // Drive hyper's HTTP/1.1 connection state machine inline on the current task (no `tokio::spawn`)
+    // so timeouts and cancellation drop the socket deterministically.
+    tokio::pin!(conn);
+    let mut conn_done = false;
+    let send_fut = sender.send_request(req);
+    tokio::pin!(send_fut);
+    let resp = loop {
+        tokio::select! {
+            biased;
+            res = &mut send_fut => break res.map_err(|err| map_hyper_err(&err))?,
+            conn_res = &mut conn, if !conn_done => {
+                conn_done = true;
+                if let Err(err) = conn_res {
+                    return Err(map_hyper_err(&err));
+                }
+            }
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let content_type = header_str(resp.headers(), &CONTENT_TYPE)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let location = header_str(resp.headers(), &LOCATION);
+    let retry_after = header_str(resp.headers(), &RETRY_AFTER);
+
+    if allow_redirect_status && is_redirect_status(status) {
+        return Ok(Http1ProxyResponse {
+            status,
+            content_type,
+            location,
+            retry_after,
+            body: Vec::new(),
+        });
+    }
+    check_status_with_retry_after(status, retry_after.as_deref())?;
+
+    let is_gzip = parse_content_encoding(resp.headers(), decompress_gzip)?;
+
+    if let Some(cl_val) = resp.headers().get(CONTENT_LENGTH) {
+        let cl_str = cl_val
+            .to_str()
+            .map_err(|_| WebError::new("protocol_error"))?;
+        let cl = cl_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| WebError::new("protocol_error"))?;
+        if cl > BODY_LIMIT {
+            return Err(WebError::new("response_too_large"));
+        }
+    }
+
+    let is_chunked = resp.headers().get_all(TRANSFER_ENCODING).iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("chunked"))
+    });
+    let wire_start = budget.bytes_read();
+    let hard_wire_cap = wire_start
+        .saturating_add(BODY_LIMIT.saturating_mul(2))
+        .saturating_add(MAX_HEADER_TOTAL_BYTES);
+    if is_chunked {
+        let header_estimate: usize = 128
+            + resp
+                .headers()
+                .iter()
+                .map(|(k, v)| k.as_str().len() + v.len() + 4)
+                .sum::<usize>();
+        budget.set_absolute_limit(
+            header_estimate.saturating_add(MAX_CHUNK_FRAMING_SLACK_BYTES),
+            true,
+        );
+    } else {
+        budget.set_body_budget(BODY_LIMIT.saturating_add(4096), false);
+    }
+
+    let mut incoming = resp.into_body();
+    let mut wire = Vec::new();
+    loop {
+        let frame_opt = if is_chunked && budget.is_exhausted() {
+            match incoming.frame().now_or_never() {
+                Some(res) => res,
+                None => return Err(WebError::new("protocol_error")),
+            }
+        } else {
+            let next_fut = incoming.frame();
+            tokio::pin!(next_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut next_fut => break res,
+                    conn_res = &mut conn, if !conn_done => {
+                        conn_done = true;
+                        if let Err(err) = conn_res {
+                            return Err(map_hyper_err(&err));
+                        }
+                    }
+                }
+            }
+        };
+        let Some(frame_res) = frame_opt else {
+            break;
+        };
+        let frame = frame_res.map_err(|err| map_hyper_err(&err))?;
+        if let Ok(data) = frame.into_data() {
+            if wire.len().saturating_add(data.len()) > BODY_LIMIT {
+                return Err(WebError::new("response_too_large"));
+            }
+            wire.extend_from_slice(&data);
+            if is_chunked {
+                budget.grant_chunk_payload(data.len(), hard_wire_cap);
+            }
+        }
+    }
+
+    let body = if is_gzip {
+        run_blocking_io(cancel.clone(), move |_| gunzip_bounded(&wire, BODY_LIMIT))
+            .await
+            .map_err(|_| WebError::cancelled("gzip decode cancelled"))??
+    } else {
+        wire
+    };
+
+    Ok(Http1ProxyResponse {
+        status,
+        content_type,
+        location,
+        retry_after,
+        body,
+    })
+}
+
+fn header_str(headers: &http::HeaderMap, name: &HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+}
+
+fn parse_content_encoding(headers: &http::HeaderMap, decompress_gzip: bool) -> WebResult<bool> {
+    let mut vals = headers.get_all(CONTENT_ENCODING).iter();
+    let Some(first) = vals.next() else {
+        return Ok(false);
+    };
+    if vals.next().is_some() {
+        return Err(WebError::new("unsupported_content_encoding"));
+    }
+    let encoding = first
+        .to_str()
+        .map_err(|_| WebError::new("unsupported_content_encoding"))?
+        .trim()
+        .to_ascii_lowercase();
+    match (encoding.as_str(), decompress_gzip) {
+        ("identity" | "", _) => Ok(false),
+        ("gzip", true) => Ok(true),
+        _ => Err(WebError::new("unsupported_content_encoding")),
+    }
+}
+
+fn map_hyper_err(err: &hyper::Error) -> WebError {
+    if err.is_parse()
+        || err.is_parse_status()
+        || err.is_parse_version_h2()
+        || err.is_incomplete_message()
+        || err.is_body_write_aborted()
+    {
+        return WebError::new("protocol_error");
+    }
+    if let Some(io_err) =
+        std::error::Error::source(err).and_then(|s| s.downcast_ref::<std::io::Error>())
+    {
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::UnexpectedEof
+        ) {
+            return WebError::new("protocol_error");
+        }
+    }
+    WebError::new("connection_failed")
 }
 
 async fn read_connect_status(
@@ -314,205 +647,20 @@ async fn read_connect_status(
                 .ok()
                 .and_then(|s| s.lines().next())
                 .ok_or_else(|| (WebError::new("protocol_error"), false))?;
-            let status = line
-                .split_whitespace()
-                .nth(1)
+            let mut parts = line.split_whitespace();
+            let proto = parts
+                .next()
+                .ok_or_else(|| (WebError::new("protocol_error"), false))?;
+            if !proto.starts_with("HTTP/1.") {
+                return Err((WebError::new("protocol_error"), false));
+            }
+            let status = parts
+                .next()
+                .filter(|s| s.len() == 3)
                 .and_then(|s| s.parse::<u16>().ok())
                 .ok_or_else(|| (WebError::new("protocol_error"), false))?;
             return Ok(status);
         }
     }
     Err((WebError::new("protocol_error"), false))
-}
-
-/// Strictly bounded line reader using `AsyncReadExt::take`: fails closed with `protocol_error`
-/// as soon as `max_bytes` are consumed without encountering `\n`.
-async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> WebResult<Option<String>> {
-    let mut raw = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    let n = reader
-        .take(limit)
-        .read_until(b'\n', &mut raw)
-        .await
-        .map_err(|_| WebError::new("connection_failed"))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if raw.len() > max_bytes || !raw.ends_with(b"\n") {
-        return Err(WebError::new("protocol_error"));
-    }
-    String::from_utf8(raw)
-        .map(Some)
-        .map_err(|_| WebError::new("protocol_error"))
-}
-
-async fn read_http1_response(
-    stream: Box<dyn AsyncReadWrite>,
-    decompress_gzip: bool,
-    allow_redirect_status: bool,
-    cancel: &CancelToken,
-) -> WebResult<Http1ProxyResponse> {
-    let mut reader = BufReader::new(stream);
-    let status_line = read_bounded_line(&mut reader, MAX_STATUS_LINE_BYTES)
-        .await?
-        .ok_or_else(|| WebError::new("protocol_error"))?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| WebError::new("protocol_error"))?;
-
-    let mut headers = BTreeMap::new();
-    let mut header_bytes = status_line.len();
-    loop {
-        let remaining = MAX_HEADER_TOTAL_BYTES.saturating_sub(header_bytes);
-        if remaining == 0 {
-            return Err(WebError::new("protocol_error"));
-        }
-        let line = read_bounded_line(&mut reader, remaining)
-            .await?
-            .ok_or_else(|| WebError::new("protocol_error"))?;
-        header_bytes = header_bytes.saturating_add(line.len());
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_type = headers
-        .get("content-type")
-        .cloned()
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    let location = headers.get("location").cloned();
-    let retry_after = headers.get("retry-after").cloned();
-
-    if allow_redirect_status && is_redirect_status(status) {
-        return Ok(Http1ProxyResponse {
-            status,
-            content_type,
-            location,
-            retry_after,
-            body: Vec::new(),
-        });
-    }
-    check_status_with_retry_after(status, retry_after.as_deref())?;
-
-    let encoding = headers
-        .get("content-encoding")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "identity".to_string());
-    let is_gzip = match (encoding.as_str(), decompress_gzip) {
-        ("identity" | "", _) => false,
-        ("gzip", true) => true,
-        _ => return Err(WebError::new("unsupported_content_encoding")),
-    };
-
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
-    let wire = if chunked {
-        read_chunked_body(&mut reader).await?
-    } else if let Some(cl_raw) = headers.get("content-length") {
-        let cl = cl_raw
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| WebError::new("protocol_error"))?;
-        if cl > BODY_LIMIT {
-            return Err(WebError::new("response_too_large"));
-        }
-        let mut buf = Vec::with_capacity(cl.min(64 * 1024));
-        let mut chunk = [0u8; 8192];
-        while buf.len() < cl {
-            let want = (cl - buf.len()).min(chunk.len());
-            let r = reader
-                .read(&mut chunk[..want])
-                .await
-                .map_err(|_| WebError::new("protocol_error"))?;
-            if r == 0 {
-                return Err(WebError::new("protocol_error"));
-            }
-            buf.extend_from_slice(&chunk[..r]);
-        }
-        buf
-    } else {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let r = reader
-                .read(&mut chunk)
-                .await
-                .map_err(|_| WebError::new("connection_failed"))?;
-            if r == 0 {
-                break;
-            }
-            if buf.len().saturating_add(r) > BODY_LIMIT {
-                return Err(WebError::new("response_too_large"));
-            }
-            buf.extend_from_slice(&chunk[..r]);
-        }
-        buf
-    };
-
-    let body = if is_gzip {
-        run_blocking_io(cancel.clone(), move |_| gunzip_bounded(&wire, BODY_LIMIT))
-            .await
-            .map_err(|_| WebError::cancelled("gzip decode cancelled"))??
-    } else {
-        wire
-    };
-
-    Ok(Http1ProxyResponse {
-        status,
-        content_type,
-        location,
-        retry_after,
-        body,
-    })
-}
-
-async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> WebResult<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let size_line = read_bounded_line(reader, MAX_CHUNK_SIZE_LINE_BYTES)
-            .await?
-            .ok_or_else(|| WebError::new("protocol_error"))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size =
-            usize::from_str_radix(size_hex, 16).map_err(|_| WebError::new("protocol_error"))?;
-        if size == 0 {
-            break;
-        }
-        if out.len().saturating_add(size) > BODY_LIMIT {
-            return Err(WebError::new("response_too_large"));
-        }
-        let mut rem = size;
-        let mut chunk = [0u8; 8192];
-        while rem > 0 {
-            let want = rem.min(chunk.len());
-            let r = reader
-                .read(&mut chunk[..want])
-                .await
-                .map_err(|_| WebError::new("protocol_error"))?;
-            if r == 0 {
-                return Err(WebError::new("protocol_error"));
-            }
-            out.extend_from_slice(&chunk[..r]);
-            rem -= r;
-        }
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .await
-            .map_err(|_| WebError::new("protocol_error"))?;
-        if crlf != *b"\r\n" {
-            return Err(WebError::new("protocol_error"));
-        }
-    }
-    Ok(out)
 }

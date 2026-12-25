@@ -25,6 +25,9 @@ percent-encoding = "2"
 native-tls = "0.2"
 tokio-native-tls = "0.3"
 http = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [lints]
 workspace = true

@@ -263,3 +263,98 @@ async fn local_dns_proxy_bounds_status_header_and_chunked_lines_and_passes_valid
     assert_eq!(resp.body, b"hello");
     let _ = ok_srv.await;
 }
+
+#[tokio::test]
+async fn local_dns_proxy_handles_100_continue_and_rejects_conflicting_content_length() {
+    // 1. Interim `100 Continue` followed by `200 OK` (RFC 9110 §15.2) must succeed and preserve
+    //    both the absolute-form pinned IP request-target and logical Host header.
+    let c100_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let c100_addr = c100_listener.local_addr().unwrap();
+    let captured_head = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_head_bg = Arc::clone(&captured_head);
+    let c100_srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = c100_listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            if let Ok(n) = s.read(&mut req_buf).await {
+                if let Ok(mut guard) = captured_head_bg.lock() {
+                    *guard = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                }
+            }
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nresumed",
+                )
+                .await;
+        }
+    });
+    let (runtime1, policy1) =
+        build_local_dns_proxy_runtime(c100_addr, "pinned.example", c100_addr).await;
+    let resp = runtime1
+        .send(
+            &policy1,
+            &WebHttpRequest {
+                method: reqwest::Method::POST,
+                url: format!("http://pinned.example:{}/upload?k=1", c100_addr.port()),
+                headers: BTreeMap::new(),
+                body: Some(b"payload".to_vec()),
+                operation_timeout: Duration::from_secs(2),
+                decompress_gzip: false,
+                allow_redirect_status: false,
+            },
+            &CancelToken::new(),
+        )
+        .await
+        .expect("100 Continue followed by 200 OK must succeed");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"resumed");
+    let _ = c100_srv.await;
+    let wire_req = captured_head.lock().unwrap().clone();
+    let first_line = wire_req.lines().next().unwrap_or("");
+    assert_eq!(
+        first_line,
+        format!("POST http://{c100_addr}/upload?k=1 HTTP/1.1"),
+        "proxy request-target must remain IP-pinned absolute-form: {wire_req}"
+    );
+    assert!(
+        wire_req
+            .to_ascii_lowercase()
+            .contains(&format!("host: pinned.example:{}", c100_addr.port())),
+        "logical Host header must be preserved: {wire_req}"
+    );
+
+    // 2. Conflicting duplicate `Content-Length` headers (RFC 9112 §6.3 smuggling vector) must
+    //    be rejected fail-closed with `protocol_error` rather than silently overwritten.
+    let cl_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let cl_addr = cl_listener.local_addr().unwrap();
+    let cl_srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = cl_listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = s.read(&mut req_buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhelloextra",
+                )
+                .await;
+        }
+    });
+    let (runtime2, policy2) =
+        build_local_dns_proxy_runtime(cl_addr, "pinned.example", cl_addr).await;
+    let err = runtime2
+        .send(
+            &policy2,
+            &WebHttpRequest {
+                method: reqwest::Method::GET,
+                url: format!("http://pinned.example:{}/smuggle", cl_addr.port()),
+                headers: BTreeMap::new(),
+                body: None,
+                operation_timeout: Duration::from_secs(2),
+                decompress_gzip: false,
+                allow_redirect_status: false,
+            },
+            &CancelToken::new(),
+        )
+        .await
+        .expect_err("conflicting duplicate Content-Length must fail closed");
+    assert_eq!(err.code, "protocol_error", "got: {err:?}");
+    let _ = cl_srv.await;
+}
