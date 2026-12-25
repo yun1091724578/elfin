@@ -2,15 +2,21 @@ use super::{
     budget::{Caps, Limits, Usage},
     error::Error,
 };
+
+/// Coarse lifecycle projection derived from [`GoalState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Ready,
     Paused,
+    /// Session version conflict observed on settlement (no in-flight attempt; may `start` or `Cancel`).
+    Conflict,
+    /// Uncertain in-flight attempt held on disk (must `reconcile` or `abandon`; never `start`).
     Blocked,
     Completed,
     Cancelled,
     Abandoned,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Pause,
@@ -24,6 +30,7 @@ pub struct Key {
     pub goal_id: u128,
     pub revision: u64,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     pub objective: String,
@@ -31,6 +38,7 @@ pub struct Definition {
     pub scope: String,
     pub limits: Limits,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pending {
     /// Begin revision within this goal. Never derived from the consumed Round count.
@@ -40,22 +48,102 @@ pub struct Pending {
     pub reserved: Caps,
     pub known: Option<Facts>,
 }
+
+/// Authoritative sum-type state machine making illegal `(phase, pending, stop, abandoned)`
+/// combinations unrepresentable in the type system.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Goal {
+pub enum GoalState {
+    Ready,
+    Paused,
+    /// Settlement observed a concurrent session version advance (`observed_version > version`).
+    /// Carries no in-flight attempt; caller may `start(confirmed_version)` or `control(Cancel)`.
+    Conflict,
+    /// Attempt reserved and executing (`pending` is guaranteed present; optional `stop` latched).
+    InFlight {
+        pending: Pending,
+        stop: Option<Stop>,
+    },
+    /// Uncertain attempt awaiting manual `reconcile()` or `abandon()` (`pending` is guaranteed
+    /// present; `start()` is structurally unreachable).
+    Blocked {
+        pending: Pending,
+        stop: Option<Stop>,
+    },
+    Completed,
+    Cancelled,
+    Abandoned {
+        pending: Pending,
+        reason: String,
+    },
+}
+
+impl GoalState {
+    pub fn phase(&self) -> Phase {
+        match self {
+            Self::Ready | Self::InFlight { .. } => Phase::Ready,
+            Self::Paused => Phase::Paused,
+            Self::Conflict => Phase::Conflict,
+            Self::Blocked { .. } => Phase::Blocked,
+            Self::Completed => Phase::Completed,
+            Self::Cancelled => Phase::Cancelled,
+            Self::Abandoned { .. } => Phase::Abandoned,
+        }
+    }
+
+    pub fn pending(&self) -> Option<Pending> {
+        match self {
+            Self::InFlight { pending, .. } | Self::Blocked { pending, .. } => Some(*pending),
+            _ => None,
+        }
+    }
+
+    pub fn stop(&self) -> Option<Stop> {
+        match self {
+            Self::InFlight { stop, .. } | Self::Blocked { stop, .. } => *stop,
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Cancelled | Self::Abandoned { .. }
+        )
+    }
+}
+
+/// Validated, serializable representation of a [`Goal`] for persistence round-trips.
+///
+/// Rehydration MUST go through [`Goal::from_snapshot`], which enforces every domain invariant
+/// fail-closed before constructing a live [`Goal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalSnapshot {
     pub key: Key,
     pub definition: Definition,
     pub expected_version: u64,
-    pub phase: Phase,
+    pub state: GoalState,
     pub initial_input_committed: bool,
     pub rounds: u32,
     pub consumed: Usage,
     pub cost_complete: bool,
-    pub pending: Option<Pending>,
-    pub stop: Option<Stop>,
     pub last: Option<Settlement>,
     pub failure: Option<Failure>,
     pub no_progress: u32,
-    pub abandoned: Option<(Pending, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Goal {
+    key: Key,
+    definition: Definition,
+    expected_version: u64,
+    state: GoalState,
+    initial_input_committed: bool,
+    rounds: u32,
+    consumed: Usage,
+    cost_complete: bool,
+    last: Option<Settlement>,
+    failure: Option<Failure>,
+    no_progress: u32,
 }
 
 /// Compare both caller-selected and currently registered identities. A remount
@@ -67,6 +155,43 @@ pub struct Control {
     pub action: Stop,
 }
 
+fn validate_definition(definition: &Definition) -> Result<(), Error> {
+    let limits = definition.limits;
+    if definition.objective.trim().is_empty()
+        || definition.objective.len() > 16384
+        || [&definition.checker, &definition.scope]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 1024)
+        || limits.rounds == 0
+        || limits.no_progress == 0
+        || !limits.remaining(Usage::default()).available()
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_pending_snapshot(
+    pending: &Pending,
+    key: &Key,
+    rounds: u32,
+    expected_version: Option<u64>,
+) -> Result<(), Error> {
+    if pending.attempt < 2
+        || pending.attempt > key.revision
+        || rounds.checked_add(1) != Some(pending.round)
+        || !pending.reserved.available()
+    {
+        return Err(Error::Invalid);
+    }
+    if let Some(exp) = expected_version {
+        if pending.version != exp {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
 impl Goal {
     /// Session checks absence and supplies a fresh goal id and real instance.
     pub fn create(
@@ -76,20 +201,10 @@ impl Goal {
         version: u64,
         definition: Definition,
     ) -> Result<Self, Error> {
-        let limits = definition.limits;
-        if goal_id == 0
-            || session_id.trim().is_empty()
-            || definition.objective.trim().is_empty()
-            || definition.objective.len() > 16384
-            || [&definition.checker, &definition.scope]
-                .iter()
-                .any(|s| s.trim().is_empty() || s.len() > 1024)
-            || limits.rounds == 0
-            || limits.no_progress == 0
-            || !limits.remaining(Usage::default()).available()
-        {
+        if goal_id == 0 || session_id.trim().is_empty() {
             return Err(Error::Invalid);
         }
+        validate_definition(&definition)?;
         Ok(Self {
             key: Key {
                 session_id,
@@ -99,18 +214,153 @@ impl Goal {
             },
             definition,
             expected_version: version,
-            phase: Phase::Ready,
+            state: GoalState::Ready,
             initial_input_committed: false,
             rounds: 0,
             consumed: Usage::default(),
             cost_complete: true,
-            pending: None,
-            stop: None,
             last: None,
             failure: None,
             no_progress: 0,
-            abandoned: None,
         })
+    }
+
+    /// Reconstruct a [`Goal`] from a persisted [`GoalSnapshot`], rejecting any corrupt or
+    /// invariant-violating state fail-closed.
+    pub fn from_snapshot(snap: GoalSnapshot) -> Result<Self, Error> {
+        if snap.key.goal_id == 0 || snap.key.revision == 0 || snap.key.session_id.trim().is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        validate_definition(&snap.definition)?;
+        if snap.rounds > snap.definition.limits.rounds {
+            return Err(Error::Invalid);
+        }
+        if (snap.no_progress > 0) != snap.failure.is_some() {
+            return Err(Error::Invalid);
+        }
+        if let Some(ref s) = snap.last {
+            if s.settled_revision == 0
+                || s.settled_revision > snap.key.revision
+                || s.attempt < 2
+                || s.attempt > snap.key.revision
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        match &snap.state {
+            GoalState::InFlight { pending, .. } | GoalState::Blocked { pending, .. } => {
+                validate_pending_snapshot(
+                    pending,
+                    &snap.key,
+                    snap.rounds,
+                    Some(snap.expected_version),
+                )?;
+            }
+            GoalState::Abandoned { pending, reason } => {
+                if reason.trim().is_empty() || reason.len() > 1024 {
+                    return Err(Error::Invalid);
+                }
+                validate_pending_snapshot(pending, &snap.key, snap.rounds, None)?;
+            }
+            GoalState::Ready
+            | GoalState::Paused
+            | GoalState::Conflict
+            | GoalState::Completed
+            | GoalState::Cancelled => {}
+        }
+        Ok(Self {
+            key: snap.key,
+            definition: snap.definition,
+            expected_version: snap.expected_version,
+            state: snap.state,
+            initial_input_committed: snap.initial_input_committed,
+            rounds: snap.rounds,
+            consumed: snap.consumed,
+            cost_complete: snap.cost_complete,
+            last: snap.last,
+            failure: snap.failure,
+            no_progress: snap.no_progress,
+        })
+    }
+
+    pub fn snapshot(&self) -> GoalSnapshot {
+        GoalSnapshot {
+            key: self.key.clone(),
+            definition: self.definition.clone(),
+            expected_version: self.expected_version,
+            state: self.state.clone(),
+            initial_input_committed: self.initial_input_committed,
+            rounds: self.rounds,
+            consumed: self.consumed,
+            cost_complete: self.cost_complete,
+            last: self.last.clone(),
+            failure: self.failure.clone(),
+            no_progress: self.no_progress,
+        }
+    }
+
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+
+    pub fn definition(&self) -> &Definition {
+        &self.definition
+    }
+
+    pub fn expected_version(&self) -> u64 {
+        self.expected_version
+    }
+
+    pub fn state(&self) -> &GoalState {
+        &self.state
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.state.phase()
+    }
+
+    pub fn initial_input_committed(&self) -> bool {
+        self.initial_input_committed
+    }
+
+    pub fn rounds(&self) -> u32 {
+        self.rounds
+    }
+
+    pub fn consumed(&self) -> Usage {
+        self.consumed
+    }
+
+    pub fn cost_complete(&self) -> bool {
+        self.cost_complete
+    }
+
+    pub fn pending(&self) -> Option<Pending> {
+        self.state.pending()
+    }
+
+    pub fn stop(&self) -> Option<Stop> {
+        self.state.stop()
+    }
+
+    pub fn last(&self) -> Option<&Settlement> {
+        self.last.as_ref()
+    }
+
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    pub fn no_progress(&self) -> u32 {
+        self.no_progress
+    }
+
+    pub fn abandoned(&self) -> Option<(Pending, &str)> {
+        match &self.state {
+            GoalState::Abandoned { pending, reason } => Some((*pending, reason.as_str())),
+            _ => None,
+        }
     }
 
     fn next(&self, key: &Key) -> Result<Self, Error> {
@@ -133,8 +383,7 @@ impl Goal {
         let revision = self.next(key)?.key.revision;
         if !quiescent
             || new_id == key.goal_id
-            || self.pending.is_some()
-            || !matches!(self.phase, Phase::Completed | Phase::Cancelled)
+            || !matches!(self.state, GoalState::Completed | GoalState::Cancelled)
         {
             return Err(Error::Illegal);
         }
@@ -165,14 +414,14 @@ impl Goal {
     /// Caller revalidates authorization, history and binding before explicit start.
     pub fn start(&self, key: &Key, confirmed_version: u64, caps: Caps) -> Result<Self, Error> {
         let mut next = self.next(key)?;
-        if self.pending.is_some()
-            || !matches!(self.phase, Phase::Ready | Phase::Paused | Phase::Blocked)
-        {
+        if !matches!(
+            self.state,
+            GoalState::Ready | GoalState::Paused | GoalState::Conflict
+        ) {
             return Err(Error::Illegal);
         }
         self.remaining(caps)?;
-        next.phase = Phase::Ready;
-        next.stop = None;
+        next.state = GoalState::Ready;
         next.expected_version = confirmed_version;
         Ok(next)
     }
@@ -182,17 +431,20 @@ impl Goal {
         if version != self.expected_version {
             return Err(Error::Conflict);
         }
-        if self.phase != Phase::Ready || self.pending.is_some() || self.stop.is_some() {
+        if !matches!(self.state, GoalState::Ready) {
             return Err(Error::Illegal);
         }
         let reserved = self.remaining(caps)?;
-        next.pending = Some(Pending {
-            attempt: next.key.revision,
-            round: self.rounds + 1,
-            version,
-            reserved,
-            known: None,
-        });
+        next.state = GoalState::InFlight {
+            pending: Pending {
+                attempt: next.key.revision,
+                round: self.rounds + 1,
+                version,
+                reserved,
+                known: None,
+            },
+            stop: None,
+        };
         Ok(next)
     }
 
@@ -200,38 +452,53 @@ impl Goal {
         if cmd.selected != cmd.active || key != &self.key {
             return Err(Error::Conflict);
         }
-        if matches!(
-            self.phase,
-            Phase::Completed | Phase::Cancelled | Phase::Abandoned
-        ) || self.stop == Some(Stop::Cancel)
-            || self.stop == Some(cmd.action)
-            || (cmd.action == Stop::Pause && self.phase == Phase::Paused)
+        if self.state.is_terminal()
+            || self.stop() == Some(Stop::Cancel)
+            || self.stop() == Some(cmd.action)
+            || (cmd.action == Stop::Pause && matches!(self.state, GoalState::Paused))
         {
             return Ok(self.clone());
         }
         let mut next = self.next(key)?;
-        if self.pending.is_some() {
-            next.stop = Some(cmd.action);
-        } else {
-            next.phase = match cmd.action {
-                Stop::Cancel => Phase::Cancelled,
-                Stop::Pause if self.phase == Phase::Ready => Phase::Paused,
-                _ => return Err(Error::Illegal),
-            };
-        }
+        next.state = match &self.state {
+            GoalState::InFlight { pending, .. } => GoalState::InFlight {
+                pending: *pending,
+                stop: Some(cmd.action),
+            },
+            GoalState::Blocked { pending, .. } => GoalState::Blocked {
+                pending: *pending,
+                stop: Some(cmd.action),
+            },
+            GoalState::Ready => match cmd.action {
+                Stop::Cancel => GoalState::Cancelled,
+                Stop::Pause => GoalState::Paused,
+            },
+            GoalState::Paused | GoalState::Conflict => match cmd.action {
+                Stop::Cancel => GoalState::Cancelled,
+                Stop::Pause => return Err(Error::Illegal),
+            },
+            GoalState::Completed | GoalState::Cancelled | GoalState::Abandoned { .. } => {
+                unreachable!("terminal states return early above")
+            }
+        };
         Ok(next)
     }
 
-    fn attempt(&self, id: u64) -> Result<Pending, Error> {
-        self.pending
-            .filter(|p| p.attempt == id)
-            .ok_or(Error::Conflict)
+    fn pending_attempt(&self, id: u64) -> Result<(Pending, Option<Stop>), Error> {
+        match self.state {
+            GoalState::InFlight { pending, stop } | GoalState::Blocked { pending, stop }
+                if pending.attempt == id =>
+            {
+                Ok((pending, stop))
+            }
+            _ => Err(Error::Conflict),
+        }
     }
 
     /// Uncertain execution, including restart with an orphaned reservation.
     pub fn block(&self, key: &Key, id: u64, facts: Option<Facts>) -> Result<Self, Error> {
         let mut next = self.next(key)?;
-        let mut pending = self.attempt(id)?;
+        let (mut pending, stop) = self.pending_attempt(id)?;
         if let Some(mut f) = facts {
             if let Some(old) = pending.known {
                 // A later subtotal is not evidence that a previous gap closed.
@@ -244,8 +511,7 @@ impl Goal {
             }
             pending.known = Some(f);
         }
-        next.pending = Some(pending);
-        next.phase = Phase::Blocked;
+        next.state = GoalState::Blocked { pending, stop };
         Ok(next)
     }
 
@@ -260,39 +526,40 @@ impl Goal {
         reason: String,
     ) -> Result<Self, Error> {
         let mut next = self.next(key)?;
-        let pending = self.attempt(id)?;
+        let (pending, _) = self.pending_attempt(id)?;
         if reason.trim().is_empty() || reason.len() > 1024 {
             return Err(Error::Invalid);
         }
-        if !quiescent || self.phase != Phase::Blocked {
+        if !quiescent || !matches!(self.state, GoalState::Blocked { .. }) {
             return Err(Error::Illegal);
         }
-        next.phase = Phase::Abandoned;
         next.expected_version = version;
-        next.abandoned = Some((pending, reason));
-        next.pending = None;
-        next.stop = None;
+        next.state = GoalState::Abandoned { pending, reason };
         Ok(next)
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     NotSubmitted,
     Committed,
     Unknown,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Commit {
     Confirmed { instance: u64, version: u64 },
     NotRequired,
     Unconfirmed,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
     pub input: Input,
     pub usage: Usage,
     pub cost_complete: bool,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Run {
     NotExecuted,
@@ -310,6 +577,7 @@ pub enum Run {
 /// Sorted stable identifiers, never raw logs or paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure(Vec<(String, String)>);
+
 impl Failure {
     pub fn new(mut cases: Vec<(String, String)>) -> Result<Self, Error> {
         if cases.is_empty()
@@ -336,6 +604,7 @@ pub enum Check {
     Unknown,
     Stale,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Halt {
     SlowConsumer,
@@ -343,6 +612,7 @@ pub enum Halt {
     Permission,
     Workspace,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub attempt: u64,
@@ -355,6 +625,7 @@ pub struct Report {
     pub check: Check,
     pub next_caps: Caps,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     Conflict,
@@ -370,6 +641,7 @@ pub enum Reason {
     Continue,
     Reconciled,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
     pub attempt: u64,
@@ -381,6 +653,13 @@ pub struct Settlement {
     /// Exact bounded payload for lost replies. No provider text or events.
     receipt: Receipt,
 }
+
+impl Settlement {
+    pub fn settled_revision(&self) -> u64 {
+        self.settled_revision
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Receipt {
     Automatic(Report),
@@ -396,11 +675,30 @@ pub struct Verification {
     pub executed: bool,
     pub facts: Facts,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Hold,
     Check,
     Settle(Phase, Reason),
+}
+
+/// Internal SSOT evaluation outcome carrying the exact attributable `known` bound on `Hold`, so
+/// `decide()` and `settle()` never duplicate receipt contradiction logic.
+enum EvalDecision {
+    Hold { known: Option<Facts> },
+    Check,
+    Settle(GoalState, Reason),
+}
+
+impl EvalDecision {
+    fn to_public(&self) -> Decision {
+        match self {
+            Self::Hold { .. } => Decision::Hold,
+            Self::Check => Decision::Check,
+            Self::Settle(state, reason) => Decision::Settle(state.phase(), *reason),
+        }
+    }
 }
 
 fn valid_nonexecution(f: Facts) -> bool {
@@ -433,39 +731,76 @@ impl Goal {
     }
 
     /// Project from the committed snapshot every time, even after a control CAS race.
-    fn evaluate(&self, r: &Report) -> Result<(Self, Decision), Error> {
-        use Decision::{Hold, Settle};
-        use Phase::{Blocked, Cancelled, Completed, Paused, Ready};
-        let p = self.attempt(r.attempt)?;
-        if self.phase != Ready {
-            return Err(Error::Illegal);
-        }
+    /// Single Source of Truth for both `decide()` and `settle()`, including exact attributable
+    /// lower-bound sanitization when holding an uncertain or contradictory receipt.
+    fn evaluate(&self, r: &Report) -> Result<(Self, EvalDecision), Error> {
+        use EvalDecision::{Check as EvalCheck, Hold, Settle};
+
+        let (p, stop) = match self.state {
+            GoalState::InFlight { pending, stop } if pending.attempt == r.attempt => {
+                (pending, stop)
+            }
+            GoalState::Blocked { pending, .. } if pending.attempt == r.attempt => {
+                return Err(Error::Illegal);
+            }
+            _ => return Err(Error::Conflict),
+        };
+
         let mut next = self.clone();
         let Some(f) = r.facts else {
-            return Ok((next, Hold));
+            return Ok((next, Hold { known: None }));
         };
+
+        // Contradictory non-execution receipts must never establish a lower bound in `pending.known`.
+        let non_exec_contradiction = r.run == Run::NotExecuted
+            && (r.commit != Commit::NotRequired || !valid_nonexecution(f));
+
         let version = match r.commit {
             Commit::Confirmed { instance, version }
                 if instance == self.key.instance
                     && version > p.version
                     && r.run != Run::NotExecuted =>
             {
+                if r.observed_version < version {
+                    return Ok((next, Hold { known: None }));
+                }
                 version
             }
-            Commit::NotRequired if f.input != Input::Committed => p.version,
-            _ => return Ok((next, Hold)),
+            Commit::Confirmed { .. } => {
+                // Foreign instance, non-advancing version, or NotExecuted with Confirmed commit.
+                return Ok((next, Hold { known: None }));
+            }
+            Commit::NotRequired if r.observed_version < p.version || non_exec_contradiction => {
+                return Ok((next, Hold { known: None }));
+            }
+            Commit::NotRequired if f.input == Input::Committed => {
+                return Ok((
+                    next,
+                    Hold {
+                        known: Some(Facts {
+                            input: Input::Unknown,
+                            ..f
+                        }),
+                    },
+                ));
+            }
+            Commit::NotRequired => p.version,
+            Commit::Unconfirmed => {
+                let known = (!non_exec_contradiction).then_some(f);
+                return Ok((next, Hold { known }));
+            }
         };
+
         if r.run == Run::Uncertain {
-            return Ok((next, Hold));
+            return Ok((next, Hold { known: Some(f) }));
         }
+
         match next.account(p, r.run != Run::NotExecuted, f) {
             Ok(()) => {}
             Err(Error::Overflow) => return Err(Error::Overflow),
-            Err(_) => return Ok((next, Hold)),
+            Err(_) => return Ok((next, Hold { known: Some(f) })),
         }
-        if r.observed_version < version {
-            return Ok((next, Hold));
-        }
+
         let limits = self.definition.limits;
         let over = f.usage.active_ms > p.reserved.active_ms.unwrap_or(u64::MAX)
             || p.reserved.turns.is_some_and(|v| f.usage.turns > v)
@@ -492,32 +827,33 @@ impl Goal {
                 next.failure = Some(failure.clone());
             }
         }
+
         let decision = if r.observed_version > version {
             Settle(
-                if self.stop == Some(Stop::Cancel) {
-                    Cancelled
+                if stop == Some(Stop::Cancel) {
+                    GoalState::Cancelled
                 } else {
-                    Blocked
+                    GoalState::Conflict
                 },
                 Reason::Conflict,
             )
-        } else if let Some(stop) = self.stop {
+        } else if let Some(s) = stop {
             Settle(
-                if stop == Stop::Cancel {
-                    Cancelled
+                if s == Stop::Cancel {
+                    GoalState::Cancelled
                 } else {
-                    Paused
+                    GoalState::Paused
                 },
-                Reason::Stop(stop),
+                Reason::Stop(s),
             )
         } else if let Some(halt) = r.halt {
-            Settle(Paused, Reason::Halt(halt))
+            Settle(GoalState::Paused, Reason::Halt(halt))
         } else if r.run != Run::Completed {
-            Settle(Paused, Reason::Run(r.run))
+            Settle(GoalState::Paused, Reason::Run(r.run))
         } else if r.commit == Commit::NotRequired || !next.initial_input_committed {
-            Settle(Paused, Reason::NoCommit)
+            Settle(GoalState::Paused, Reason::NoCommit)
         } else if over {
-            Settle(Paused, Reason::Limit)
+            Settle(GoalState::Paused, Reason::Limit)
         } else {
             match &r.check {
                 Check::Before { budget_available } => {
@@ -526,24 +862,24 @@ impl Goal {
                         && next.consumed.active_ms < limits.active_ms
                         && f.usage.active_ms < active_cap
                     {
-                        Decision::Check
+                        EvalCheck
                     } else {
-                        Settle(Paused, Reason::Limit)
+                        Settle(GoalState::Paused, Reason::Limit)
                     }
                 }
-                Check::Satisfied => Settle(Completed, Reason::Satisfied),
+                Check::Satisfied => Settle(GoalState::Completed, Reason::Satisfied),
                 Check::Incomplete { has_next, .. } => {
                     if next.no_progress >= limits.no_progress {
-                        Settle(Paused, Reason::NoProgress)
+                        Settle(GoalState::Paused, Reason::NoProgress)
                     } else if next.remaining(r.next_caps).is_err() {
-                        Settle(Paused, Reason::Limit)
+                        Settle(GoalState::Paused, Reason::Limit)
                     } else if !has_next {
-                        Settle(Paused, Reason::NoStep)
+                        Settle(GoalState::Paused, Reason::NoStep)
                     } else {
-                        Settle(Ready, Reason::Continue)
+                        Settle(GoalState::Ready, Reason::Continue)
                     }
                 }
-                Check::Unknown | Check::Stale => Settle(Paused, Reason::UnverifiedCheck),
+                Check::Unknown | Check::Stale => Settle(GoalState::Paused, Reason::UnverifiedCheck),
             }
         };
         Ok((next, decision))
@@ -551,28 +887,29 @@ impl Goal {
 
     /// This is a projection only. No check or Run may start on a stale snapshot.
     pub fn decide(&self, report: &Report) -> Result<Decision, Error> {
-        Ok(self.evaluate(report)?.1)
+        Ok(self.evaluate(report)?.1.to_public())
     }
 
     fn finish(
         &mut self,
         attempt: u64,
         version: u64,
-        phase: Phase,
+        next_state: GoalState,
         reason: Reason,
         receipt: Receipt,
     ) {
+        let stop = self.stop();
         if reason != Reason::Conflict {
             self.expected_version = version;
         }
-        self.pending = None;
-        self.phase = phase;
+        let phase = next_state.phase();
+        self.state = next_state;
         self.last = Some(Settlement {
             attempt,
             version,
             phase,
+            stop,
             reason,
-            stop: self.stop.take(),
             settled_revision: self.key.revision,
             receipt,
         });
@@ -584,10 +921,13 @@ impl Goal {
             && original.goal_id == self.key.goal_id
     }
 
-    fn matches_settlement_replay_key(&self, key: &Key, s: &Settlement) -> bool {
+    /// Check whether `key` is an authorized lost-reply retry key for the most recent settlement.
+    /// `allow_current_key` is `true` for idempotent `settle()` retries and `false` for `reconcile()`
+    /// (which requires the pre-reconcile `Blocked` key so direct calls on a `Paused` key fail).
+    fn matches_replay_key(&self, key: &Key, s: &Settlement, allow_current_key: bool) -> bool {
         s.settled_revision == self.key.revision
-            && (key.revision == self.key.revision
-                || key.revision.checked_add(1) == Some(self.key.revision))
+            && (key.revision.checked_add(1) == Some(self.key.revision)
+                || (allow_current_key && key.revision == self.key.revision))
     }
 
     /// Read-only lost-reply check for `settle()`. Never grants another dispatch.
@@ -617,52 +957,24 @@ impl Goal {
     }
 
     pub fn settle(&self, key: &Key, r: Report) -> Result<Self, Error> {
-        if self.pending.is_none()
+        if self.pending().is_none()
             && self
                 .confirmed(key, &r)
-                .is_some_and(|s| self.matches_settlement_replay_key(key, s))
+                .is_some_and(|s| self.matches_replay_key(key, s, true))
         {
             return Ok(self.clone());
         }
         let revision = self.next(key)?.key.revision;
-        let p = self.attempt(r.attempt)?;
         let (mut next, action) = self.evaluate(&r)?;
         match action {
-            Decision::Check => Err(Error::Illegal),
-            Decision::Hold => {
-                // Foreign, regressing, or self-contradictory receipts cannot establish lower
-                // bounds for this attempt and must never lock out truthful manual `reconcile`.
-                let known = match r.commit {
-                    Commit::Confirmed { instance, version }
-                        if instance != self.key.instance
-                            || version <= p.version
-                            || r.observed_version < version =>
-                    {
-                        None
-                    }
-                    Commit::NotRequired if r.observed_version < p.version => None,
-                    _ if r.run == Run::NotExecuted
-                        && (r.commit != Commit::NotRequired
-                            || r.facts.is_some_and(|f| !valid_nonexecution(f))) =>
-                    {
-                        None
-                    }
-                    Commit::NotRequired if r.facts.is_some_and(|f| f.input == Input::Committed) => {
-                        r.facts.map(|f| Facts {
-                            input: Input::Unknown,
-                            ..f
-                        })
-                    }
-                    _ => r.facts,
-                };
-                self.block(key, r.attempt, known)
-            }
-            Decision::Settle(phase, reason) => {
+            EvalDecision::Check => Err(Error::Illegal),
+            EvalDecision::Hold { known } => self.block(key, r.attempt, known),
+            EvalDecision::Settle(next_state, reason) => {
                 next.key.revision = revision;
                 next.finish(
                     r.attempt,
                     r.observed_version,
-                    phase,
+                    next_state,
                     reason,
                     Receipt::Automatic(r),
                 );
@@ -672,29 +984,34 @@ impl Goal {
     }
 
     pub fn reconcile(&self, key: &Key, v: Verification) -> Result<Self, Error> {
-        if self.pending.is_none()
-            && self.confirmed_reconcile(key, &v).is_some_and(|s| {
-                s.settled_revision == self.key.revision
-                    && key.revision.checked_add(1) == Some(self.key.revision)
-            })
+        if self.pending().is_none()
+            && self
+                .confirmed_reconcile(key, &v)
+                .is_some_and(|s| self.matches_replay_key(key, s, false))
         {
             return Ok(self.clone());
         }
         let mut next = self.next(key)?;
-        let p = self.attempt(v.attempt)?;
-        if self.phase != Phase::Blocked || !v.quiescent || !v.history_and_effects_verified {
+        let (p, stop) = match self.state {
+            GoalState::Blocked { pending, stop } if pending.attempt == v.attempt => (pending, stop),
+            GoalState::InFlight { pending, .. } if pending.attempt == v.attempt => {
+                return Err(Error::Unverified);
+            }
+            _ => return Err(Error::Conflict),
+        };
+        if !v.quiescent || !v.history_and_effects_verified {
             return Err(Error::Unverified);
         }
         next.account(p, v.executed, v.facts)?;
-        let phase = if self.stop == Some(Stop::Cancel) {
-            Phase::Cancelled
+        let next_state = if stop == Some(Stop::Cancel) {
+            GoalState::Cancelled
         } else {
-            Phase::Paused
+            GoalState::Paused
         };
         next.finish(
             v.attempt,
             v.version,
-            phase,
+            next_state,
             Reason::Reconciled,
             Receipt::Manual(v),
         );
