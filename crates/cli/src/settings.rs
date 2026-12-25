@@ -267,32 +267,28 @@ pub fn default_mcp_pins_path() -> Option<PathBuf> {
     default_mcp_pins_path_from(override_path.as_deref(), elfin_fs::user_home_dir())
 }
 
-/// Reject host-state paths (`pin_store_path`, `settings_path`, `trust_path`) that resolve inside
-/// `workspace_root` (including via symlinks or relative paths) so an untrusted workspace cannot
-/// spoof or overwrite host-owned security state.
+/// Validate and canonicalize a host-state path (`pin_store_path`, `settings_path`, `trust_path`)
+/// as an [`elfin_fs::OutsideWorkspacePath`] strictly outside `workspace_root` (including via
+/// symlinks or relative paths) so an untrusted workspace cannot spoof or overwrite host-owned
+/// security state.
 pub fn validate_host_state_path_outside_workspace(
     label: &str,
     state_path: &Path,
     workspace_root: Option<&Path>,
-) -> Result<(), String> {
-    if let Some(ws) = workspace_root {
-        elfin_fs::ensure_path_strictly_outside_root(ws, state_path).map_err(|reason| {
-            format!(
+) -> Result<elfin_fs::OutsideWorkspacePath, String> {
+    elfin_fs::OutsideWorkspacePath::new_optional_workspace(workspace_root, state_path).map_err(
+        |reason| match workspace_root {
+            Some(ws) => format!(
                 "host state `{label}` path `{}` must not resolve inside workspace `{}` ({reason})",
                 state_path.display(),
                 ws.display()
-            )
-        })?;
-    } else {
-        let raw = state_path.to_string_lossy();
-        if raw.trim().is_empty() || raw.contains('\0') || raw.starts_with('~') {
-            return Err(format!(
-                "host state `{label}` path `{}` is invalid (fail-closed)",
+            ),
+            None => format!(
+                "host state `{label}` path `{}` is invalid ({reason})",
                 state_path.display()
-            ));
-        }
-    }
-    Ok(())
+            ),
+        },
+    )
 }
 
 pub fn load_settings_sync(path: &Path) -> Result<CliSettings, String> {

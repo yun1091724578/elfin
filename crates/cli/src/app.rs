@@ -93,7 +93,7 @@ pub fn prepare_mcp_servers_with_pin_store(
             path,
             workspace_root,
         ) {
-            Ok(()) => Some(path.to_string_lossy().into_owned()),
+            Ok(valid) => Some(valid.as_path().to_string_lossy().into_owned()),
             Err(warn) => {
                 io.write_err_sanitized(&format!(
                     "  [mcp warning] {warn}; skipping default cross-restart schema pin persistence\n"
@@ -114,12 +114,12 @@ pub fn prepare_mcp_servers_with_pin_store(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_host_state_path_outside_workspace(
+            let valid = validate_host_state_path_outside_workspace(
                 &format!("mcp server `{}` pin_store_path", copy.name),
                 Path::new(explicit_pin),
                 workspace_root,
             )?;
-            copy.pin_store_path = Some(explicit_pin.to_string());
+            copy.pin_store_path = Some(valid.as_path().to_string_lossy().into_owned());
         } else {
             copy.pin_store_path = safe_default_pin.clone();
         }

@@ -21,7 +21,9 @@ pub struct HooksService {
     config: Arc<HooksPluginConfig>,
 }
 
-fn resolve_trust_store_or_err(cfg: &HooksPluginConfig) -> Result<PathBuf, HookTrustResult> {
+fn resolve_trust_store_or_err(
+    cfg: &HooksPluginConfig,
+) -> Result<elfin_fs::OutsideWorkspacePath, HookTrustResult> {
     match cfg.validated_trust_store_path() {
         Ok(Some(path)) => Ok(path),
         Ok(None) => Err(HookTrustResult {
@@ -86,7 +88,7 @@ impl HooksService {
                 cfg.validated_trust_store_path(),
             ) {
                 (Some(sha), Some(root), Ok(Some(store))) => {
-                    check_project_trust(&store, root, sha).0
+                    check_project_trust(store.as_path(), root, sha).0
                 }
                 _ => false,
             };
@@ -170,7 +172,7 @@ impl HooksService {
             let project_trusted = match cfg.validated_trust_store_path() {
                 Ok(Some(store)) => match (loaded.project_sha256.as_deref(), ws.as_deref()) {
                     (Some(sha), Some(root)) => {
-                        let (trusted, warn) = check_project_trust(&store, root, sha);
+                        let (trusted, warn) = check_project_trust(store.as_path(), root, sha);
                         if let Some(w) = warn {
                             warnings.push(w);
                         }
@@ -247,7 +249,7 @@ impl HooksService {
                     message: "no project .elfin/hooks.json found".to_string(),
                 };
             };
-            match grant_project_trust(&store, &root, &sha) {
+            match grant_project_trust(store.as_path(), &root, &sha) {
                 Ok(()) => HookTrustResult {
                     trusted: true,
                     project_file: Some(proj_file.display().to_string()),
@@ -292,7 +294,7 @@ impl HooksService {
                 Ok(path) => path,
                 Err(res) => return res,
             };
-            match revoke_project_trust(&store, &root) {
+            match revoke_project_trust(store.as_path(), &root) {
                 Ok(true) => HookTrustResult {
                     trusted: false,
                     project_file: cfg

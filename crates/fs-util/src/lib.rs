@@ -37,7 +37,8 @@ pub use lock::{FileLockGuard, LockAcquireError};
 pub use path::{
     canonical_stays_within_root, ensure_path_strictly_outside_root, is_path_inside_root,
     is_reparse_link, resolve_path_with_ancestors, sidecar_lock_path, strip_prefix_platform,
-    strip_verbatim_prefix, strip_verbatim_prefix_str, DEFAULT_MAX_SYMLINK_HOPS,
+    strip_verbatim_prefix, strip_verbatim_prefix_str, OutsideWorkspacePath,
+    DEFAULT_MAX_SYMLINK_HOPS,
 };
 pub use private::{
     create_private_dir_all, create_private_temp_file, open_private_append, open_private_create_new,
@@ -631,5 +632,66 @@ mod tests {
             resolved,
             resolve_path_with_ancestors(&target_dir, 0).unwrap()
         );
+    }
+
+    #[test]
+    fn outside_workspace_path_capability_enforces_boundary_and_join_child() {
+        let parent = TempDir::new("outside_cap");
+        let ws = parent.path.join("workspace");
+        let host_dir = parent.path.join("host_state");
+        create_private_dir_all(&ws).unwrap();
+        create_private_dir_all(&host_dir).unwrap();
+
+        let cap = OutsideWorkspacePath::new(&ws, &host_dir).expect("outside dir must succeed");
+        let child = cap
+            .join_child(Path::new("nested/settings.json"))
+            .expect("clean descendant under host dir must succeed");
+        assert!(child.as_path().ends_with(Path::new("nested/settings.json")));
+
+        // Inside-workspace paths and root itself are rejected.
+        assert!(OutsideWorkspacePath::new(&ws, &ws).is_err());
+        assert!(OutsideWorkspacePath::new(&ws, &ws.join(".elfin/trust.json")).is_err());
+
+        // Malformed inputs fail closed both with and without a workspace root.
+        for bad in [
+            Path::new(""),
+            Path::new("~"),
+            Path::new("~/secret"),
+            Path::new("C:relative.json"),
+            Path::new("bad\0path"),
+        ] {
+            assert!(
+                OutsideWorkspacePath::new(&ws, bad).is_err(),
+                "must reject `{}` with workspace",
+                bad.display()
+            );
+            assert!(
+                OutsideWorkspacePath::new_optional_workspace(None, bad).is_err(),
+                "must reject `{}` without workspace",
+                bad.display()
+            );
+        }
+
+        // `join_child` rejects traversal, empty, dot-only, tilde, drive-relative, and absolute.
+        for bad_child in [
+            Path::new(""),
+            Path::new("."),
+            Path::new("../workspace/trust.json"),
+            Path::new("a/../../workspace/trust.json"),
+            Path::new("~/trust.json"),
+            Path::new("C:trust.json"),
+            ws.as_path(),
+        ] {
+            assert!(
+                cap.join_child(bad_child).is_err(),
+                "join_child must reject `{}`",
+                bad_child.display()
+            );
+        }
+
+        // Optional workspace None still resolves clean absolute paths.
+        let no_ws = OutsideWorkspacePath::new_optional_workspace(None, &host_dir.join("pins.json"))
+            .expect("clean path without workspace must succeed");
+        assert!(no_ws.as_path().ends_with("pins.json"));
     }
 }

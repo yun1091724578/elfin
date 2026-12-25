@@ -145,7 +145,8 @@ pub fn build_skill_snapshot(
                     if let Some(sha) = digest.sha256.as_deref() {
                         match cfg.validated_trust_store_path_blocking() {
                             Ok(Some(store_path)) => {
-                                let (trusted, warn) = check_project_trust(&store_path, ws, sha);
+                                let (trusted, warn) =
+                                    check_project_trust(store_path.as_path(), ws, sha);
                                 project_trusted = trusted;
                                 if let Some(w) = warn {
                                     push_bounded_warning(&mut snapshot.warnings, w);

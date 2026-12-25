@@ -98,11 +98,12 @@ impl Default for McpServerConfig {
 }
 
 /// Validate a configured MCP schema `pin_store_path`: must be non-empty, NUL-free, strictly
-/// absolute, resolvable without symlink loops, and strictly outside `workspace_root` (when set).
+/// absolute, resolvable without symlink loops, and strictly outside `workspace_root` (when set),
+/// returning an [`elfin_fs::OutsideWorkspacePath`] capability witness.
 pub fn validate_mcp_pin_store_path(
     raw_pin_path: &str,
     workspace_root: Option<&Path>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<elfin_fs::OutsideWorkspacePath, String> {
     let trimmed = raw_pin_path.trim();
     if trimmed.is_empty() {
         return Err("pin_store_path must be non-empty when set".to_string());
@@ -116,21 +117,16 @@ pub fn validate_mcp_pin_store_path(
             "pin_store_path `{trimmed}` must be an absolute host-state path outside the workspace"
         ));
     }
-    if elfin_fs::resolve_path_with_ancestors(pin_path, elfin_fs::DEFAULT_MAX_SYMLINK_HOPS).is_none()
-    {
-        return Err(format!(
-            "pin_store_path `{trimmed}` could not be resolved safely (fail-closed)"
-        ));
-    }
-    if let Some(ws) = workspace_root.filter(|p| !p.as_os_str().is_empty()) {
-        elfin_fs::ensure_path_strictly_outside_root(ws, pin_path).map_err(|reason| {
-            format!(
+    let ws = workspace_root.filter(|p| !p.as_os_str().is_empty());
+    elfin_fs::OutsideWorkspacePath::new_optional_workspace(ws, pin_path).map_err(
+        |reason| match ws {
+            Some(ws) => format!(
                 "pin_store_path `{trimmed}` must not reside inside workspace root `{}` ({reason})",
                 ws.display()
-            )
-        })?;
-    }
-    Ok(())
+            ),
+            None => format!("pin_store_path `{trimmed}` is invalid ({reason})"),
+        },
+    )
 }
 
 pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<(), Vec<String>> {

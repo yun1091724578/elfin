@@ -1,6 +1,6 @@
 //! Hook file schema, discovery, validation, and ReDoS-proof tool matcher.
 
-use elfin_fs::{sha256_bytes_hex, user_home_dir};
+use elfin_fs::{sha256_bytes_hex, user_home_dir, OutsideWorkspacePath};
 use elfin_ir::{HookEvent, HookFailurePolicy, HookScope, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -81,61 +81,57 @@ impl HooksPluginConfig {
 
     /// Resolve and validate that `user_hooks_path` stays strictly outside `workspace_root` so an
     /// untrusted repository can never disguise project hooks as implicitly trusted `HookScope::User`.
-    pub fn validated_user_hooks_path(&self) -> Result<Option<PathBuf>, String> {
+    pub fn validated_user_hooks_path(&self) -> Result<Option<OutsideWorkspacePath>, String> {
         let Some(path) = self.resolved_user_hooks_path() else {
             return Ok(None);
         };
-        if let Some(ws_raw) = self
+        let ws = self
             .workspace_root
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            let ws = Path::new(ws_raw);
-            elfin_fs::ensure_path_strictly_outside_root(ws, &path).map_err(|reason| {
-                format!(
+            .map(Path::new);
+        let validated =
+            OutsideWorkspacePath::new_optional_workspace(ws, &path).map_err(|reason| match ws {
+                Some(ws) => format!(
                     "hook user_hooks_path `{}` must reside outside workspace root `{}` ({reason})",
                     path.display(),
                     ws.display()
-                )
+                ),
+                None => format!(
+                    "hook user_hooks_path `{}` is invalid ({reason})",
+                    path.display()
+                ),
             })?;
-        } else if path.to_string_lossy().contains('\0') || path.to_string_lossy().starts_with('~') {
-            return Err(format!(
-                "hook user_hooks_path `{}` is invalid (fail-closed)",
-                path.display()
-            ));
-        }
-        Ok(Some(path))
+        Ok(Some(validated))
     }
 
     /// Resolve and validate that the trust store stays strictly outside `workspace_root` so
     /// untrusted repository code can never forge its own hook approval digest.
-    pub fn validated_trust_store_path(&self) -> Result<Option<PathBuf>, String> {
+    pub fn validated_trust_store_path(&self) -> Result<Option<OutsideWorkspacePath>, String> {
         let Some(store) = self.resolved_trust_store_path() else {
             return Ok(None);
         };
-        if let Some(ws_raw) = self
+        let ws = self
             .workspace_root
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            let ws = Path::new(ws_raw);
-            elfin_fs::ensure_path_strictly_outside_root(ws, &store).map_err(|reason| {
-                format!(
+            .map(Path::new);
+        let validated = OutsideWorkspacePath::new_optional_workspace(ws, &store).map_err(
+            |reason| match ws {
+                Some(ws) => format!(
                     "hook trust_store_path `{}` must reside outside workspace root `{}` ({reason})",
                     store.display(),
                     ws.display()
-                )
-            })?;
-        } else if store.to_string_lossy().contains('\0') || store.to_string_lossy().starts_with('~')
-        {
-            return Err(format!(
-                "hook trust_store_path `{}` is invalid (fail-closed)",
-                store.display()
-            ));
-        }
-        Ok(Some(store))
+                ),
+                None => format!(
+                    "hook trust_store_path `{}` is invalid ({reason})",
+                    store.display()
+                ),
+            },
+        )?;
+        Ok(Some(validated))
     }
 }
 
@@ -432,9 +428,9 @@ fn scope_label(scope: HookScope) -> &'static str {
 pub fn load_hooks_snapshot(cfg: &HooksPluginConfig) -> LoadedHooks {
     let mut loaded = LoadedHooks::default();
     match cfg.validated_user_hooks_path() {
-        Ok(Some(user_path)) => match read_hooks_file(&user_path, HookScope::User) {
+        Ok(Some(user_path)) => match read_hooks_file(user_path.as_path(), HookScope::User) {
             Ok(Some(parsed)) => {
-                loaded.user_file = Some(user_path);
+                loaded.user_file = Some(user_path.into_path_buf());
                 loaded.rules.extend(parsed.rules);
                 loaded.warnings.extend(parsed.warnings);
             }

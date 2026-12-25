@@ -1,7 +1,7 @@
 //! Configuration schema, pure syntactic validation, and fail-closed trust-store path verification
 //! for `elfin-skills` (`skills@1`).
 
-use elfin_fs::{ensure_path_strictly_outside_root, user_home_dir};
+use elfin_fs::{user_home_dir, OutsideWorkspacePath};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -153,58 +153,36 @@ impl SkillsPluginConfig {
         user_home_dir().map(|h| h.join(".elfin").join("skill_trust.json"))
     }
 
-    /// Fail-closed blocking-I/O check ensuring the trust store resolves cleanly AND strictly
-    /// outside `workspace_root` (rejecting tilde paths, Windows drive-relative paths, NUL bytes,
-    /// >8-hop symlink chains, or workspace-contained paths).
+    /// Fail-closed blocking-I/O check returning an [`OutsideWorkspacePath`] capability witness
+    /// ensuring the trust store resolves cleanly AND strictly outside `workspace_root` (rejecting
+    /// tilde paths, Windows drive-relative paths, NUL bytes, >8-hop symlink chains, or
+    /// workspace-contained paths).
     ///
     /// **Blocking I/O**: MUST only be called inside `run_tracked_io` / blocking worker threads,
     /// never on Tokio async executors or while holding `RwLock`.
-    pub fn validated_trust_store_path_blocking(&self) -> Result<Option<PathBuf>, String> {
+    pub fn validated_trust_store_path_blocking(
+        &self,
+    ) -> Result<Option<OutsideWorkspacePath>, String> {
         let Some(store) = self.resolved_trust_store_path() else {
             return Ok(None);
         };
-        if let Some(reason) = syntactic_path_rejection(&store.to_string_lossy()) {
-            return Err(format!(
-                "skill trust_store_path `{}` is invalid: {reason}",
-                store.display()
-            ));
-        }
-        if let Some(ws_raw) = self
+        let ws = self
             .workspace_root
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            let ws = Path::new(ws_raw);
-            ensure_path_strictly_outside_root(ws, &store).map_err(|err| {
-                format!(
+            .map(Path::new);
+        let validated =
+            OutsideWorkspacePath::new_optional_workspace(ws, &store).map_err(|err| match ws {
+                Some(ws) => format!(
                     "skill trust_store_path `{}` must reside strictly outside workspace root `{}` ({err})",
                     store.display(),
                     ws.display()
-                )
+                ),
+                None => format!("skill trust_store_path `{}` is invalid ({err})", store.display()),
             })?;
-        }
-        Ok(Some(store))
+        Ok(Some(validated))
     }
-}
-
-fn syntactic_path_rejection(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if trimmed.contains('\0') {
-        return Some("contains NUL byte");
-    }
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-        return Some("unexpanded home-tilde path is not permitted");
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && !matches!(bytes.get(2), Some(b'/' | b'\\'))
-    {
-        return Some("Windows drive-relative path is not permitted");
-    }
-    None
 }
 
 /// Pure, non-blocking configuration validation safe to run on async workers and inside
@@ -245,7 +223,7 @@ pub fn validate_config(cfg: &SkillsPluginConfig) -> Result<(), Vec<String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(reason) = syntactic_path_rejection(raw) {
+        if let Err(reason) = OutsideWorkspacePath::validate_syntax(Path::new(raw)) {
             issues.push(format!("trust_store_path `{raw}` is invalid: {reason}"));
         }
     }
@@ -255,7 +233,7 @@ pub fn validate_config(cfg: &SkillsPluginConfig) -> Result<(), Vec<String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(reason) = syntactic_path_rejection(raw) {
+        if let Err(reason) = OutsideWorkspacePath::validate_syntax(Path::new(raw)) {
             issues.push(format!("workspace_root `{raw}` is invalid: {reason}"));
         }
     }

@@ -343,7 +343,7 @@ fn verify_live_project_trust(
             "project skills directory no longer contains files".to_string(),
         ));
     };
-    let (trusted, warn) = check_project_trust(&store_path, &ws, sha);
+    let (trusted, warn) = check_project_trust(store_path.as_path(), &ws, sha);
     if !trusted {
         let extra = warn.map(|w| format!(" ({w})")).unwrap_or_default();
         return Err(SkillsError::UntrustedProject(format!(
@@ -699,7 +699,7 @@ impl SkillsContract for SkillsService {
                 let Some(sha) = digest.sha256 else {
                     return Ok((false, ws_raw.to_string(), None, 0usize));
                 };
-                grant_project_trust(&store_path, &ws, &sha, tok).map_err(|e| {
+                grant_project_trust(store_path.as_path(), &ws, &sha, tok).map_err(|e| {
                     if tok.is_cancelled() {
                         SkillsError::Cancelled(e)
                     } else {
@@ -775,7 +775,7 @@ impl SkillsContract for SkillsService {
                 .ok_or_else(|| {
                     SkillsError::Config("cannot resolve skill trust store path".to_string())
                 })?;
-            let removed = revoke_project_trust(&store_path, &ws, tok).map_err(|e| {
+            let removed = revoke_project_trust(store_path.as_path(), &ws, tok).map_err(|e| {
                 if tok.is_cancelled() {
                     SkillsError::Cancelled(e)
                 } else {

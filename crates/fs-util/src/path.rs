@@ -421,36 +421,30 @@ pub fn strip_prefix_platform(candidate: &Path, root: &Path) -> Option<PathBuf> {
 /// drive-relative paths, NUL bytes, or >8-hop symlink chains), this helper rejects any path that
 /// cannot be safely resolved or that resolves inside/equal to `root`.
 pub fn ensure_path_strictly_outside_root(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
-    if root.as_os_str().is_empty() || candidate.as_os_str().is_empty() {
-        return Err("path must not be empty".to_string());
-    }
-    if has_nul_byte(root) || has_nul_byte(candidate) {
-        return Err("path must not contain NUL bytes".to_string());
-    }
-    if is_home_tilde_path(root) || is_home_tilde_path(candidate) {
-        return Err(format!(
-            "unexpanded home-tilde path `{}` is not permitted for trust boundary checks",
+    resolve_strictly_outside_root_pair(root, candidate).map(|(_, cand)| cand)
+}
+
+fn validate_safe_host_candidate(candidate: &Path) -> Result<PathBuf, String> {
+    OutsideWorkspacePath::validate_syntax(candidate)?;
+    resolve_path_with_ancestors(candidate, DEFAULT_MAX_SYMLINK_HOPS).ok_or_else(|| {
+        format!(
+            "unable to safely resolve path `{}` (check symlinks and permissions)",
             candidate.display()
-        ));
-    }
-    if is_drive_relative_path(root) || is_drive_relative_path(candidate) {
-        return Err(format!(
-            "drive-relative path `{}` is not permitted for trust boundary checks",
-            candidate.display()
-        ));
-    }
+        )
+    })
+}
+
+fn resolve_strictly_outside_root_pair(
+    root: &Path,
+    candidate: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    OutsideWorkspacePath::validate_syntax(root)
+        .map_err(|reason| format!("workspace root {reason}"))?;
+    let canonical_candidate = validate_safe_host_candidate(candidate)?;
     let Some(canonical_root) = resolve_path_with_ancestors(root, DEFAULT_MAX_SYMLINK_HOPS) else {
         return Err(format!(
             "unable to safely resolve workspace root `{}`",
             root.display()
-        ));
-    };
-    let Some(canonical_candidate) =
-        resolve_path_with_ancestors(candidate, DEFAULT_MAX_SYMLINK_HOPS)
-    else {
-        return Err(format!(
-            "unable to safely resolve path `{}` (check symlinks and permissions)",
-            candidate.display()
         ));
     };
     if path_starts_with_platform(&canonical_candidate, &canonical_root) {
@@ -460,7 +454,136 @@ pub fn ensure_path_strictly_outside_root(root: &Path, candidate: &Path) -> Resul
             root.display()
         ));
     }
-    Ok(canonical_candidate)
+    Ok((canonical_root, canonical_candidate))
+}
+
+/// Capability witness proving that a host-state path has been validated to resolve cleanly
+/// (no empty path, NUL bytes, unexpanded `~`, drive-relative `C:foo`, or >8-hop symlink loops)
+/// AND, when a workspace root is supplied, strictly outside that workspace root.
+///
+/// Constructible only through fail-closed constructors ([`OutsideWorkspacePath::new`],
+/// [`OutsideWorkspacePath::new_optional_workspace`], and [`OutsideWorkspacePath::join_child`]),
+/// making workspace-escape / untrusted-state confusion impossible to represent once validated.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OutsideWorkspacePath {
+    path: PathBuf,
+    workspace_root: Option<PathBuf>,
+}
+
+impl OutsideWorkspacePath {
+    /// Pure, zero-syscall syntactic pre-validation safe to call on async worker threads
+    /// (rejects empty paths, NUL bytes, unexpanded `~`, and Windows drive-relative `C:foo`).
+    pub fn validate_syntax(candidate: &Path) -> Result<(), String> {
+        if candidate.as_os_str().is_empty() {
+            return Err("path must not be empty".to_string());
+        }
+        if has_nul_byte(candidate) {
+            return Err("path must not contain NUL bytes".to_string());
+        }
+        if is_home_tilde_path(candidate) {
+            return Err(format!(
+                "unexpanded home-tilde path `{}` is not permitted for trust boundary checks",
+                candidate.display()
+            ));
+        }
+        if is_drive_relative_path(candidate) {
+            return Err(format!(
+                "drive-relative path `{}` is not permitted for trust boundary checks",
+                candidate.display()
+            ));
+        }
+        Ok(())
+    }
+    /// Validate and canonicalize `candidate`, failing closed unless it resolves strictly outside
+    /// `workspace_root`.
+    pub fn new(workspace_root: &Path, candidate: &Path) -> Result<Self, String> {
+        let (canonical_root, canonical_candidate) =
+            resolve_strictly_outside_root_pair(workspace_root, candidate)?;
+        Ok(Self {
+            path: canonical_candidate,
+            workspace_root: Some(canonical_root),
+        })
+    }
+
+    /// Validate and canonicalize `candidate` with an optional workspace root.
+    ///
+    /// When `workspace_root` is `Some(ws)` (non-empty), enforces strict exclusion outside `ws`.
+    /// When `None` (or empty), still fails closed on empty paths, NUL bytes, unexpanded `~`,
+    /// drive-relative paths (`C:foo`), and unresolvable or cyclic symlinks.
+    pub fn new_optional_workspace(
+        workspace_root: Option<&Path>,
+        candidate: &Path,
+    ) -> Result<Self, String> {
+        if let Some(ws) = workspace_root.filter(|p| !p.as_os_str().is_empty()) {
+            Self::new(ws, candidate)
+        } else {
+            let canonical_candidate = validate_safe_host_candidate(candidate)?;
+            Ok(Self {
+                path: canonical_candidate,
+                workspace_root: None,
+            })
+        }
+    }
+
+    /// Derive a safe relative descendant path under this validated host-state directory, rejecting
+    /// absolute paths, parent traversal (`..`), NUL bytes, unexpanded `~`, drive-relative paths,
+    /// and symlinks pointing back into the excluded workspace root.
+    pub fn join_child(&self, relative: &Path) -> Result<Self, String> {
+        if relative.as_os_str().is_empty()
+            || has_nul_byte(relative)
+            || is_home_tilde_path(relative)
+            || is_drive_relative_path(relative)
+            || relative.is_absolute()
+        {
+            return Err(format!(
+                "child path `{}` must be a clean relative path",
+                relative.display()
+            ));
+        }
+        let mut saw_normal = false;
+        for comp in relative.components() {
+            match comp {
+                Component::Normal(_) => saw_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "child path `{}` must not traverse outside its validated parent",
+                        relative.display()
+                    ));
+                }
+            }
+        }
+        if !saw_normal {
+            return Err(format!(
+                "child path `{}` must name a descendant segment",
+                relative.display()
+            ));
+        }
+        let joined = self.path.join(relative);
+        Self::new_optional_workspace(self.workspace_root.as_deref(), &joined)
+    }
+
+    /// Borrow the validated canonical host-state path.
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Consume the capability witness and return the validated canonical [`PathBuf`].
+    pub fn into_path_buf(self) -> PathBuf {
+        self.path
+    }
+}
+
+impl AsRef<Path> for OutsideWorkspacePath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl std::fmt::Display for OutsideWorkspacePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.path.display())
+    }
 }
 
 fn path_starts_with_platform(candidate: &Path, root: &Path) -> bool {
