@@ -36,11 +36,38 @@ impl FileReadStamp {
         }
         !is_binary_bytes(bytes) && self.lf_normalized_hash == fnv1a64_lf_normalized(bytes)
     }
+
+    pub(crate) fn to_ir_fingerprint(&self, path: String) -> elfin_ir::FileReadFingerprint {
+        elfin_ir::FileReadFingerprint {
+            path,
+            len: self.len,
+            content_hash: self.content_hash,
+            lf_normalized_hash: self.lf_normalized_hash,
+        }
+    }
+
+    pub(crate) fn from_ir_fingerprint(fp: &elfin_ir::FileReadFingerprint) -> Self {
+        Self {
+            len: fp.len,
+            modified: None,
+            content_hash: fp.content_hash,
+            lf_normalized_hash: fp.lf_normalized_hash,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ReadLedgerSlot {
+    Stamp(FileReadStamp),
+    /// Tombstone recorded when an in-process mutation deletes or invalidates a file, preventing
+    /// any subsequent call in the same turn from falling back to a stale turn-start
+    /// `ToolExecutionScope::read_fingerprints`.
+    Deleted,
 }
 
 #[derive(Debug, Clone)]
 struct ReadLedgerEntry {
-    stamp: FileReadStamp,
+    slot: ReadLedgerSlot,
     seq: u64,
 }
 
@@ -54,11 +81,16 @@ pub(crate) struct ReadLedger {
     state: Mutex<(u64, ReadLedgerMap)>,
 }
 
-/// Per-session borrowed view over [`ReadLedger`].
+/// Per-session borrowed view over [`ReadLedger`], optionally backed by a read-only
+/// [`elfin_ir::ToolExecutionScope`] projection for cold `--resume` / `/fork` lookups.
 #[derive(Clone, Copy)]
 pub(crate) struct ScopedReadLedger<'a> {
     ledger: &'a ReadLedger,
     session: &'a str,
+    fallback_scope: Option<(
+        &'a elfin_ir::ToolExecutionScope,
+        &'a crate::sandbox::WorkspaceSandbox,
+    )>,
 }
 
 impl ReadLedger {
@@ -69,26 +101,29 @@ impl ReadLedger {
             .retain(|(owner, _), _| !crate::ownership::belongs_to(owner, id));
     }
 
+    #[cfg(test)]
     pub(crate) fn for_session<'a>(&'a self, session_id: Option<&'a str>) -> ScopedReadLedger<'a> {
         ScopedReadLedger {
             ledger: self,
             session: session_id.unwrap_or(""),
+            fallback_scope: None,
         }
     }
 
-    pub(crate) fn record_for(
-        &self,
-        session: &str,
-        canonical_path: PathBuf,
-        meta: &std::fs::Metadata,
-        bytes: &[u8],
-    ) {
-        let stamp = FileReadStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            content_hash: fnv1a64(bytes),
-            lf_normalized_hash: fnv1a64_lf_normalized(bytes),
-        };
+    pub(crate) fn for_session_with_scope<'a>(
+        &'a self,
+        session_id: Option<&'a str>,
+        scope: &'a elfin_ir::ToolExecutionScope,
+        sandbox: &'a crate::sandbox::WorkspaceSandbox,
+    ) -> ScopedReadLedger<'a> {
+        ScopedReadLedger {
+            ledger: self,
+            session: session_id.unwrap_or(""),
+            fallback_scope: Some((scope, sandbox)),
+        }
+    }
+
+    fn insert_slot(&self, session: &str, canonical_path: PathBuf, slot: ReadLedgerSlot) {
         let key = (session.to_string(), canonical_path);
         let mut guard = self.state.lock();
         let (next_seq, entries) = &mut *guard;
@@ -103,32 +138,81 @@ impl ReadLedger {
                 entries.remove(&oldest_key);
             }
         }
-        entries.insert(key, ReadLedgerEntry { stamp, seq });
+        entries.insert(key, ReadLedgerEntry { slot, seq });
     }
 
-    pub(crate) fn get_for(&self, session: &str, canonical_path: &Path) -> Option<FileReadStamp> {
+    pub(crate) fn record_for(
+        &self,
+        session: &str,
+        canonical_path: PathBuf,
+        meta: &std::fs::Metadata,
+        bytes: &[u8],
+    ) -> FileReadStamp {
+        let stamp = FileReadStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            content_hash: fnv1a64(bytes),
+            lf_normalized_hash: fnv1a64_lf_normalized(bytes),
+        };
+        self.insert_slot(session, canonical_path, ReadLedgerSlot::Stamp(stamp.clone()));
+        stamp
+    }
+
+    fn get_slot_for(&self, session: &str, canonical_path: &Path) -> Option<ReadLedgerSlot> {
         let key = (session.to_string(), canonical_path.to_path_buf());
         self.state
             .lock()
             .1
             .get(&key)
-            .map(|entry| entry.stamp.clone())
+            .map(|entry| entry.slot.clone())
     }
 
     pub(crate) fn remove_for(&self, session: &str, canonical_path: &Path) {
-        let key = (session.to_string(), canonical_path.to_path_buf());
-        self.state.lock().1.remove(&key);
+        self.insert_slot(session, canonical_path.to_path_buf(), ReadLedgerSlot::Deleted);
     }
 }
 
 impl ScopedReadLedger<'_> {
-    pub(crate) fn record(&self, canonical_path: PathBuf, meta: &std::fs::Metadata, bytes: &[u8]) {
+    pub(crate) fn record(
+        &self,
+        canonical_path: PathBuf,
+        meta: &std::fs::Metadata,
+        bytes: &[u8],
+    ) -> FileReadStamp {
         self.ledger
-            .record_for(self.session, canonical_path, meta, bytes);
+            .record_for(self.session, canonical_path, meta, bytes)
     }
 
     pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
-        self.ledger.get_for(self.session, canonical_path)
+        match self.ledger.get_slot_for(self.session, canonical_path) {
+            Some(ReadLedgerSlot::Stamp(stamp)) => return Some(stamp),
+            Some(ReadLedgerSlot::Deleted) => return None,
+            None => {}
+        }
+        let (scope, sandbox) = self.fallback_scope?;
+        if scope.read_fingerprints.is_empty() {
+            return None;
+        }
+        // All trusted builtin fs tools record canonical `sandbox.display_rel(&canonical_path)`,
+        // so cold lookup is strictly O(1) disk I/O (at most one `resolve_existing` check) instead
+        // of scanning every entry on unread targets.
+        let rel = sandbox.display_rel(canonical_path);
+        for fp in scope.read_fingerprints.iter().rev() {
+            #[cfg(windows)]
+            let path_matches = fp.path.eq_ignore_ascii_case(&rel);
+            #[cfg(not(windows))]
+            let path_matches = fp.path == rel;
+            if path_matches {
+                if sandbox
+                    .resolve_existing(&fp.path)
+                    .is_ok_and(|resolved| resolved == canonical_path)
+                {
+                    return Some(FileReadStamp::from_ir_fingerprint(fp));
+                }
+                return None;
+            }
+        }
+        None
     }
 
     pub(crate) fn remove(&self, canonical_path: &Path) {

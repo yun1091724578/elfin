@@ -163,7 +163,7 @@ impl ToolHandler for LedgerBlockingBuiltin {
                 let mut outcome = exec_fn(
                     &ctx.sandbox,
                     &ctx.config,
-                    ledger.for_session(owner.as_deref()),
+                    ledger.for_session_with_scope(owner.as_deref(), delivery, &ctx.sandbox),
                     args,
                     task_cancel,
                 );

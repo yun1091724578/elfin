@@ -687,6 +687,20 @@ pub(crate) async fn execute_single_tool_with_deltas(
     } else {
         None
     };
+    let trusted_builtin_fs_tool = auth.tool_ctx.annotations.source.as_deref() == Some("builtin")
+        && matches!(
+            call.name.as_str(),
+            "read_file" | "edit_file" | "write_file" | "apply_patch" | "delete_file"
+        );
+    // Always strip the internal `file_reads` control key before redaction / frontend event
+    // emission so internal FNV-1a fingerprints never leak into `--json` or UI metadata, and only
+    // retain receipts produced by trusted builtin fs tools.
+    let raw_file_reads = output.take_file_read_receipts();
+    let pre_redaction_file_reads = if trusted_builtin_fs_tool && !output.is_error {
+        raw_file_reads
+    } else {
+        Vec::new()
+    };
     // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
     // so spill-to-disk and all downstream observers receive already-sanitized outputs.
     sanitize_tool_output(
@@ -782,9 +796,15 @@ pub(crate) async fn execute_single_tool_with_deltas(
     } else {
         None
     };
+    let file_reads = if trusted_builtin_fs_tool && !output.is_error {
+        pre_redaction_file_reads
+    } else {
+        Vec::new()
+    };
     let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
     let mut result = build_tool_result(call, output, env.clock, true, duration_ms);
     result.message.skill = skill_receipt;
+    result.message.file_reads = file_reads;
     result.hook_records = hook_records;
     result
 }

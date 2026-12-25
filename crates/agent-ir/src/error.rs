@@ -96,7 +96,7 @@ impl ProviderErrorKind {
                 status: kind_status,
             } => matches!(
                 kind_status.or(status),
-                Some(408 | 429 | 500 | 502 | 503 | 504 | 520..=526 | 529) | None
+                Some(403 | 408 | 429 | 500 | 502 | 503 | 504 | 520..=526 | 529) | None
             ),
             Self::Timeout {
                 phase: TimeoutPhase::FirstChunk | TimeoutPhase::Idle,
@@ -208,7 +208,13 @@ impl ProviderError {
         )
         .to_ascii_lowercase();
 
-        let kind = if effective_status == 401
+        let kind = if is_quota_exhausted_error(&lower, &code_lower) {
+            ProviderErrorKind::BadRequest
+        } else if is_gateway_wrapped_upstream_403(Some(effective_status), &lower, &code_lower) {
+            ProviderErrorKind::Upstream {
+                status: Some(effective_status),
+            }
+        } else if effective_status == 401
             || effective_status == 403
             || code_lower.contains("invalid_api_key")
             || code_lower.contains("authentication")
@@ -217,8 +223,6 @@ impl ProviderError {
                 && (code_lower.contains("auth") || code_lower.contains("permission")))
         {
             ProviderErrorKind::Auth
-        } else if is_quota_exhausted_error(&lower, &code_lower) {
-            ProviderErrorKind::BadRequest
         } else if effective_status == 429
             || code_lower.contains("rate_limit")
             || code_lower.contains("too_many_requests")
@@ -257,14 +261,18 @@ impl ProviderError {
         )
         .to_ascii_lowercase();
 
-        let kind = if matches!(embedded_status, Some(401 | 403))
+        let kind = if is_quota_exhausted_error(&lower, &code_lower) {
+            ProviderErrorKind::BadRequest
+        } else if is_gateway_wrapped_upstream_403(embedded_status, &lower, &code_lower) {
+            ProviderErrorKind::Upstream {
+                status: embedded_status,
+            }
+        } else if matches!(embedded_status, Some(401 | 403))
             || code_lower.contains("auth")
             || code_lower.contains("invalid_api_key")
             || code_lower.contains("permission")
         {
             ProviderErrorKind::Auth
-        } else if is_quota_exhausted_error(&lower, &code_lower) {
-            ProviderErrorKind::BadRequest
         } else if embedded_status == Some(429)
             || code_lower.contains("rate_limit")
             || code_lower.contains("too_many_requests")
@@ -523,6 +531,74 @@ fn is_quota_exhausted_error(msg_lower: &str, code_lower: &str) -> bool {
         || msg_lower.contains("billing hard limit")
 }
 
+/// Conservative whitelist for HTTP 403 errors emitted by reverse-proxy / aggregation gateways
+/// (e.g. OneAPI / NewAPI) when wrapping a transient upstream status failure (`code =
+/// "bad_response_status_code"`, `message = "openai_error"`).
+///
+/// Any explicit authentication, permission, billing/quota, account-state, or geo/policy signal
+/// immediately disqualifies the response so real 403 errors continue to fail fast as `Auth` or
+/// `BadRequest`. HTTP 401 is never matched here.
+fn is_gateway_wrapped_upstream_403(
+    status: Option<u16>,
+    msg_lower: &str,
+    code_lower: &str,
+) -> bool {
+    if status != Some(403) {
+        return false;
+    }
+    const NON_TRANSIENT_MARKERS: &[&str] = &[
+        "invalid_api_key",
+        "authentication",
+        "unauthorized",
+        "permission",
+        "access_denied",
+        "forbidden",
+        "invalid_token",
+        "api_key",
+        "api key",
+        "quota",
+        "billing",
+        "balance",
+        "credit",
+        "suspended",
+        "disabled",
+        "banned",
+        "country",
+        "region",
+        "territory",
+        "policy",
+        "余额",
+        "额度",
+        "配额",
+        "欠费",
+        "令牌",
+        "密钥",
+        "无权",
+        "权限",
+        "封禁",
+        "禁用",
+        "地区",
+    ];
+    if NON_TRANSIENT_MARKERS
+        .iter()
+        .any(|m| msg_lower.contains(m) || code_lower.contains(m))
+    {
+        return false;
+    }
+    if code_lower.contains("bad_response_status_code") {
+        return true;
+    }
+    let gateway_code = code_lower.contains("openai_error")
+        || code_lower.contains("new_api_error")
+        || code_lower.contains("one_api_error")
+        || code_lower.contains("upstream_error");
+    let generic_msg = msg_lower.trim().is_empty()
+        || msg_lower.trim() == "openai_error"
+        || msg_lower.contains("bad response status code")
+        || msg_lower.contains("bad_response_status_code");
+    gateway_code && generic_msg
+}
+
 fn is_context_length_error(msg_lower: &str, code_lower: &str) -> bool {
     code_lower.contains("context_length")
         || code_lower.contains("max_tokens_exceeded")
@@ -575,5 +651,76 @@ mod tests {
 
         let idle_timeout = ProviderError::timeout(TimeoutPhase::Idle, "stalled after heartbeat");
         assert!(idle_timeout.is_retryable_before_first_chunk(false));
+    }
+
+    #[test]
+    fn gateway_wrapped_403_classifies_as_retryable_upstream_while_real_auth_fails_fast() {
+        let gw_http = ProviderError::from_http_status(
+            403,
+            r#"{"error":{"code":"bad_response_status_code","message":"openai_error","type":"new_api_error"}}"#,
+            None,
+        );
+        assert_eq!(gw_http.kind, ProviderErrorKind::Upstream { status: Some(403) });
+        assert_eq!(gw_http.status, Some(403));
+        assert_eq!(gw_http.provider_code.as_deref(), Some("bad_response_status_code"));
+        assert!(gw_http.is_retryable_before_first_chunk(false));
+        assert!(gw_http.kind.is_transient_transport_or_upstream(gw_http.status));
+
+        let gw_sse = ProviderError::from_sse_error_object(
+            &serde_json::json!({
+                "status": 403,
+                "code": "bad_response_status_code",
+                "message": "openai_error"
+            }),
+            "fallback",
+        );
+        assert_eq!(gw_sse.kind, ProviderErrorKind::Upstream { status: Some(403) });
+        assert!(gw_sse.is_retryable_before_first_chunk(false));
+
+        // 401 is NEVER retryable even with gateway code.
+        let e401 = ProviderError::from_http_status(
+            401,
+            r#"{"error":{"code":"bad_response_status_code","message":"openai_error"}}"#,
+            None,
+        );
+        assert_eq!(e401.kind, ProviderErrorKind::Auth);
+        assert!(!e401.is_retryable_before_first_chunk(false));
+
+        // Genuine 403 auth, permission, geo, account, and quota errors MUST fail fast.
+        for (body, expected_kind) in [
+            (
+                r#"{"error":{"code":"invalid_api_key","message":"Invalid API key"}}"#,
+                ProviderErrorKind::Auth,
+            ),
+            (
+                r#"{"error":{"code":"bad_response_status_code","message":"permission denied for model"}}"#,
+                ProviderErrorKind::Auth,
+            ),
+            (
+                r#"{"error":{"type":"forbidden","message":"unsupported_country_region_territory"}}"#,
+                ProviderErrorKind::Auth,
+            ),
+            (
+                r#"{"error":{"code":"openai_error","message":"Account suspended"}}"#,
+                ProviderErrorKind::Auth,
+            ),
+            (
+                r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+                ProviderErrorKind::BadRequest,
+            ),
+            (
+                r#"{"error":{"code":"bad_response_status_code","message":"当前令牌余额不足，请充值"}}"#,
+                ProviderErrorKind::Auth,
+            ),
+            ("Forbidden", ProviderErrorKind::Auth),
+        ] {
+            let err = ProviderError::from_http_status(403, body, None);
+            assert_eq!(err.kind, expected_kind, "body={body}");
+            assert!(!err.is_retryable_before_first_chunk(false), "body={body}");
+            assert!(
+                !err.kind.is_transient_transport_or_upstream(err.status),
+                "body={body}"
+            );
+        }
     }
 }

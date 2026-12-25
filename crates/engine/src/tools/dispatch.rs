@@ -127,8 +127,17 @@ pub(crate) async fn invoke_tools_service(
             .unwrap_or(u64::MAX)
             .max(1)
     });
+    let file_mutation = tool_ctx.annotations.source.as_deref() == Some("builtin")
+        && matches!(
+            call.name.as_str(),
+            "edit_file" | "write_file" | "delete_file" | "apply_patch"
+        );
+    let mut req_scope = scope.as_ref().clone();
+    if !file_mutation {
+        req_scope.read_fingerprints.clear();
+    }
     let req = ToolExecutionRequest {
-        scope: Some(scope.as_ref().clone()),
+        scope: Some(req_scope),
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
         arguments: tool_ctx.arguments.clone(),
@@ -150,11 +159,6 @@ pub(crate) async fn invoke_tools_service(
     // closes on cancellation before the handler can report a completed commit.
     // The unary RPC keeps the same authorization, cancellation and deadline,
     // and lets the engine drain the result during the existing grace period.
-    let file_mutation = tool_ctx.annotations.source.as_deref() == Some("builtin")
-        && matches!(
-            call.name.as_str(),
-            "edit_file" | "write_file" | "delete_file" | "apply_patch"
-        );
     if file_mutation || !has_execute_stream {
         let client = ToolsContractClient::new(ctx).with_options(opts);
         return match client.execute(req).await {

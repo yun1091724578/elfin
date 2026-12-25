@@ -130,13 +130,15 @@ pub(crate) fn unlink(
         return ToolExecutionOutput::err_text(format!("cannot unlink {rel}: {e}"));
     }
     ledger.remove(target);
-    ToolExecutionOutput::ok_text(format!("D {rel}")).with_details(&ToolResultDetails::ApplyPatch {
-        files_added: 0,
-        files_updated: 0,
-        files_deleted: 1,
-        total_hunks: 0,
-        affected_paths: vec![rel],
-    })
+    ToolExecutionOutput::ok_text(format!("D {rel}"))
+        .with_details(&ToolResultDetails::ApplyPatch {
+            files_added: 0,
+            files_updated: 0,
+            files_deleted: 1,
+            total_hunks: 0,
+            affected_paths: vec![rel.clone()],
+        })
+        .with_file_read_receipts(vec![elfin_ir::FileReadReceipt::Deleted { path: rel }])
 }
 
 fn conflict(changes: &[Change]) -> bool {
@@ -206,11 +208,15 @@ pub(crate) fn commit(
         return Ok(result);
     }
     let (mut added, mut updated, mut deleted, mut hunks) = (0, 0, 0, 0);
+    let mut receipts = Vec::new();
     for c in changes {
         ledger.remove(&c.target);
         if let Some(bytes) = &c.after {
             if let Ok(meta) = c.target.metadata() {
-                ledger.record(c.target.clone(), &meta, bytes.as_bytes());
+                let stamp = ledger.record(c.target.clone(), &meta, bytes.as_bytes());
+                receipts.push(elfin_ir::FileReadReceipt::Stamp(
+                    stamp.to_ir_fingerprint(c.rel.clone()),
+                ));
             }
             if c.before.is_some() {
                 updated += 1;
@@ -219,6 +225,9 @@ pub(crate) fn commit(
             }
         } else {
             deleted += 1;
+            receipts.push(elfin_ir::FileReadReceipt::Deleted {
+                path: c.rel.clone(),
+            });
         }
         hunks += c.hunks;
     }
@@ -236,7 +245,8 @@ pub(crate) fn commit(
         files_deleted: deleted,
         total_hunks: hunks,
         affected_paths: changes.iter().map(|c| c.rel.clone()).collect(),
-    }))
+    })
+    .with_file_read_receipts(receipts))
 }
 #[cfg(test)]
 mod tests {

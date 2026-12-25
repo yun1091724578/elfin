@@ -310,3 +310,48 @@ fn read_file_supports_end_line_and_limit_precedence() {
     assert!(limited.contains("4: line-4"), "{limited}");
     assert!(!limited.contains("5: line-5"), "{limited}");
 }
+
+#[test]
+fn scoped_read_ledger_tombstone_blocks_stale_scope_fallback_even_if_file_recreated() {
+    use crate::fs_tools::ReadLedger;
+    use crate::WorkspaceSandbox;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("doc.txt");
+    let raw = b"same bytes\n";
+    std::fs::write(&file, raw).unwrap();
+    let sandbox = WorkspaceSandbox::new(root).unwrap();
+    let canon = sandbox.resolve_existing("doc.txt").unwrap();
+    let meta = std::fs::metadata(&canon).unwrap();
+
+    // Seed an initial stamp to capture its fingerprint, then simulate a cold restarted ledger.
+    let prior_ledger = ReadLedger::default();
+    let stamp = prior_ledger
+        .for_session(Some("s1"))
+        .record(canon.clone(), &meta, raw);
+    let scope = elfin_ir::ToolExecutionScope {
+        instance: Some(1),
+        visible: Default::default(),
+        read_fingerprints: vec![stamp.to_ir_fingerprint("doc.txt".to_string())],
+    };
+
+    let cold_ledger = ReadLedger::default();
+    let scoped = cold_ledger.for_session_with_scope(Some("s1"), &scope, &sandbox);
+    // 1. Cold miss resolves cleanly from projected scope.
+    let from_scope = scoped.get(&canon).expect("cold lookup hits scope");
+    assert!(from_scope.matches_bytes(raw));
+
+    // 2. Same-turn deletion writes a Deleted tombstone; even though doc.txt still exists on disk
+    //    with identical bytes and `scope` still contains the old fingerprint, `get` returns None.
+    scoped.remove(&canon);
+    assert!(
+        scoped.get(&canon).is_none(),
+        "Deleted tombstone must prevent falling back to stale turn-start scope"
+    );
+
+    // 3. A subsequent fresh read overwrites the tombstone cleanly.
+    let refreshed = scoped.record(canon.clone(), &meta, raw);
+    assert!(refreshed.matches_bytes(raw));
+    assert!(scoped.get(&canon).is_some());
+}

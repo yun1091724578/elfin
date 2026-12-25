@@ -193,10 +193,12 @@ fn exec_edit_file_inner(
             };
             return Ok(ToolExecutionOutput::err_text(msg));
         }
-        if let Ok(meta) = std::fs::metadata(&target) {
+        let fingerprint = std::fs::metadata(&target).ok().map(|meta| {
             let canon = crate::sandbox::canonicalize(&target).unwrap_or_else(|_| target.clone());
-            read_ledger.record(canon, &meta, new_text.as_bytes());
-        }
+            read_ledger
+                .record(canon, &meta, new_text.as_bytes())
+                .to_ir_fingerprint(rel.clone())
+        });
         let line_count = new_text.lines().count();
         return Ok(edit_ok_output(
             format!(
@@ -211,6 +213,7 @@ fn exec_edit_file_inner(
                 old_lines: 0,
                 new_lines: line_count,
                 diff_lines: Vec::new(),
+                fingerprint,
             },
         ));
     }
@@ -306,7 +309,7 @@ fn exec_edit_file_inner(
             )));
         }
         let new_lines = norm_updated.lines().count();
-        if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
+        let fingerprint = match finalize_and_write_edit(WriteEditParams {
             target,
             rel: &rel,
             norm_updated,
@@ -316,8 +319,9 @@ fn exec_edit_file_inner(
             read_ledger,
             cancel,
         })? {
-            return Ok(err_out);
-        }
+            Ok(stamp) => stamp.map(|s| s.to_ir_fingerprint(rel.clone())),
+            Err(err_out) => return Ok(err_out),
+        };
         return Ok(edit_ok_output(
             format!("[overwrote: {rel} | {old_lines} -> {new_lines} lines]"),
             EditOkMeta {
@@ -328,6 +332,7 @@ fn exec_edit_file_inner(
                 old_lines,
                 new_lines,
                 diff_lines: Vec::new(),
+                fingerprint,
             },
         ));
     }
@@ -461,7 +466,7 @@ fn exec_edit_file_inner(
         None => (working, use_crlf),
     };
     let new_lines = final_body.lines().count();
-    if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
+    let fingerprint = match finalize_and_write_edit(WriteEditParams {
         target,
         rel: &rel,
         norm_updated: final_body,
@@ -471,8 +476,9 @@ fn exec_edit_file_inner(
         read_ledger,
         cancel,
     })? {
-        return Ok(err_out);
-    }
+        Ok(stamp) => stamp.map(|s| s.to_ir_fingerprint(rel.clone())),
+        Err(err_out) => return Ok(err_out),
+    };
 
     let diff_lines = diff_collector.finish();
     if is_batch {
@@ -497,6 +503,7 @@ fn exec_edit_file_inner(
                 old_lines,
                 new_lines,
                 diff_lines,
+                fingerprint,
             },
         ))
     } else {
@@ -517,6 +524,7 @@ fn exec_edit_file_inner(
                 old_lines,
                 new_lines,
                 diff_lines,
+                fingerprint,
             },
         ))
     }
@@ -532,18 +540,26 @@ struct EditOkMeta<'a> {
     old_lines: usize,
     new_lines: usize,
     diff_lines: Vec<String>,
+    fingerprint: Option<elfin_ir::FileReadFingerprint>,
 }
 
 fn edit_ok_output(text: String, meta: EditOkMeta<'_>) -> ToolExecutionOutput {
-    ToolExecutionOutput::ok_text(text).with_details(&ToolResultDetails::EditFile {
-        path: meta.path.to_string(),
-        hunks_applied: meta.hunks_applied,
-        created: meta.created,
-        overwrote: meta.overwrote,
-        old_lines: meta.old_lines,
-        new_lines: meta.new_lines,
-        diff_lines: meta.diff_lines,
-    })
+    let receipts: Vec<elfin_ir::FileReadReceipt> = meta
+        .fingerprint
+        .into_iter()
+        .map(elfin_ir::FileReadReceipt::Stamp)
+        .collect();
+    ToolExecutionOutput::ok_text(text)
+        .with_details(&ToolResultDetails::EditFile {
+            path: meta.path.to_string(),
+            hunks_applied: meta.hunks_applied,
+            created: meta.created,
+            overwrote: meta.overwrote,
+            old_lines: meta.old_lines,
+            new_lines: meta.new_lines,
+            diff_lines: meta.diff_lines,
+        })
+        .with_file_read_receipts(receipts)
 }
 
 struct CompactDiffCollector {
@@ -700,24 +716,24 @@ pub(crate) fn commit_encoded_edit(
     final_text: &str,
     read_ledger: ScopedReadLedger<'_>,
     cancel: &CancelToken,
-) -> Result<Option<ToolExecutionOutput>, String> {
+) -> Result<Result<Option<super::common::FileReadStamp>, ToolExecutionOutput>, String> {
     if cancel.is_cancelled() {
         return Err("edit_file cancelled".to_string());
     }
     if let Err(e) = atomic_write_file(&target, final_text.as_bytes()) {
-        return Ok(Some(ToolExecutionOutput::err_text(format!(
+        return Ok(Err(ToolExecutionOutput::err_text(format!(
             "failed to write `{rel}`: {e}"
         ))));
     }
-    if let Ok(new_meta) = std::fs::metadata(&target) {
-        read_ledger.record(target, &new_meta, final_text.as_bytes());
-    }
-    Ok(None)
+    let stamp = std::fs::metadata(&target)
+        .ok()
+        .map(|new_meta| read_ledger.record(target, &new_meta, final_text.as_bytes()));
+    Ok(Ok(stamp))
 }
 
 pub(crate) fn finalize_and_write_edit(
     params: WriteEditParams<'_>,
-) -> Result<Option<ToolExecutionOutput>, String> {
+) -> Result<Result<Option<super::common::FileReadStamp>, ToolExecutionOutput>, String> {
     let WriteEditParams {
         target,
         rel,
@@ -730,7 +746,7 @@ pub(crate) fn finalize_and_write_edit(
     } = params;
     match encode_edit_text(rel, norm_updated, use_crlf, has_bom, max_file_bytes) {
         Ok(final_text) => commit_encoded_edit(target, rel, &final_text, read_ledger, cancel),
-        Err(msg) => Ok(Some(ToolExecutionOutput::err_text(msg))),
+        Err(msg) => Ok(Err(ToolExecutionOutput::err_text(msg))),
     }
 }
 

@@ -138,6 +138,7 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
                     content: vec![elfin_ir::UserContent::text("ok")],
                     context_blocks: vec![],
                     skill: None,
+                    file_reads: vec![],
                     is_error: false,
                     timestamp: seq,
                 },
@@ -244,6 +245,7 @@ fn read_only_burst_collapses_consecutive_calls_and_preserves_fold_items() {
                     content: vec![elfin_ir::UserContent::text(if err { "boom" } else { "ok" })],
                     context_blocks: vec![],
                     skill: None,
+                    file_reads: vec![],
                     is_error: err,
                     timestamp: seq,
                 },
@@ -314,6 +316,7 @@ fn status_line_tracks_live_speed_reasoning_and_bg_count_across_turn_events() {
                 content: vec![elfin_ir::UserContent::text("started")],
                 context_blocks: vec![],
                 skill: None,
+                file_reads: vec![],
                 is_error: false,
                 timestamp: 2,
             },
@@ -414,6 +417,7 @@ fn structured_tool_summaries_and_middle_truncated_burst_labels_are_preserved() {
         content: vec![elfin_ir::UserContent::text("ok")],
         context_blocks: vec![],
         skill: None,
+        file_reads: vec![],
         is_error: false,
         timestamp: 1,
     };
@@ -439,6 +443,7 @@ fn structured_tool_summaries_and_middle_truncated_burst_labels_are_preserved() {
         content: vec![elfin_ir::UserContent::text("ok")],
         context_blocks: vec![],
         skill: None,
+        file_reads: vec![],
         is_error: false,
         timestamp: 2,
     };
@@ -622,6 +627,7 @@ fn multi_path_search_summary_does_not_cross_comma_middle_truncate() {
         content: vec![elfin_ir::UserContent::text("ok")],
         context_blocks: vec![],
         skill: None,
+        file_reads: vec![],
         is_error: false,
         timestamp: 1,
     };

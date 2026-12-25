@@ -19,9 +19,19 @@ class Stub(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
+        if getattr(self.server, "http_errors", None):
+            status, payload = self.server.http_errors.pop(0)
+            data = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.server.watch:
             self.server.observed.append(self.server.watch.exists())
-        n = len(self.server.requests)
+        self.server.ok_count = getattr(self.server, "ok_count", 0) + 1
+        n = self.server.ok_count
         step = self.server.steps[n - 1] if n <= self.server.read_count else []
         batch = step if isinstance(step, list) else [step]
         calls = [
@@ -80,8 +90,12 @@ def probe(exe, root, server, *, isolate=False, access_only=False):
         watch=None,
         trust=True,
         classifier_calls=0,
+        http_errors=None,
     ):
         server.requests = []
+        server.ok_count = 0
+        server.http_errors = list(http_errors or [])
+        injected_errors = len(server.http_errors)
         server.watch = watch
         server.observed = []
         server.steps = steps or [("read_file", {"path": "sub/file.txt"})] * int(read)
@@ -142,7 +156,7 @@ def probe(exe, root, server, *, isolate=False, access_only=False):
         if reject:
             assert p.returncode and not server.requests, (label, p.returncode)
             return
-        if p.returncode or len(server.requests) != server.read_count + 1 + classifier_calls:
+        if p.returncode or len(server.requests) != server.read_count + 1 + classifier_calls + injected_errors:
             raise RuntimeError(
                 (
                     label,
@@ -668,8 +682,7 @@ def probe(exe, root, server, *, isolate=False, access_only=False):
             assert (ws / "a").read_text() == "before" and "not been read" in last, label
             assert "FIRST_TASK" not in last, label
         elif label == "fork":
-            assert "FIRST_TASK" in last and "not been read" in last, label
-            assert (ws / "a").read_text() == "before", label
+            assert (ws / "a").read_text() == "after" and "FIRST_TASK" in last, label
         elif label == "resume_original":
             assert (ws / "a").read_text() == "after" and "FIRST_TASK" in last, label
         else:
@@ -680,6 +693,66 @@ def probe(exe, root, server, *, isolate=False, access_only=False):
             if label.startswith("patch_"):
                 assert (ws / "sibling.txt").exists() == expected, label
         out.append({"case": label, "passed": True})
+
+    # E2E-A6: Real CLI recovers transparently from a transient gateway-wrapped HTTP 403.
+    gw403 = [
+        (
+            403,
+            {
+                "error": {
+                    "message": "openai_error",
+                    "type": "new_api_error",
+                    "code": "bad_response_status_code",
+                }
+            },
+        )
+    ]
+    run(
+        "gateway_403_recovery",
+        b,
+        "recover after transient 403",
+        "--session-id",
+        "gw403",
+        http_errors=gw403,
+    )
+    assert len(server.requests) == 2 and not server.http_errors
+    out.append({"case": "gateway_403_recovery", "passed": True})
+
+    # E2E-B7 (CLI): Separate elfin processes preserve ReadLedger across --resume while still
+    # failing closed when disk bytes drift externally between processes.
+    ws_resume = root / "cross_process_resume"
+    ws_resume.mkdir(parents=True)
+    (ws_resume / "a").write_text("before", encoding="utf-8")
+    resume_opts = ("--session-id", "cross-proc", "--permission-mode", "accept-edits")
+    run("cross_proc_read", ws_resume, "READ_FIRST", *resume_opts, steps=[read])
+    run(
+        "cross_proc_edit",
+        ws_resume,
+        "EDIT_AFTER_RESUME",
+        *resume_opts,
+        "--resume",
+        steps=[edit],
+    )
+    assert (ws_resume / "a").read_text(encoding="utf-8") == "after"
+    (ws_resume / "a").write_text("external_drift", encoding="utf-8")
+    drift_edit = (
+        "edit_file",
+        {
+            "path": "a",
+            "edits": [{"old_text": "external_drift", "new_text": "clobbered"}],
+        },
+    )
+    drift_results = run(
+        "cross_proc_drift",
+        ws_resume,
+        "EDIT_DRIFTED",
+        *resume_opts,
+        "--resume",
+        steps=[drift_edit],
+    )
+    assert any("modified externally" in msg for msg in drift_results), drift_results
+    assert (ws_resume / "a").read_text(encoding="utf-8") == "external_drift"
+    out.append({"case": "cross_process_resume_read_ledger", "passed": True})
     return out
 
 

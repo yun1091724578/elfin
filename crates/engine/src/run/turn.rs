@@ -567,7 +567,8 @@ pub(crate) async fn run_one_turn(
 
     loop {
         let projected =
-            elfin_ir::ToolExecutionScope::projected(state.journal.instance(), &context.messages);
+            elfin_ir::ToolExecutionScope::projected(state.journal.instance(), &context.messages)
+                .with_read_fingerprints(state.journal.messages());
         let sent_auth_len = state.journal.messages().len();
         let sent_covered_until = state.journal.compaction().map_or(0, |cp| cp.covered_until);
         let sent_pruned_until = state.journal.compaction().map_or(0, |cp| cp.pruned_until);

@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod context;
 pub mod engine;
 pub mod error;
+pub mod file_reads;
 pub mod hooks;
 pub mod net;
 pub mod path_policy;
@@ -106,7 +107,11 @@ pub use skills::{
     SkillSearchResponse, SkillStatusEntry, SkillStatusReport, SkillTrustOutcome,
     SKILLS_SERVICE_KEY, SKILL_XML_BLOCKED_TAGS,
 };
-pub use tool_result::{ContractVerdict, DeliverySnapshot, TestOutputSignal, ToolResultDetails};
+pub use file_reads::{FileReadFingerprint, FileReadReceipt};
+pub use tool_result::{
+    ContractVerdict, DeliverySnapshot, TestOutputSignal,
+    ToolResultDetails,
+};
 pub use types::{
     message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
     AssistantMessageEvent, CacheRetention, CheckObservation, ContentBlock, Context, ImageContent,
@@ -141,6 +146,7 @@ mod tests {
                         content: vec![UserContent::text(content_body)],
                         context_blocks: ctx_blocks,
                         skill: None,
+                        file_reads: Vec::new(),
                         is_error: false,
                         timestamp: 1,
                     }),

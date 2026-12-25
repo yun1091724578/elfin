@@ -685,6 +685,7 @@ mod tests {
             content: vec![UserContent::text(text)],
             context_blocks: Vec::new(),
             skill: None,
+            file_reads: Vec::new(),
             is_error,
             timestamp: 1,
         }

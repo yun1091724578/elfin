@@ -493,6 +493,7 @@ mod tests {
                 content: vec![],
                 context_blocks: vec![],
                 skill: None,
+                file_reads: vec![],
                 check: None,
                 error_kind: None,
                 is_error: false,

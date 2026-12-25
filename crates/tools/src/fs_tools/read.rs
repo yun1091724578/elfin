@@ -215,7 +215,8 @@ fn exec_read_file_inner(
     }
 
     if lines.is_empty() {
-        read_ledger.record(path.clone(), &meta, text.as_bytes());
+        let stamp = read_ledger.record(path.clone(), &meta, text.as_bytes());
+        let fp = stamp.to_ir_fingerprint(rel.clone());
         let bom_tag = if has_bom { " | BOM" } else { "" };
         return ToolExecOutcome::Completed(
             ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"))
@@ -228,7 +229,8 @@ fn exec_read_file_inner(
                     outline: false,
                     streamed: false,
                     file_bytes: None,
-                }),
+                })
+                .with_file_read_receipts(vec![elfin_ir::FileReadReceipt::Stamp(fp)]),
         );
     }
 
@@ -239,7 +241,8 @@ fn exec_read_file_inner(
         )));
     }
 
-    read_ledger.record(path.clone(), &meta, text.as_bytes());
+    let stamp = read_ledger.record(path.clone(), &meta, text.as_bytes());
+    let fp = stamp.to_ir_fingerprint(rel.clone());
 
     let start_idx = offset - 1;
     let mut end_idx = start_idx.saturating_add(limit).min(total);
@@ -278,18 +281,20 @@ fn exec_read_file_inner(
             end_idx + 1
         ));
     }
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_details(
-        &ToolResultDetails::ReadFile {
-            path: rel,
-            offset,
-            lines_returned: end_idx - start_idx,
-            total_lines: Some(total),
-            truncated: end_idx < total,
-            outline: false,
-            streamed: false,
-            file_bytes: None,
-        },
-    ))
+    ToolExecOutcome::Completed(
+        ToolExecutionOutput::ok_text(out)
+            .with_details(&ToolResultDetails::ReadFile {
+                path: rel,
+                offset,
+                lines_returned: end_idx - start_idx,
+                total_lines: Some(total),
+                truncated: end_idx < total,
+                outline: false,
+                streamed: false,
+                file_bytes: None,
+            })
+            .with_file_read_receipts(vec![elfin_ir::FileReadReceipt::Stamp(fp)]),
+    )
 }
 
 /// Read one line from `reader` in strictly bounded O(1) memory, retaining at most `keep_max_bytes`

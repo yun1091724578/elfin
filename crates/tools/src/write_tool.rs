@@ -129,10 +129,12 @@ fn exec_write_file_inner(
                 "failed to create `{rel}`: {e}"
             )));
         }
-        if let Ok(meta) = std::fs::metadata(&target) {
+        let fingerprint = std::fs::metadata(&target).ok().map(|meta| {
             let canon = crate::sandbox::canonicalize(&target).unwrap_or_else(|_| target.clone());
-            read_ledger.record(canon, &meta, parsed.content.as_bytes());
-        }
+            read_ledger
+                .record(canon, &meta, parsed.content.as_bytes())
+                .to_ir_fingerprint(rel.clone())
+        });
         let line_count = parsed.content.lines().count();
         return Ok(ToolExecutionOutput::ok_text(format!(
             "[created: {rel} ({} bytes, {line_count} lines)]",
@@ -143,7 +145,13 @@ fn exec_write_file_inner(
             created: true,
             bytes: parsed.content.len(),
             lines: Some(line_count),
-        }));
+        })
+        .with_file_read_receipts(
+            fingerprint
+                .into_iter()
+                .map(elfin_ir::FileReadReceipt::Stamp)
+                .collect(),
+        ));
     }
 
     if target.is_dir() {
@@ -228,7 +236,7 @@ fn exec_write_file_inner(
         )));
     }
     let new_lines = norm_updated.lines().count();
-    if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
+    let fingerprint = match finalize_and_write_edit(WriteEditParams {
         target,
         rel: &rel,
         norm_updated,
@@ -238,8 +246,9 @@ fn exec_write_file_inner(
         read_ledger,
         cancel,
     })? {
-        return Ok(err_out);
-    }
+        Ok(stamp) => stamp.map(|s| s.to_ir_fingerprint(rel.clone())),
+        Err(err_out) => return Ok(err_out),
+    };
 
     Ok(ToolExecutionOutput::ok_text(format!(
         "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
@@ -249,7 +258,13 @@ fn exec_write_file_inner(
         created: false,
         bytes: parsed.content.len(),
         lines: Some(new_lines),
-    }))
+    })
+    .with_file_read_receipts(
+        fingerprint
+            .into_iter()
+            .map(elfin_ir::FileReadReceipt::Stamp)
+            .collect(),
+    ))
 }
 
 pub(crate) fn delete_file_spec() -> ToolSpec {
@@ -357,11 +372,11 @@ pub(crate) fn exec_delete_file(
     }
     read_ledger.remove(&ledger_key);
     ToolExecOutcome::Completed(
-        ToolExecutionOutput::ok_text(format!("deleted `{rel}`")).with_details(
-            &ToolResultDetails::DeleteFile {
-                path: rel,
+        ToolExecutionOutput::ok_text(format!("deleted `{rel}`"))
+            .with_details(&ToolResultDetails::DeleteFile {
+                path: rel.clone(),
                 deleted_symlink: is_symlink,
-            },
-        ),
+            })
+            .with_file_read_receipts(vec![elfin_ir::FileReadReceipt::Deleted { path: rel }]),
     )
 }

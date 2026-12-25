@@ -533,6 +533,10 @@ pub struct ToolResultMessage {
     /// Boxed to keep `ToolResultMessage` / `Message` compact for non-skill tool results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<Box<crate::skills::SkillLoadReceipt>>,
+    /// Typed control-plane file-state receipts persisted when a trusted builtin fs tool
+    /// (`read_file`, `edit_file`, `write_file`, `apply_patch`, `delete_file`) succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_reads: Vec<crate::file_reads::FileReadReceipt>,
     #[serde(default)]
     pub is_error: bool,
     #[serde(default = "now_ms")]
@@ -555,6 +559,7 @@ impl ToolResultMessage {
             content,
             context_blocks: Vec::new(),
             skill: None,
+            file_reads: Vec::new(),
             is_error,
             timestamp,
         }
@@ -685,6 +690,7 @@ impl Message {
             content: vec![UserContent::text(text)],
             context_blocks: Vec::new(),
             skill: None,
+            file_reads: Vec::new(),
             is_error,
             timestamp: now_ms(),
         })

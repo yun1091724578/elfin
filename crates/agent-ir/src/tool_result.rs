@@ -6,10 +6,19 @@
 //! search summaries, and command statuses without regex-parsing human prose.
 
 use crate::error::ToolErrorKind;
+use crate::file_reads::{FileReadFingerprint, FileReadReceipt};
 use crate::sandbox_types::SandboxBlockInfo;
 use crate::types::{CheckObservation, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Maximum number of folded file-read fingerprints carried per mutating tool call scope.
+pub const MAX_SCOPE_READ_FINGERPRINTS: usize = 512;
+/// Maximum UTF-8 byte length accepted for any single persisted `FileReadFingerprint::path`.
+pub const MAX_SCOPE_READ_PATH_BYTES: usize = 4096;
+/// Maximum combined UTF-8 byte length across all projected `FileReadFingerprint::path` entries,
+/// keeping mutating tool scopes strictly bounded well below T3 wire `max_frame_bytes`.
+pub const MAX_SCOPE_READ_TOTAL_PATH_BYTES: usize = 64 * 1024;
 
 /// Fingerprints of intact typed `context_blocks` present in the actual provider projection.
 /// These identify observations, never capabilities or authorization.
@@ -23,6 +32,11 @@ pub struct ToolExecutionScope {
     pub instance: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub visible: std::collections::BTreeSet<u64>,
+    /// Persisted file-read fingerprints folded from trusted `ToolResultMessage::file_reads`
+    /// receipts in session history, forwarded exclusively on built-in file mutation calls so
+    /// cold `--resume` / `/fork` runs can verify disk freshness without a stateful hydration RPC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_fingerprints: Vec<FileReadFingerprint>,
 }
 
 impl ToolExecutionScope {
@@ -76,6 +90,56 @@ impl ToolExecutionScope {
             }
         }
         scope
+    }
+
+    /// Fold typed control-plane [`FileReadReceipt`]s from authoritative session `messages` in
+    /// chronological order and attach the latest surviving fingerprints (oldest -> newest, bounded
+    /// by both [`MAX_SCOPE_READ_FINGERPRINTS`] and [`MAX_SCOPE_READ_TOTAL_PATH_BYTES`]).
+    pub fn with_read_fingerprints(mut self, messages: &[Message]) -> Self {
+        let mut seq: u64 = 0;
+        let mut latest: std::collections::HashMap<String, (u64, FileReadFingerprint)> =
+            std::collections::HashMap::new();
+        for msg in messages {
+            let Message::ToolResult(tr) = msg else {
+                continue;
+            };
+            if tr.is_error || tr.file_reads.is_empty() {
+                continue;
+            }
+            for receipt in &tr.file_reads {
+                match receipt {
+                    FileReadReceipt::Stamp(fp) => {
+                        if fp.path.is_empty() || fp.path.len() > MAX_SCOPE_READ_PATH_BYTES {
+                            continue;
+                        }
+                        seq = seq.wrapping_add(1);
+                        latest.insert(fp.path.clone(), (seq, fp.clone()));
+                    }
+                    FileReadReceipt::Deleted { path } => {
+                        latest.remove(path);
+                    }
+                }
+            }
+        }
+        let mut ordered: Vec<(u64, FileReadFingerprint)> = latest.into_values().collect();
+        ordered.sort_by_key(|(order, _)| *order);
+        if ordered.len() > MAX_SCOPE_READ_FINGERPRINTS {
+            let drop_n = ordered.len() - MAX_SCOPE_READ_FINGERPRINTS;
+            ordered.drain(..drop_n);
+        }
+        let mut kept_rev = Vec::with_capacity(ordered.len());
+        let mut total_path_bytes = 0usize;
+        for (_, fp) in ordered.into_iter().rev() {
+            let next_bytes = total_path_bytes.saturating_add(fp.path.len());
+            if next_bytes > MAX_SCOPE_READ_TOTAL_PATH_BYTES {
+                break;
+            }
+            total_path_bytes = next_bytes;
+            kept_rev.push(fp);
+        }
+        kept_rev.reverse();
+        self.read_fingerprints = kept_rev;
+        self
     }
 }
 
@@ -159,6 +223,41 @@ impl ToolExecutionOutput {
                 self.metadata = Some(serde_json::json!({ "sandbox_blocked": serialized }));
             }
         }
+    }
+
+    /// Attach internal control-plane file-read receipts onto `metadata` without expanding the
+    /// user-facing [`ToolResultDetails`] enum.
+    pub fn set_file_read_receipts(&mut self, receipts: Vec<FileReadReceipt>) {
+        if receipts.is_empty() {
+            return;
+        }
+        let serialized = serde_json::json!(receipts);
+        match self.metadata.as_mut().and_then(Value::as_object_mut) {
+            Some(fields) => {
+                fields.insert("file_reads".into(), serialized);
+            }
+            None => {
+                self.metadata = Some(serde_json::json!({ "file_reads": serialized }));
+            }
+        }
+    }
+
+    pub fn with_file_read_receipts(mut self, receipts: Vec<FileReadReceipt>) -> Self {
+        self.set_file_read_receipts(receipts);
+        self
+    }
+
+    /// Extract and strip internal `file_reads` receipts from `metadata` so internal content hashes
+    /// are persisted onto [`crate::types::ToolResultMessage::file_reads`] without leaking into
+    /// frontend `ToolCallFinished` or `--json` event streams.
+    pub fn take_file_read_receipts(&mut self) -> Vec<FileReadReceipt> {
+        let Some(fields) = self.metadata.as_mut().and_then(Value::as_object_mut) else {
+            return Vec::new();
+        };
+        let Some(value) = fields.remove("file_reads") else {
+            return Vec::new();
+        };
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     pub fn new(content: Vec<UserContent>, is_error: bool) -> Self {
@@ -578,5 +677,67 @@ mod tests {
         assert!(out.has_context_blocks());
         let texts: Vec<&str> = out.all_text_blocks().collect();
         assert_eq!(texts, vec!["body", page.as_str()]);
+    }
+
+    #[test]
+    fn scope_folds_file_reads_and_take_strips_internal_metadata() {
+        let fp = |path: &str, hash: u64| FileReadFingerprint {
+            path: path.to_string(),
+            len: hash,
+            content_hash: hash,
+            lf_normalized_hash: hash,
+        };
+        let tr = |receipts: Vec<FileReadReceipt>, is_error: bool| {
+            let mut m = crate::types::ToolResultMessage::new(
+                "c",
+                "read_file",
+                vec![UserContent::text("ok")],
+                is_error,
+                1,
+            );
+            m.file_reads = receipts;
+            Message::ToolResult(m)
+        };
+        let oversized_path = "x".repeat(MAX_SCOPE_READ_PATH_BYTES + 1);
+        let scope = ToolExecutionScope::default().with_read_fingerprints(&[
+            tr(vec![FileReadReceipt::Stamp(fp("a.rs", 1))], false),
+            tr(vec![FileReadReceipt::Stamp(fp("b.rs", 2))], false),
+            tr(vec![FileReadReceipt::Stamp(fp("a.rs", 3))], false),
+            tr(vec![FileReadReceipt::Stamp(fp("err.rs", 9))], true),
+            tr(vec![FileReadReceipt::Stamp(fp(&oversized_path, 7))], false),
+            tr(
+                vec![FileReadReceipt::Deleted {
+                    path: "b.rs".into(),
+                }],
+                false,
+            ),
+        ]);
+        assert_eq!(scope.read_fingerprints, vec![fp("a.rs", 3)]);
+
+        let mut out = ToolExecutionOutput::ok_text("ok")
+            .with_details(&ToolResultDetails::ReadFile {
+                path: "a.rs".into(),
+                offset: 1,
+                lines_returned: 1,
+                total_lines: Some(1),
+                truncated: false,
+                outline: false,
+                streamed: false,
+                file_bytes: None,
+            })
+            .with_file_read_receipts(vec![FileReadReceipt::Stamp(fp("a.rs", 3))]);
+        let extracted = out.take_file_read_receipts();
+        assert_eq!(extracted, vec![FileReadReceipt::Stamp(fp("a.rs", 3))]);
+        assert!(
+            out.metadata
+                .as_ref()
+                .and_then(|m| m.get("file_reads"))
+                .is_none(),
+            "take_file_read_receipts must strip internal control key before frontend emission"
+        );
+        assert!(matches!(
+            ToolResultDetails::from_metadata(out.metadata.as_ref()),
+            Some(ToolResultDetails::ReadFile { .. })
+        ));
     }
 }

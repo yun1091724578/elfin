@@ -485,6 +485,7 @@ mod tests {
             content: vec![],
             context_blocks: vec![],
             skill: None,
+            file_reads: vec![],
             timestamp: 1,
         }
     }
