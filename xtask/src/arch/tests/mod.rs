@@ -985,3 +985,54 @@ clarify = [
         "wrong LICENSE hash must fail: {v_meta:?}"
     );
 }
+
+#[test]
+fn sandbox_tools_seam_guard_blocks_concrete_tools_and_mcp_imports() {
+    let clean = r#"
+        use elfin_tools::{ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio};
+        fn helper() {
+            let _ = elfin_tools::sandbox::bind_workspace_drives;
+            let _ = elfin_tools::ShellExecutionBoundary::new;
+        }
+        #[cfg(test)]
+        mod tests {
+            use elfin_tools::ToolsPluginConfig;
+        }
+    "#;
+    assert!(
+        check_sandbox_tools_seam_source(clean, "crates/sandbox/src/demo.rs").is_empty(),
+        "narrow shell port imports and cfg(test) code must pass"
+    );
+
+    for (label, bad_src) in [
+        ("McpToolsService", "use elfin_tools::McpToolsService;"),
+        (
+            "ToolsPluginConfig",
+            "fn f(_: elfin_tools::ToolsPluginConfig) {}",
+        ),
+        (
+            "RemoteToolsConfig",
+            "use elfin_tools::RemoteToolsConfig as R;",
+        ),
+        (
+            "WORKER_BINARY_NAME",
+            "const B: &str = elfin_tools::WORKER_BINARY_NAME;",
+        ),
+        ("glob import", "use elfin_tools::*;"),
+        ("module import", "use elfin_tools::sandbox;"),
+        (
+            "extern crate rename",
+            "extern crate elfin_tools as tools;\nuse tools::ToolsService;",
+        ),
+        (
+            "macro path",
+            "macro_rules! m { ($x:path) => {}; }\nm!(elfin_tools::McpServerConfig);",
+        ),
+    ] {
+        let violations = check_sandbox_tools_seam_source(bad_src, "crates/sandbox/src/bad.rs");
+        assert!(
+            !violations.is_empty(),
+            "sandbox-tools seam guard must reject `{label}` (`{bad_src}`)"
+        );
+    }
+}

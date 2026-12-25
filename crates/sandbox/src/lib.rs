@@ -23,7 +23,7 @@ mod snapshot;
 mod status;
 mod worker;
 
-pub use boundary::ToolBoundary;
+pub use boundary::{ToolBoundary, ToolBoundaryProfile};
 pub use deferred::DeferredInPlaceSandbox;
 pub use error::SandboxError;
 #[cfg(windows)]

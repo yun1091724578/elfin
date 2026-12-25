@@ -6,6 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Platform-appropriate filename of the isolated `elfin-tools` worker binary shared across
+/// Tier-1 (`elfin-tools`), Tier-2 (`elfin-sandbox`), and Tier-3 (`elfin-host`).
+pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
+    "elfin-tools-worker.exe"
+} else {
+    "elfin-tools-worker"
+};
+
 /// Structured category of a sandbox restriction hit by a tool invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

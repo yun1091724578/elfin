@@ -67,6 +67,7 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(boundaries::check_adapter_boundaries(repo_root));
     violations.extend(boundaries::check_engine_boundaries(repo_root));
     violations.extend(boundaries::check_remote_carrier_boundaries(repo_root));
+    violations.extend(boundaries::check_sandbox_tools_seam_boundary(repo_root));
 
     // Single-pass `syn` parse shared across intra-crate module DAG, direction rules, and
     // async blocking-I/O guards (iCode-style single-parse sweep).

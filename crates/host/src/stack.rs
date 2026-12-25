@@ -556,16 +556,17 @@ async fn mount_tools_plugin(
                 )));
             }
 
-            let mcp_service = spec
-                .boundary
-                .mcp(spec.mcp_servers)
-                .map_err(HostStackError::Config)?;
+            let mcp_service =
+                crate::sandbox_wiring::build_mcp_service(spec.boundary, spec.mcp_servers)
+                    .map_err(HostStackError::Config)?;
             composite = composite.with_mcp_service(mcp_service);
         }
 
         let initial_shell_enabled = spec.tools_cfg.enable_shell;
         let local_handle = if spec.isolate_tools {
-            composite = composite.with_remote_tools_config(spec.boundary.remote(spec.tools_cfg));
+            composite = composite.with_remote_tools_config(
+                crate::sandbox_wiring::configure_remote_tools(spec.boundary, spec.tools_cfg),
+            );
             if let Some(backend) = spec.boundary.launcher() {
                 composite = composite.with_launcher(backend);
             }
@@ -600,8 +601,11 @@ async fn mount_tools_plugin(
         if let Some(backend) = spec.boundary.launcher() {
             plugin = plugin.with_launcher(backend);
         }
-        let remote_cfg = serde_json::to_value(spec.boundary.remote(spec.tools_cfg))
-            .map_err(|e| HostStackError::Config(format!("serialize remote tools@1 config: {e}")))?;
+        let remote_cfg = serde_json::to_value(crate::sandbox_wiring::configure_remote_tools(
+            spec.boundary,
+            spec.tools_cfg,
+        ))
+        .map_err(|e| HostStackError::Config(format!("serialize remote tools@1 config: {e}")))?;
         let plugin = Arc::new(plugin);
         let fiber = app
             .plugin(plugin.clone(), remote_cfg)

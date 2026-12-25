@@ -96,7 +96,7 @@ pub use redact::{
 };
 pub use sandbox_types::{
     SandboxBlockInfo, SandboxBlockedKind, SandboxEnforcementLevel, SandboxModeKind,
-    SandboxNetworkMode, SandboxStatusReport,
+    SandboxNetworkMode, SandboxStatusReport, WORKER_BINARY_NAME,
 };
 pub use sanitize::{escape_xml_tags, floor_char_boundary, short_sha_prefix};
 pub use secret::{serialize_wire_opt, SecretString};

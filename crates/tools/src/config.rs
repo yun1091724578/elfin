@@ -1,15 +1,10 @@
 use crate::error::{ToolsError, ToolsResult};
 use elfin_ir::MAX_SAFE_TIMEOUT_MS;
+pub use elfin_ir::WORKER_BINARY_NAME;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
-
-pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
-    "elfin-tools-worker.exe"
-} else {
-    "elfin-tools-worker"
-};
 
 pub const DEFAULT_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_READ_LINES: usize = 500;

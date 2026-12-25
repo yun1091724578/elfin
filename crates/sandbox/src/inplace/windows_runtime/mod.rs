@@ -329,7 +329,7 @@ impl Runtime<'_> {
         };
         // Even a file-only grant can refresh unrelated inherited ACEs.
         // Launch an immutable copy of the selected tool, never its siblings.
-        let dst = snap.root.join(elfin_tools::WORKER_BINARY_NAME);
+        let dst = snap.root.join(elfin_ir::WORKER_BINARY_NAME);
         fs::copy(worker, &dst)?;
         staging.finalize_snapshot(snap)
     }
@@ -468,7 +468,7 @@ impl Runtime<'_> {
                 }
             }
             prepend_alias_dirs_to_path(env, &aliases);
-            return worker_snap.root.join(elfin_tools::WORKER_BINARY_NAME);
+            return worker_snap.root.join(elfin_ir::WORKER_BINARY_NAME);
         }
 
         if aliases.is_empty() {

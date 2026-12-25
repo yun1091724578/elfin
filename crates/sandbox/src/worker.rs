@@ -1,6 +1,6 @@
 //! Provision the trusted worker shared by execution and host administration.
 use corin_sandbox::WorkspaceLease;
-use elfin_tools::WORKER_BINARY_NAME;
+use elfin_ir::WORKER_BINARY_NAME;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn trusted_worker() -> Result<PathBuf, String> {

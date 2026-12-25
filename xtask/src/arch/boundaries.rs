@@ -560,6 +560,229 @@ pub(crate) fn check_remote_carrier_boundaries(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+/// Default-deny narrow-seam AST guard for `crates/sandbox/src/** -> elfin_tools`.
+///
+/// Tier-2 `elfin-sandbox` may ONLY reference the inverted shell execution port symbols from
+/// `elfin-tools` (`ShellExecutionBoundary`, `ShellSandboxLauncher`, `ShellStdio`, and
+/// `sandbox::bind_workspace_drives`). Concrete MCP, remote-worker, and tool-config wiring
+/// MUST stay in Tier-3 `elfin-host`.
+const ALLOWED_SANDBOX_TOOLS_TYPES: &[&[&str]] = &[
+    &["ShellExecutionBoundary"],
+    &["ShellSandboxLauncher"],
+    &["ShellStdio"],
+    &["sandbox", "ShellExecutionBoundary"],
+    &["sandbox", "ShellSandboxLauncher"],
+    &["sandbox", "ShellStdio"],
+];
+const ALLOWED_SANDBOX_TOOLS_EXACT: &[&[&str]] = &[&["sandbox", "bind_workspace_drives"]];
+
+fn is_allowed_sandbox_tools_path(rest: &[&str]) -> bool {
+    ALLOWED_SANDBOX_TOOLS_EXACT.contains(&rest)
+        || ALLOWED_SANDBOX_TOOLS_TYPES
+            .iter()
+            .any(|allowed| rest.starts_with(allowed))
+}
+
+struct ExternalCrateAliasCollector<'a> {
+    crate_ident: &'a str,
+    aliases: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for ExternalCrateAliasCollector<'_> {
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        let orig = ident_name(&node.ident);
+        if orig == self.crate_ident {
+            let alias = node
+                .rename
+                .as_ref()
+                .map(|(_, id)| ident_name(id))
+                .unwrap_or(orig);
+            self.aliases.insert(alias);
+        }
+        visit::visit_item_extern_crate(self, node);
+    }
+}
+
+struct SandboxToolsSeamVisitor<'a> {
+    file_label: &'a str,
+    aliases: BTreeSet<String>,
+    violations: Vec<String>,
+}
+
+impl SandboxToolsSeamVisitor<'_> {
+    fn check_segments(&mut self, segments: &[String], is_glob: bool) {
+        let Some(first) = segments.first() else {
+            return;
+        };
+        if !self.aliases.contains(first) {
+            return;
+        }
+        let rest: Vec<&str> = segments[1..].iter().map(String::as_str).collect();
+        if is_glob {
+            self.violations.push(format!(
+                "{}: `elfin-sandbox` 禁止对 `elfin_tools` 使用通配导入 `{}::*`（仅允许显式导入 Shell 端口 trait/辅助）",
+                self.file_label,
+                segments.join("::")
+            ));
+            return;
+        }
+        if !is_allowed_sandbox_tools_path(&rest) {
+            self.violations.push(format!(
+                "{}: `elfin-sandbox` 禁止引用具体 `elfin_tools` 符号 `{}`（仅允许 Shell 端口窄缝；MCP/Remote/Tools 配置编排请放在 Tier-3 `elfin-host`）",
+                self.file_label,
+                segments.join("::")
+            ));
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, mac: &syn::Macro) {
+        fn scan_stream(
+            input: syn::parse::ParseStream<'_>,
+            visitor: &mut SandboxToolsSeamVisitor<'_>,
+        ) -> syn::Result<()> {
+            while !input.is_empty() {
+                if input.peek(syn::token::Brace) {
+                    let content;
+                    syn::braced!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::token::Bracket) {
+                    let content;
+                    syn::bracketed!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::Token![::]) || input.peek(syn::Ident) {
+                    if input.peek(syn::Token![::]) {
+                        let _: syn::Token![::] = input.parse()?;
+                    }
+                    let mut segs = Vec::new();
+                    let mut is_glob = false;
+                    if let Some(first) = parse_path_segment_ident(input) {
+                        segs.push(first);
+                        while input.peek(syn::Token![::]) {
+                            let _: syn::Token![::] = input.parse()?;
+                            if input.peek(syn::Token![*]) {
+                                let _: syn::Token![*] = input.parse()?;
+                                is_glob = true;
+                                break;
+                            }
+                            if let Some(next) = parse_path_segment_ident(input) {
+                                segs.push(next);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !segs.is_empty() {
+                        visitor.check_segments(&segs, is_glob);
+                    }
+                } else {
+                    input.step(|cursor| match cursor.token_tree() {
+                        Some((_, next)) => Ok(((), next)),
+                        None => Err(cursor.error("unexpected eof")),
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
+        let _ = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream<'_>| scan_stream(input, self),
+            mac.tokens.clone(),
+        );
+    }
+}
+
+impl<'ast> Visit<'ast> for SandboxToolsSeamVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        let mut paths = Vec::new();
+        let mut prefix = Vec::new();
+        flatten_use_tree_with_glob(&mut prefix, &node.tree, &mut paths);
+        for (segs, is_glob) in paths {
+            self.check_segments(&segs, is_glob);
+        }
+        visit::visit_item_use(self, node);
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        let segs: Vec<String> = node.segments.iter().map(|s| ident_name(&s.ident)).collect();
+        self.check_segments(&segs, false);
+        visit::visit_path(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.scan_macro_tokens(node);
+        visit::visit_macro(self, node);
+    }
+}
+
+pub(crate) fn check_sandbox_tools_seam_source(source: &str, file_label: &str) -> Vec<String> {
+    let ast = match syn::parse_file(source) {
+        Ok(f) => f,
+        Err(err) => return vec![format!("{file_label}: syn AST 解析失败: {err}")],
+    };
+    let mut alias_collector = ExternalCrateAliasCollector {
+        crate_ident: "elfin_tools",
+        aliases: BTreeSet::from(["elfin_tools".to_string()]),
+    };
+    alias_collector.visit_file(&ast);
+
+    let mut visitor = SandboxToolsSeamVisitor {
+        file_label,
+        aliases: alias_collector.aliases,
+        violations: Vec::new(),
+    };
+    visitor.visit_file(&ast);
+    visitor.violations
+}
+
+pub(crate) fn check_sandbox_tools_seam_boundary(repo_root: &Path) -> Vec<String> {
+    let src_root = repo_root.join("crates").join("sandbox").join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    if files.is_empty() {
+        return vec![format!(
+            "未在 {} 下发现 sandbox 源文件（fail closed）",
+            src_root.display()
+        )];
+    }
+    let mut violations = Vec::new();
+    for file in files {
+        let label = rel_posix(&file, repo_root);
+        let source = match std::fs::read_to_string(&file) {
+            Ok(s) => s,
+            Err(err) => {
+                violations.push(format!("{label}: 读取失败: {err}"));
+                continue;
+            }
+        };
+        violations.extend(check_sandbox_tools_seam_source(&source, &label));
+    }
+    violations
+}
+
 pub(crate) fn collect_declared_submodules(lib_source: &str) -> Result<Vec<String>, String> {
     let ast = syn::parse_file(lib_source).map_err(|e| e.to_string())?;
     let mut mods = Vec::new();

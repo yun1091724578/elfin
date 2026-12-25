@@ -8,14 +8,12 @@ use crate::inplace::{InPlaceSandboxConfig, InPlaceWorkspaceSandbox};
 use crate::proxy::{EgressProxyPolicy, HostEgressProxy, ProxyStatsSnapshot};
 use crate::worker;
 use corin::core::Fiber;
+use corin_process::sandbox::{ProcessLauncher, SandboxPolicy};
 use corin_sandbox::OfflineSandbox;
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
-use elfin_tools::{
-    McpToolsService, ProcessLauncher, RemoteToolsConfig, ShellExecutionBoundary, ToolsPluginConfig,
-    WORKER_BINARY_NAME,
-};
+use elfin_tools::ShellExecutionBoundary;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 const MAX_PROCESSES: u32 = 32;
@@ -27,6 +25,28 @@ enum BoundaryBackend {
     Offline {
         sandbox: Arc<OfflineSandbox>,
         digest: String,
+    },
+    Unconfined,
+}
+
+/// Pure OS sandbox posture descriptor exported to Tier-3 host composition (`elfin-host`) so
+/// `elfin-sandbox` stays strictly decoupled from `elfin-tools` concrete MCP and remote-worker
+/// configuration types.
+pub enum ToolBoundaryProfile<'a> {
+    Offline {
+        bin_dir: &'a Path,
+        workspace_dir: &'a Path,
+        worker_sha256: &'a str,
+        policy: SandboxPolicy,
+        launcher: Arc<dyn ProcessLauncher>,
+        max_processes: Option<u32>,
+        max_job_bytes: Option<usize>,
+    },
+    InPlace {
+        workspace_root: &'a Path,
+        config: &'a InPlaceSandboxConfig,
+        policy: SandboxPolicy,
+        launcher: Arc<dyn ProcessLauncher>,
     },
     Unconfined,
 }
@@ -111,7 +131,7 @@ impl ToolBoundary {
             Some(dir)
         };
         #[cfg(not(unix))]
-        let unix_sock_dir: Option<PathBuf> = None;
+        let unix_sock_dir: Option<std::path::PathBuf> = None;
 
         let proxy = match HostEgressProxy::start(proxy_policy, fiber, unix_sock_dir.as_deref())
             .await
@@ -196,7 +216,7 @@ impl ToolBoundary {
             Some(dir)
         };
         #[cfg(not(unix))]
-        let unix_sock_dir: Option<PathBuf> = None;
+        let unix_sock_dir: Option<std::path::PathBuf> = None;
 
         let proxy = match HostEgressProxy::start(proxy_policy, fiber, unix_sock_dir.as_deref())
             .await
@@ -376,138 +396,58 @@ impl ToolBoundary {
         }
     }
 
-    pub fn remote(&self, tools: ToolsPluginConfig) -> RemoteToolsConfig {
-        let mut config = RemoteToolsConfig {
-            tools,
-            ..Default::default()
-        };
+    /// Export the pure OS sandbox profile needed by Tier-3 composition (`elfin-host`) to wire
+    /// remote tool workers and MCP subprocesses without coupling `elfin-sandbox` to `elfin-tools`
+    /// configuration schemas.
+    pub fn profile(&self) -> ToolBoundaryProfile<'_> {
         match &self.backend {
-            BoundaryBackend::Offline { sandbox, digest } => {
-                let policy = sandbox.policy();
-                config.worker_path = Some(
-                    sandbox
-                        .bin()
-                        .join(WORKER_BINARY_NAME)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                config.worker_sha256 = Some(digest.clone());
-                config.eager_start = true;
-                config.active_process_limit = cfg!(windows).then_some(MAX_PROCESSES);
-                config.job_memory_limit_bytes = cfg!(windows).then_some(MAX_JOB_BYTES);
-                config.sandbox_deny_privilege_escalation = policy.deny_privilege_escalation;
-                config.sandbox_enforcement = Some("strict".into());
-                config.sandbox_deny_network = policy.deny_network;
-                config.sandbox_deny_ui_access = policy.deny_ui_access;
-                config.sandbox_writable_paths = policy
-                    .writable_paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-            }
-            BoundaryBackend::InPlace(sbx) => {
-                configure_inplace_remote(
-                    &mut config,
-                    sbx.config(),
-                    sbx.policy(),
-                    #[cfg(windows)]
-                    |worker_bin| {
-                        let _ = sbx.allow_worker(worker_bin);
-                    },
-                    #[cfg(not(windows))]
-                    |parent| {
-                        let _ = sbx.ensure_extra_read_dir(parent);
-                    },
-                );
-            }
-            BoundaryBackend::DeferredInPlace(sbx) => {
-                configure_inplace_remote(
-                    &mut config,
-                    sbx.config(),
-                    sbx.policy(),
-                    #[cfg(windows)]
-                    |worker_bin| {
-                        let _ = sbx.allow_worker(worker_bin);
-                    },
-                    #[cfg(not(windows))]
-                    |parent| {
-                        let _ = sbx.ensure_extra_read_dir(parent);
-                    },
-                );
-            }
-            BoundaryBackend::Unconfined => {}
+            BoundaryBackend::Offline { sandbox, digest } => ToolBoundaryProfile::Offline {
+                bin_dir: sandbox.bin(),
+                workspace_dir: sandbox.workspace(),
+                worker_sha256: digest.as_str(),
+                policy: sandbox.policy(),
+                launcher: Arc::clone(sandbox) as Arc<dyn ProcessLauncher>,
+                max_processes: cfg!(windows).then_some(MAX_PROCESSES),
+                max_job_bytes: cfg!(windows).then_some(MAX_JOB_BYTES),
+            },
+            BoundaryBackend::InPlace(sbx) => ToolBoundaryProfile::InPlace {
+                workspace_root: sbx.workspace_root(),
+                config: sbx.config(),
+                policy: sbx.policy(),
+                launcher: Arc::clone(sbx) as Arc<dyn ProcessLauncher>,
+            },
+            BoundaryBackend::DeferredInPlace(sbx) => ToolBoundaryProfile::InPlace {
+                workspace_root: sbx.workspace_root(),
+                config: sbx.config(),
+                policy: sbx.policy(),
+                launcher: Arc::clone(sbx) as Arc<dyn ProcessLauncher>,
+            },
+            BoundaryBackend::Unconfined => ToolBoundaryProfile::Unconfined,
         }
-        config
     }
 
-    pub fn mcp(
-        &self,
-        mut servers: Vec<elfin_tools::McpServerConfig>,
-    ) -> Result<Arc<McpToolsService>, String> {
-        let service = match &self.backend {
-            BoundaryBackend::Offline { sandbox, .. } => {
-                for server in &mut servers {
-                    let path = Path::new(&server.command);
-                    if server.inherit_all_env
-                        || !server.env.is_empty()
-                        || server.cwd.is_some()
-                        || path.file_name() != Some(path.as_os_str())
-                        || (cfg!(windows)
-                            && !path
-                                .extension()
-                                .is_some_and(|v| v.eq_ignore_ascii_case("exe")))
-                    {
-                        return Err("offline MCP requires an installed executable name without cwd or environment overrides".into());
-                    }
-                    server.command = sandbox.bin().join(path).to_string_lossy().into_owned();
-                    server.cwd = Some(sandbox.workspace().to_string_lossy().into_owned());
-                    server.env_allowlist.clear();
-                    if !cfg!(windows) {
-                        if server.active_process_limit.is_some()
-                            || server.job_memory_limit_bytes.is_some()
-                        {
-                            return Err("MCP job limits require Windows".into());
-                        }
-                        continue;
-                    }
-                    server.active_process_limit = Some(
-                        server
-                            .active_process_limit
-                            .unwrap_or(MAX_PROCESSES)
-                            .min(MAX_PROCESSES),
-                    );
-                    server.job_memory_limit_bytes = Some(
-                        server
-                            .job_memory_limit_bytes
-                            .unwrap_or(MAX_JOB_BYTES)
-                            .min(MAX_JOB_BYTES),
-                    );
+    /// Authorize a resolved host worker executable (or its parent directory on Unix) for read/exec
+    /// inside an active in-place OS sandbox (no-op for offline or unconfined boundaries).
+    pub fn allow_worker_binary(&self, worker_bin: &Path) {
+        match &self.backend {
+            BoundaryBackend::InPlace(sbx) => {
+                #[cfg(windows)]
+                let _ = sbx.allow_worker(worker_bin);
+                #[cfg(not(windows))]
+                if let Some(parent) = worker_bin.parent() {
+                    let _ = sbx.ensure_extra_read_dir(parent);
                 }
-                McpToolsService::with_launcher(
-                    servers,
-                    Arc::clone(sandbox) as Arc<dyn ProcessLauncher>,
-                    sandbox.policy(),
-                )
             }
-            BoundaryBackend::InPlace(sbx) => configure_inplace_mcp(
-                servers,
-                sbx.workspace_root(),
-                sbx.config(),
-                Arc::clone(sbx) as Arc<dyn ProcessLauncher>,
-                sbx.policy(),
-            ),
-            BoundaryBackend::DeferredInPlace(sbx) => configure_inplace_mcp(
-                servers,
-                sbx.workspace_root(),
-                sbx.config(),
-                Arc::clone(sbx) as Arc<dyn ProcessLauncher>,
-                sbx.policy(),
-            ),
-            BoundaryBackend::Unconfined => McpToolsService::new(servers),
-        };
-        service
-            .map(Arc::new)
-            .map_err(|e| format!("invalid mcp_servers config: {e}"))
+            BoundaryBackend::DeferredInPlace(sbx) => {
+                #[cfg(windows)]
+                let _ = sbx.allow_worker(worker_bin);
+                #[cfg(not(windows))]
+                if let Some(parent) = worker_bin.parent() {
+                    let _ = sbx.ensure_extra_read_dir(parent);
+                }
+            }
+            BoundaryBackend::Offline { .. } | BoundaryBackend::Unconfined => {}
+        }
     }
 }
 
@@ -515,116 +455,4 @@ impl Drop for ToolBoundary {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-fn configure_inplace_remote(
-    config: &mut RemoteToolsConfig,
-    sbx_cfg: &InPlaceSandboxConfig,
-    policy: corin_process::SandboxPolicy,
-    allow_worker_or_dir: impl FnOnce(&Path),
-) {
-    // Stage and handshake the isolated worker during mount, before the first run's budget.
-    config.eager_start = true;
-    config.active_process_limit = sbx_cfg.active_process_limit;
-    config.job_memory_limit_bytes = sbx_cfg.memory_limit_bytes;
-    config.sandbox_deny_privilege_escalation = policy.deny_privilege_escalation;
-    config.sandbox_enforcement = Some("strict".into());
-    config.sandbox_deny_network = policy.deny_network;
-    config.sandbox_deny_ui_access = policy.deny_ui_access;
-    config.sandbox_writable_paths = policy
-        .writable_paths
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    if !sbx_cfg.proxy_env_vars.is_empty() {
-        for (k, _) in &sbx_cfg.proxy_env_vars {
-            if !config
-                .tools
-                .shell_env_allowlist
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(k))
-            {
-                config.tools.shell_env_allowlist.push(k.clone());
-            }
-        }
-        if !config
-            .tools
-            .shell_env_allowlist
-            .iter()
-            .any(|existing| existing == "ELFIN_BROKER_*")
-        {
-            config
-                .tools
-                .shell_env_allowlist
-                .push("ELFIN_BROKER_*".to_string());
-        }
-    }
-    if let Some(worker_bin) = resolve_inplace_worker_candidate() {
-        #[cfg(windows)]
-        allow_worker_or_dir(&worker_bin);
-        #[cfg(not(windows))]
-        if let Some(parent) = worker_bin.parent() {
-            allow_worker_or_dir(parent);
-        }
-        config.worker_path = Some(worker_bin.to_string_lossy().into_owned());
-    }
-}
-
-fn configure_inplace_mcp(
-    mut servers: Vec<elfin_tools::McpServerConfig>,
-    workspace_root: &Path,
-    sbx_cfg: &InPlaceSandboxConfig,
-    launcher: Arc<dyn ProcessLauncher>,
-    policy: corin_process::SandboxPolicy,
-) -> Result<McpToolsService, elfin_tools::ToolsError> {
-    if servers.is_empty() {
-        McpToolsService::new(servers)
-    } else {
-        for server in &mut servers {
-            if server.cwd.is_none() {
-                server.cwd = Some(workspace_root.to_string_lossy().into_owned());
-            }
-            if let Some(sbx_procs) = sbx_cfg.active_process_limit {
-                server.active_process_limit = Some(
-                    server
-                        .active_process_limit
-                        .map_or(sbx_procs, |v| v.min(sbx_procs)),
-                );
-            }
-            if let Some(sbx_mem) = sbx_cfg.memory_limit_bytes {
-                server.job_memory_limit_bytes = Some(
-                    server
-                        .job_memory_limit_bytes
-                        .map_or(sbx_mem, |v| v.min(sbx_mem)),
-                );
-            }
-        }
-        McpToolsService::with_launcher(servers, launcher, policy)
-    }
-}
-
-fn resolve_inplace_worker_candidate() -> Option<PathBuf> {
-    for env_key in ["ELFIN_TOOLS_WORKER_BIN", "CORIN_TOOLS_WORKER_BIN"] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            let p = PathBuf::from(val);
-            if p.is_file() {
-                return Some(p.canonicalize().unwrap_or(p));
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let direct = dir.join(WORKER_BINARY_NAME);
-            if direct.is_file() {
-                return Some(direct.canonicalize().unwrap_or(direct));
-            }
-            if let Some(parent) = dir.parent() {
-                let up = parent.join(WORKER_BINARY_NAME);
-                if up.is_file() {
-                    return Some(up.canonicalize().unwrap_or(up));
-                }
-            }
-        }
-    }
-    None
 }

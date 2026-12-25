@@ -9,6 +9,7 @@ pub mod engine_stream;
 pub mod jsonl_writer;
 pub mod lifecycle;
 pub mod rbac;
+pub mod sandbox_wiring;
 pub mod stack;
 
 pub use jsonl_writer::JsonlBatchWriter;
@@ -16,6 +17,7 @@ pub use lifecycle::{
     close_app_on_error, close_on_error, format_proxy_summary, resolve_proxy_policy, HostStackError,
 };
 pub use rbac::{build_default_method_allow_list, install_default_rbac};
+pub use sandbox_wiring::{build_mcp_service, configure_remote_tools};
 pub use stack::{
     mount_host_stack, HostSandboxSpec, HostStackConfig, HostStackHandle, HostStackReport,
 };

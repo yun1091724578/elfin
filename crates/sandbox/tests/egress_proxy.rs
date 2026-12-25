@@ -756,25 +756,20 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
         .await
         .expect("advisory LoopbackProxy must open cleanly");
 
-    // Verify `ToolBoundary::remote` forwards proxy + `ELFIN_BROKER_*` vars into shell_env_allowlist.
-    let remote_cfg = boundary.remote(elfin_tools::ToolsPluginConfig::default());
+    // Verify `ToolBoundary::profile` exposes proxy env vars (`HTTP_PROXY`) for Tier-3 host wiring.
+    let elfin_sandbox::ToolBoundaryProfile::InPlace {
+        config: prof_cfg, ..
+    } = boundary.profile()
+    else {
+        panic!("expected InPlace ToolBoundaryProfile");
+    };
     assert!(
-        remote_cfg
-            .tools
-            .shell_env_allowlist
+        prof_cfg
+            .proxy_env_vars
             .iter()
-            .any(|v| v == "HTTP_PROXY"),
+            .any(|(k, _)| k == "HTTP_PROXY"),
         "{:?}",
-        remote_cfg.tools.shell_env_allowlist
-    );
-    assert!(
-        remote_cfg
-            .tools
-            .shell_env_allowlist
-            .iter()
-            .any(|v| v == "ELFIN_BROKER_*"),
-        "{:?}",
-        remote_cfg.tools.shell_env_allowlist
+        prof_cfg.proxy_env_vars
     );
 
     let report = boundary.status_report();
