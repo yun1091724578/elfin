@@ -239,7 +239,7 @@ pub(crate) async fn invoke_tools_service(
     match stream_fut.await {
         Ok(Some(out)) => Ok(out),
         Ok(None) if tool_cancel.is_cancelled() => Err(Box::new((
-            make_error_result(
+            unknown_result(
                 call,
                 format!(
                     "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` stream cancelled; side effects may have partially occurred — verify current state before retrying",
@@ -290,7 +290,7 @@ fn map_tools_rpc_error(
                 call.name
             );
             return Err(Box::new((
-                make_error_result(call, msg, clock),
+                unknown_result(call, msg, clock),
                 true,
                 is_cancel,
             )));
@@ -310,7 +310,7 @@ fn map_tools_rpc_error(
             "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` cancelled ({err}); side effects may have partially occurred — verify current state before retrying",
             call.name
         );
-        return Err(Box::new((make_error_result(call, msg, clock), true, true)));
+        return Err(Box::new((unknown_result(call, msg, clock), true, true)));
     }
     Ok(ToolExecutionOutput::err_text(format!(
         "tool `{}` failed: {err}",
@@ -340,7 +340,11 @@ pub(crate) fn make_outcome_unknown_result(
     let msg = format!(
         "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool aborted after {ms}ms ({reason}); side effects may have partially occurred — verify current state before retrying"
     );
-    make_error_result(call, msg, clock)
+    unknown_result(call, msg, clock)
+}
+
+fn unknown_result(call: &PendingCall, message: String, clock: &dyn Clock) -> ToolResultMessage {
+    make_error_result(call, message, clock).with_error_kind(elfin_ir::ToolErrorKind::OutcomeUnknown)
 }
 
 fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> ToolResultMessage {
@@ -507,7 +511,9 @@ mod tests {
             } else {
                 let unknown = result.is_err_and(|err| {
                     let (msg, dispatched, cancelled) = *err;
-                    dispatched && !cancelled && msg.is_error && matches!(msg.content.first(),
+                    dispatched && !cancelled && msg.is_error
+                        && msg.error_kind == Some(elfin_ir::ToolErrorKind::OutcomeUnknown)
+                        && matches!(msg.content.first(),
                         Some(UserContent::Text {text}) if text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX))
                 });
                 if !unknown {

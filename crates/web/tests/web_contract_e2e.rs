@@ -672,3 +672,147 @@ async fn allow_fake_ip_dns_permits_only_dns_resolved_fake_ip_and_blocks_literals
         );
     }
 }
+
+#[tokio::test]
+async fn retry_after_zero_retries_once_and_large_delays_fall_through_even_with_credentials() {
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    let (addr, task) = spawn_http_mock(move |path, raw| {
+        let route = path.split('?').next().unwrap().to_owned();
+        let mut log = seen.lock().unwrap();
+        let first = !log.contains(&route);
+        log.push(route.clone());
+        if route == "/keyed" {
+            assert!(raw.to_ascii_lowercase().contains("x-api-key: fixture"))
+        }
+        let throttled = |secs: &str| {
+            (
+                429,
+                "application/json",
+                vec![("Retry-After", secs.to_owned())],
+                vec![],
+            )
+        };
+        match route.as_str() {
+            "/keyed" | "/anonymous" | "/slow" => throttled("612"),
+            "/immediate" | "/fetch" if first => throttled("0"),
+            "/fetch" => (200, "text/plain", vec![], b"ok".to_vec()),
+            _ => (
+                200,
+                "application/json",
+                vec![],
+                br#"{"items":[{"url":"https://example.org/article","title":"test"}]}"#.to_vec(),
+            ),
+        }
+    })
+    .await;
+    let origin = format!("http://{addr}");
+    let mut providers = BTreeMap::new();
+    let mut grants = vec![];
+    for name in ["anonymous", "keyed", "immediate"] {
+        let endpoint = format!("{origin}/{name}");
+        let keyed = name == "keyed";
+        grants.push(CustomEndpointGrant {
+            url: endpoint.clone(),
+            credential_env_names: if keyed {
+                vec!["SEARCH_FIXTURE".into()]
+            } else {
+                vec![]
+            },
+        });
+        providers.insert(
+            name.into(),
+            SearchProviderConfig::CustomHttp(Box::new(CustomHttpProviderConfig {
+                endpoint,
+                method: CustomHttpMethod::Get,
+                auth: if keyed {
+                    CustomHttpAuthConfig {
+                        location: CustomAuthLocation::Header,
+                        name: Some("x-api-key".into()),
+                        key_env: Some("SEARCH_FIXTURE".into()),
+                        prefix: String::new(),
+                    }
+                } else {
+                    Default::default()
+                },
+                headers: BTreeMap::new(),
+                request: CustomHttpRequestConfig {
+                    query_params: BTreeMap::from([("q".into(), json!({"$input":"query"}))]),
+                    json: None,
+                },
+                response: CustomHttpResponseMapping {
+                    results_pointer: "/items".into(),
+                    url_pointer: "/url".into(),
+                    title_pointer: Some("/title".into()),
+                    snippet_pointer: None,
+                },
+            })),
+        );
+    }
+    let cfg = WebPluginConfig {
+        search: WebSearchConfig {
+            mode: WebSearchMode::Auto,
+            fallback_chain: Some(vec!["anonymous".into(), "keyed".into(), "immediate".into()]),
+            providers,
+            private_origins: vec![origin.clone()],
+            http_origins: vec![origin.clone()],
+            custom_endpoints: grants,
+            ..Default::default()
+        },
+        fetch: WebFetchConfig {
+            mode: WebFetchMode::On,
+            private_origins: vec![origin.clone()],
+            http_origins: vec![origin.clone()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = App::new();
+    let env = Arc::new(MapEnv(BTreeMap::from([(
+        "SEARCH_FIXTURE".into(),
+        "fixture".into(),
+    )])));
+    app.plugin(
+        Arc::new(WebPlugin::new().with_env_lookup(env)),
+        serde_json::to_value(cfg).unwrap(),
+    )
+    .await
+    .unwrap();
+    let client = WebContractClient::new(&app.root);
+    let result = client
+        .search(WebSearchRequest {
+            query: "test".into(),
+            allowed_domains: None,
+            blocked_domains: None,
+            num_results: None,
+            session_id: None,
+            run_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.provider, "immediate");
+    let req = |path: &str| WebFetchRequest {
+        url: format!("{origin}/{path}"),
+        prompt: "read".into(),
+        max_tokens: 0,
+        session_id: None,
+        run_id: None,
+    };
+    client.fetch(req("fetch")).await.unwrap();
+    let err = client.fetch(req("slow")).await.unwrap_err();
+    assert!(err.to_string().contains("612s"), "{err}");
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [
+            "/anonymous",
+            "/keyed",
+            "/immediate",
+            "/immediate",
+            "/fetch",
+            "/fetch",
+            "/slow"
+        ]
+    );
+    app.close().await;
+    task.abort();
+}

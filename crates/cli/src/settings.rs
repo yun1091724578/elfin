@@ -1,5 +1,5 @@
 use crate::config::{resolve_ca_cert_path, validate_api_name, CliArgs, ProviderPreset};
-use crate::provider_config::build_provider_config_value;
+use crate::provider_config::{provider_config_for_credential, resolve_credential, Credential};
 use elfin_fs::{atomic_write_bytes, sidecar_lock_path, AtomicWriteOptions, FileLockGuard};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
@@ -87,7 +87,246 @@ pub struct CliSettings {
     pub skills: Option<elfin_skills::SkillsPluginConfig>,
 }
 
+/// Each mutation is replayed against the latest settings while holding the sidecar lock.
+#[derive(Clone)]
+pub enum SettingsPatch {
+    SetPermissionMode(elfin_ir::PermissionMode),
+    SaveProjectAccess {
+        workspace: String,
+        entry: ProjectAccessSettings,
+    },
+    SetReasoning {
+        expected_active_profile: Option<String>,
+        reasoning: Option<elfin_ir::ReasoningSetting>,
+    },
+    SetModel {
+        expected_active_profile: Option<String>,
+        model: String,
+    },
+    SetApi {
+        expected_active_profile: Option<String>,
+        api: String,
+    },
+    SetBaseUrl {
+        expected_active_profile: Option<String>,
+        base_url: String,
+        clear_credentials: bool,
+    },
+    SetCredential {
+        expected_active_profile: Option<String>,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+    },
+    ClearCredential {
+        expected_active_profile: Option<String>,
+    },
+    SwitchProvider {
+        preset: ProviderPreset,
+    },
+    ActivateProfile {
+        name: String,
+    },
+    UpsertProfile {
+        name: String,
+        profile: ModelProfile,
+        activate: bool,
+        allow_overwrite: bool,
+    },
+    DeleteProfile {
+        name: String,
+    },
+    ConfigureSetup {
+        preset: ProviderPreset,
+        provider_changed: bool,
+        api: String,
+        base_url: String,
+        clear_credentials: bool,
+        new_api_key: Option<String>,
+        model: String,
+    },
+}
+
 impl CliSettings {
+    pub fn apply_patch(&mut self, patch: &SettingsPatch) -> Result<(), String> {
+        use SettingsPatch::*;
+        if !matches!(patch, SetPermissionMode(_) | SaveProjectAccess { .. }) {
+            self.fill_from_active_profile();
+        }
+        match patch {
+            SetPermissionMode(mode) => {
+                self.permission_mode = Some(*mode);
+                return Ok(());
+            }
+            SaveProjectAccess { workspace, entry } => {
+                self.set_project_access(workspace, entry.clone());
+                return Ok(());
+            }
+            ActivateProfile { name } => return self.apply_profile(name),
+            UpsertProfile {
+                name,
+                profile,
+                activate,
+                allow_overwrite,
+            } => {
+                if !allow_overwrite
+                    && (self.profiles.contains_key(name)
+                        || self.untracked_archive_name().as_ref() == Some(name))
+                {
+                    return Err(format!(
+                        "profile `{name}` already exists; confirm overwrite first"
+                    ));
+                }
+                self.upsert_profile(name.clone(), profile.clone(), *activate);
+                return Ok(());
+            }
+            DeleteProfile { name } => {
+                return self
+                    .delete_profile(name)
+                    .then_some(())
+                    .ok_or_else(|| format!("profile `{name}` not found"))
+            }
+            SwitchProvider { preset } => {
+                if self.preset() != *preset {
+                    self.preserve_current_profile_if_untracked();
+                    self.active_profile = None;
+                    switch_settings_provider(self, *preset);
+                }
+                return Ok(());
+            }
+            ConfigureSetup {
+                preset,
+                provider_changed,
+                api,
+                base_url,
+                clear_credentials,
+                new_api_key,
+                model,
+            } => {
+                let origin_changed = base_url_origin_changed(self.effective_base_url(), base_url);
+                if *provider_changed || self.preset() != *preset {
+                    self.preserve_current_profile_if_untracked();
+                    self.active_profile = None;
+                    self.clear_credentials();
+                }
+                self.provider = Some(preset.name().into());
+                self.api = Some(api.clone());
+                self.base_url = Some(base_url.clone());
+                self.model = Some(model.clone());
+                if *clear_credentials || origin_changed || new_api_key.is_some() {
+                    self.clear_credentials();
+                }
+                if let Some(key) = new_api_key {
+                    self.api_key = Some(key.clone());
+                }
+            }
+            SetReasoning {
+                expected_active_profile,
+                reasoning,
+            } => {
+                self.check_profile(expected_active_profile)?;
+                self.reasoning = *reasoning;
+            }
+            SetModel {
+                expected_active_profile,
+                model,
+            } => {
+                self.check_profile(expected_active_profile)?;
+                self.model = Some(model.clone());
+            }
+            SetApi {
+                expected_active_profile,
+                api,
+            } => {
+                self.check_profile(expected_active_profile)?;
+                self.api = Some(api.clone());
+            }
+            SetBaseUrl {
+                expected_active_profile,
+                base_url,
+                clear_credentials,
+            } => {
+                self.check_profile(expected_active_profile)?;
+                if *clear_credentials
+                    || base_url_origin_changed(self.effective_base_url(), base_url)
+                {
+                    self.clear_credentials();
+                }
+                self.base_url = Some(base_url.clone());
+            }
+            SetCredential {
+                expected_active_profile,
+                api_key,
+                api_key_env,
+            } => {
+                self.check_profile(expected_active_profile)?;
+                self.api_key = api_key.clone();
+                self.api_key_env = api_key_env.clone();
+            }
+            ClearCredential {
+                expected_active_profile,
+            } => {
+                self.check_profile(expected_active_profile)?;
+                self.clear_credentials();
+            }
+        }
+        self.sync_active_profile();
+        Ok(())
+    }
+
+    pub(crate) fn preset(&self) -> ProviderPreset {
+        self.provider
+            .as_deref()
+            .and_then(|p| ProviderPreset::parse(p).ok())
+            .unwrap_or(ProviderPreset::DeepSeek)
+    }
+
+    pub(crate) fn effective_base_url(&self) -> &str {
+        self.base_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.preset().default_base_url())
+    }
+
+    pub(crate) fn base_url_patch(&self, base_url: String) -> SettingsPatch {
+        SettingsPatch::SetBaseUrl {
+            expected_active_profile: self.active_profile.clone(),
+            clear_credentials: base_url_origin_changed(self.effective_base_url(), &base_url),
+            base_url,
+        }
+    }
+
+    fn clear_credentials(&mut self) {
+        self.api_key = None;
+        self.api_key_env = None;
+    }
+
+    fn check_profile(&self, expected: &Option<String>) -> Result<(), String> {
+        if self.active_profile != *expected {
+            return Err(
+                "active profile changed; reselect a profile before editing settings".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fill_from_active_profile(&mut self) {
+        if let Some(p) = self
+            .active_profile
+            .as_ref()
+            .and_then(|name| self.profiles.get(name))
+        {
+            self.provider = self.provider.take().or_else(|| p.provider.clone());
+            self.api = self.api.take().or_else(|| p.api.clone());
+            self.base_url = self.base_url.take().or_else(|| p.base_url.clone());
+            if self.api_key.is_none() && self.api_key_env.is_none() {
+                self.api_key = p.api_key.clone();
+                self.api_key_env = p.api_key_env.clone();
+            }
+            self.model = self.model.take().or_else(|| p.model.clone());
+            self.reasoning = self.reasoning.or(p.reasoning);
+        }
+    }
+
     /// Snapshot the active top-level provider/model fields as a [`ModelProfile`].
     pub fn current_as_profile(&self) -> ModelProfile {
         ModelProfile {
@@ -110,27 +349,49 @@ impl CliSettings {
             || self.model.is_some()
     }
 
-    /// Preserve current top-level provider settings into `profiles` if they are not yet saved
-    /// under any profile, preventing accidental credential/relay loss when switching profiles.
+    pub fn untracked_archive_name(&self) -> Option<String> {
+        if self.active_profile.is_some() || !self.has_flat_provider_config() {
+            return None;
+        }
+        let snapshot = self.current_as_profile();
+        if self.profiles.values().any(|p| p == &snapshot) {
+            return None;
+        }
+        let base = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let mut name = base.to_string();
+        let mut index = 2;
+        while self.profiles.contains_key(&name) {
+            name = format!("{base}-{index}");
+            index += 1;
+        }
+        Some(name)
+    }
+
+    pub fn suggest_new_profile_name(&self, provider: &str, model: &str) -> String {
+        let archive = self.untracked_archive_name();
+        let taken =
+            |name: &str| self.profiles.contains_key(name) || archive.as_deref() == Some(name);
+        if !taken(provider) {
+            return provider.to_owned();
+        }
+        let base = format!("{provider}-{model}");
+        let mut name = base.clone();
+        let mut index = 2;
+        while taken(&name) {
+            name = format!("{base}-{index}");
+            index += 1;
+        }
+        name
+    }
+
     pub fn preserve_current_profile_if_untracked(&mut self) {
-        if !self.has_flat_provider_config() {
-            return;
-        }
-        if let Some(active) = self.active_profile.clone() {
-            self.profiles.insert(active, self.current_as_profile());
-            return;
-        }
-        if self.profiles.is_empty() {
-            let base_name = self
-                .provider
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default")
-                .to_string();
-            let snap = self.current_as_profile();
-            self.profiles.insert(base_name.clone(), snap);
-            self.active_profile = Some(base_name);
+        if let Some(name) = self.untracked_archive_name() {
+            self.profiles.insert(name, self.current_as_profile());
         }
     }
 
@@ -146,10 +407,10 @@ impl CliSettings {
     /// Save or overwrite a named [`ModelProfile`], preserving any untracked current config first.
     pub fn upsert_profile(&mut self, name: String, profile: ModelProfile, activate: bool) {
         self.preserve_current_profile_if_untracked();
-        self.profiles.insert(name.clone(), profile);
         if activate {
-            let _ = self.apply_profile(&name);
+            self.load_profile_fields(name.clone(), profile.clone());
         }
+        self.profiles.insert(name, profile);
     }
 
     /// Activate an existing named profile, syncing top-level fields so flat consumers stay aligned.
@@ -160,6 +421,11 @@ impl CliSettings {
         if self.active_profile.as_deref() != Some(name) {
             self.preserve_current_profile_if_untracked();
         }
+        self.load_profile_fields(name.to_owned(), profile);
+        Ok(())
+    }
+
+    fn load_profile_fields(&mut self, name: String, profile: ModelProfile) {
         self.provider = profile.provider;
         self.api = profile.api;
         self.base_url = profile.base_url;
@@ -167,8 +433,7 @@ impl CliSettings {
         self.api_key_env = profile.api_key_env;
         self.model = profile.model;
         self.reasoning = profile.reasoning;
-        self.active_profile = Some(name.to_string());
-        Ok(())
+        self.active_profile = Some(name);
     }
 
     /// Remove a saved profile by name, clearing `active_profile` if it pointed to it.
@@ -300,14 +565,30 @@ pub fn load_settings_sync(path: &Path) -> Result<CliSettings, String> {
     }
 }
 
-pub fn save_settings_sync(path: &Path, settings: &CliSettings) -> Result<(), String> {
-    let mut json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("failed to serialize settings: {e}"))?;
-    json.push('\n');
-
+pub fn update_settings_sync<F>(path: &Path, mutate: F) -> Result<CliSettings, String>
+where
+    F: FnOnce(&mut CliSettings) -> Result<(), String>,
+{
     let lock_path = sidecar_lock_path(path);
     let _lock = FileLockGuard::acquire_blocking(&lock_path, SETTINGS_LOCK_TIMEOUT, || false)
         .map_err(|e| format!("failed to lock settings `{}`: {e}", path.display()))?;
+    let mut disk = load_settings_sync(path)?;
+    mutate(&mut disk)?;
+    write_settings_locked(path, &disk)?;
+    Ok(disk)
+}
+
+pub fn save_settings_sync(path: &Path, settings: &CliSettings) -> Result<(), String> {
+    let lock_path = sidecar_lock_path(path);
+    let _lock = FileLockGuard::acquire_blocking(&lock_path, SETTINGS_LOCK_TIMEOUT, || false)
+        .map_err(|e| format!("failed to lock settings `{}`: {e}", path.display()))?;
+    write_settings_locked(path, settings)
+}
+
+fn write_settings_locked(path: &Path, settings: &CliSettings) -> Result<(), String> {
+    let mut json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("failed to serialize settings: {e}"))?;
+    json.push('\n');
     atomic_write_bytes(path, json.as_bytes(), AtomicWriteOptions::durable())
         .map_err(|e| format!("failed to replace settings `{}`: {e}", path.display()))
 }
@@ -327,6 +608,15 @@ pub fn redact_api_key(raw: &str) -> String {
     } else {
         "****".to_string()
     }
+}
+
+pub fn base_url_origin_changed(old_url: &str, new_url: &str) -> bool {
+    fn origin(url: &str) -> Option<String> {
+        let endpoint = elfin_provider::config::canonical_endpoint(url)?;
+        let (scheme, authority_path) = endpoint.split_once("://")?;
+        Some(format!("{scheme}://{}", authority_path.split('/').next()?))
+    }
+    !matches!((origin(old_url), origin(new_url)), (Some(old), Some(new)) if old == new)
 }
 
 pub fn settings_match_target_scope(
@@ -406,33 +696,12 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
     if !args.permission_mode_explicit {
         if let Some(saved_mode) = settings.permission_mode {
             args.permission_mode = saved_mode;
+            args.permission_mode_from_settings = true;
         }
     }
 
     let mut effective_settings = settings.clone();
-    if let Some(active) = settings.active_profile.as_deref() {
-        if let Some(prof) = settings.profiles.get(active) {
-            if effective_settings.provider.is_none() {
-                effective_settings.provider = prof.provider.clone();
-            }
-            if effective_settings.api.is_none() {
-                effective_settings.api = prof.api.clone();
-            }
-            if effective_settings.base_url.is_none() {
-                effective_settings.base_url = prof.base_url.clone();
-            }
-            if effective_settings.api_key.is_none() && effective_settings.api_key_env.is_none() {
-                effective_settings.api_key = prof.api_key.clone();
-                effective_settings.api_key_env = prof.api_key_env.clone();
-            }
-            if effective_settings.model.is_none() {
-                effective_settings.model = prof.model.clone();
-            }
-            if effective_settings.reasoning.is_none() {
-                effective_settings.reasoning = prof.reasoning;
-            }
-        }
-    }
+    effective_settings.fill_from_active_profile();
     let settings = &effective_settings;
 
     let explicit_provider = args.provider_explicit.then_some(args.provider);
@@ -514,6 +783,15 @@ pub fn build_live_provider_config(
     existing_aliases: &[String],
     ca_cert_path: Option<&str>,
 ) -> Result<ProviderPluginConfig, String> {
+    build_live_provider_config_with_options(settings, existing_aliases, ca_cert_path, false)
+}
+
+pub fn build_live_provider_config_with_options(
+    settings: &CliSettings,
+    existing_aliases: &[String],
+    ca_cert_path: Option<&str>,
+    defer_missing_env_key: bool,
+) -> Result<ProviderPluginConfig, String> {
     let preset = match settings
         .provider
         .as_deref()
@@ -547,29 +825,15 @@ pub fn build_live_provider_config(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| preset.default_model());
-    let api_key = settings
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            settings
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|var| format!("${{{var}}}"))
-        });
-
-    let mut val = build_provider_config_value(
-        preset,
-        api,
-        base_url,
-        api_key.as_deref(),
-        model,
-        existing_aliases,
-    );
+    let credential =
+        resolve_credential(settings.api_key.as_deref(), settings.api_key_env.as_deref())?;
+    if let Credential::ExplicitMissingEnv(var) = &credential {
+        if !defer_missing_env_key {
+            return Err(format!("Missing environment variable ${{{var}}}"));
+        }
+    }
+    let mut val =
+        provider_config_for_credential(preset, api, base_url, credential, model, existing_aliases);
     if let Some(ca_cert) = resolve_ca_cert_path(ca_cert_path) {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("ca_cert_path".to_string(), serde_json::json!(ca_cert));
@@ -580,355 +844,4 @@ pub fn build_live_provider_config(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redact_api_key_masks_secrets_and_preserves_env_placeholders() {
-        assert_eq!(redact_api_key(""), "(not set)");
-        assert_eq!(redact_api_key("   "), "(not set)");
-        assert_eq!(redact_api_key("${DEEPSEEK_API_KEY}"), "${DEEPSEEK_API_KEY}");
-        assert_eq!(redact_api_key("short"), "****");
-        assert_eq!(redact_api_key("sk-1234567890abcd"), "****abcd");
-        assert!(!redact_api_key("sk-1234567890abcd").contains("sk-12"));
-    }
-
-    #[test]
-    fn save_and_load_settings_round_trip_and_apply_precedence() {
-        let dir = std::env::temp_dir().join(format!("elfin_settings_test_{}", std::process::id()));
-        let path = dir.join("settings.json");
-        let saved = CliSettings {
-            provider: Some("openai".to_string()),
-            api: Some("openai-completions".to_string()),
-            base_url: Some("https://proxy.example.com/v1".to_string()),
-            api_key: Some("sk-test-secret-987654".to_string()),
-            api_key_env: None,
-            model: Some("gpt-4.1-mini".to_string()),
-            ..Default::default()
-        };
-        save_settings_sync(&path, &saved).expect("save settings");
-        let loaded = load_settings_sync(&path).expect("load settings");
-        assert_eq!(loaded, saved);
-
-        // Settings apply when CLI flags are omitted.
-        let mut args = CliArgs::default();
-        apply_settings_to_args(&mut args, &loaded).expect("apply settings");
-        assert_eq!(args.provider, ProviderPreset::OpenAi);
-        assert_eq!(args.api.as_deref(), Some("openai-completions"));
-        assert_eq!(
-            args.base_url.as_deref(),
-            Some("https://proxy.example.com/v1")
-        );
-        assert_eq!(args.api_key.as_deref(), Some("sk-test-secret-987654"));
-        assert_eq!(args.model, "gpt-4.1-mini");
-
-        // Explicit CLI flags win over settings.json.
-        let crate::config::CliParseOutcome::Run(mut cli_args) = CliArgs::parse_from([
-            "--provider".into(),
-            "deepseek".into(),
-            "--base-url".into(),
-            "https://cli.override/v1".into(),
-            "--model".into(),
-            "deepseek-flash".into(),
-        ])
-        .expect("parse args") else {
-            panic!("expected Run outcome");
-        };
-        apply_settings_to_args(&mut cli_args, &loaded).expect("apply settings");
-        assert_eq!(cli_args.provider, ProviderPreset::DeepSeek);
-        assert_eq!(
-            cli_args.base_url.as_deref(),
-            Some("https://cli.override/v1")
-        );
-        assert_eq!(cli_args.model, "deepseek-flash");
-        assert_eq!(cli_args.api_key, None);
-        assert_eq!(cli_args.api, None);
-
-        // Switching only `--provider deepseek` without `--base-url` must NOT leak OpenAI key/url/api.
-        let crate::config::CliParseOutcome::Run(mut switch_args) =
-            CliArgs::parse_from(["--provider".into(), "deepseek".into()]).expect("parse args")
-        else {
-            panic!("expected Run outcome");
-        };
-        apply_settings_to_args(&mut switch_args, &loaded).expect("apply settings");
-        assert_eq!(switch_args.provider, ProviderPreset::DeepSeek);
-        assert_eq!(switch_args.base_url, None);
-        assert_eq!(switch_args.api_key, None);
-        assert_eq!(switch_args.api, None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn settings_scope_prevents_provider_base_url_mismatch_and_sparse_key_leak() {
-        // #1: Saved non-default provider + CLI --base-url mismatch must not mutate args.provider.
-        let saved_openai = CliSettings {
-            provider: Some("openai".to_string()),
-            model: Some("gpt-4o".to_string()),
-            ..Default::default()
-        };
-        let crate::config::CliParseOutcome::Run(mut args) =
-            CliArgs::parse_from(["--base-url".into(), "https://other.example/v1".into()])
-                .expect("parse args")
-        else {
-            panic!("expected Run outcome");
-        };
-        apply_settings_to_args(&mut args, &saved_openai).expect("apply settings");
-        assert_eq!(args.provider, ProviderPreset::DeepSeek);
-        assert_eq!(args.model, ProviderPreset::DeepSeek.default_model());
-
-        // #13: Sparse settings (provider=None, base_url=None) must NOT leak key to custom --base-url or --provider.
-        let sparse = CliSettings {
-            api_key: Some("sk-sparse-secret".to_string()),
-            ..Default::default()
-        };
-        let crate::config::CliParseOutcome::Run(mut custom_url_args) =
-            CliArgs::parse_from(["--base-url".into(), "https://custom.example/v1".into()])
-                .expect("parse args")
-        else {
-            panic!("expected Run outcome");
-        };
-        apply_settings_to_args(&mut custom_url_args, &sparse).expect("apply settings");
-        assert_eq!(custom_url_args.api_key, None);
-
-        let crate::config::CliParseOutcome::Run(mut openai_args) =
-            CliArgs::parse_from(["--provider".into(), "openai".into()]).expect("parse args")
-        else {
-            panic!("expected Run outcome");
-        };
-        apply_settings_to_args(&mut openai_args, &sparse).expect("apply settings");
-        assert_eq!(openai_args.api_key, None);
-
-        // Matching default scope DOES receive sparse key.
-        let mut default_args = CliArgs::default();
-        apply_settings_to_args(&mut default_args, &sparse).expect("apply settings");
-        assert_eq!(default_args.api_key.as_deref(), Some("sk-sparse-secret"));
-    }
-
-    #[test]
-    fn explicit_api_key_beats_saved_api_key_env() {
-        // #7: Explicit --api-key overrides saved api_key_env and wins in build_provider_config.
-        let saved = CliSettings {
-            api_key_env: Some("MISSING_ENV_FOR_TEST".to_string()),
-            ..Default::default()
-        };
-        let crate::config::CliParseOutcome::Run(mut args) =
-            CliArgs::parse_from(["--api-key".into(), "sk-explicit-123".into()])
-                .expect("parse args")
-        else {
-            panic!("expected Run outcome");
-        };
-        apply_settings_to_args(&mut args, &saved).expect("apply settings");
-        assert_eq!(args.api_key.as_deref(), Some("sk-explicit-123"));
-        assert_eq!(args.api_key_env, None);
-        assert_eq!(crate::config::required_api_key_env(&args), None);
-        let cfg = crate::provider_config::build_provider_config(&args);
-        assert_eq!(
-            cfg["providers"]["deepseek"]["api_key"].as_str(),
-            Some("sk-explicit-123")
-        );
-    }
-
-    #[test]
-    fn switch_settings_provider_resets_stale_fields_on_change() {
-        // #10
-        let mut s = CliSettings {
-            provider: Some("openai".to_string()),
-            api: Some("openai-responses".to_string()),
-            base_url: Some("https://proxy.example/v1".to_string()),
-            api_key: Some("sk-openai-key".to_string()),
-            api_key_env: Some("OPENAI_API_KEY".to_string()),
-            model: Some("gpt-4o".to_string()),
-            ..Default::default()
-        };
-        assert!(!switch_settings_provider(&mut s, ProviderPreset::OpenAi));
-        assert_eq!(s.api_key.as_deref(), Some("sk-openai-key"));
-
-        assert!(switch_settings_provider(&mut s, ProviderPreset::Anthropic));
-        assert_eq!(s.provider.as_deref(), Some("anthropic"));
-        assert_eq!(
-            s.api.as_deref(),
-            Some(ProviderPreset::Anthropic.default_api())
-        );
-        assert_eq!(
-            s.base_url.as_deref(),
-            Some(ProviderPreset::Anthropic.default_base_url())
-        );
-        assert_eq!(
-            s.model.as_deref(),
-            Some(ProviderPreset::Anthropic.default_model())
-        );
-        assert_eq!(s.api_key, None);
-        assert_eq!(s.api_key_env, None);
-    }
-
-    #[test]
-    fn save_settings_sync_never_deletes_target_when_replace_fails() {
-        // #11
-        let dir =
-            std::env::temp_dir().join(format!("elfin_settings_atomic_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let blocker_dir = dir.join("settings.json");
-        std::fs::create_dir_all(&blocker_dir).expect("create dir blocker");
-
-        let err = save_settings_sync(&blocker_dir, &CliSettings::default())
-            .expect_err("replacing directory must fail");
-        assert!(err.contains("failed to replace settings"), "{err}");
-        assert!(
-            blocker_dir.is_dir(),
-            "target must not be deleted on failure"
-        );
-
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "temp files must be cleaned up");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn default_settings_path_fails_closed_without_absolute_home_or_override() {
-        assert_eq!(default_settings_path_from(None, None), None);
-        assert_eq!(
-            default_settings_path_from(Some("   "), Some(PathBuf::from(""))),
-            None
-        );
-        // Relative HOME/USERPROFILE must NEVER fall back to CWD `.elfin/settings.json`.
-        assert_eq!(
-            default_settings_path_from(None, Some(PathBuf::from("."))),
-            None
-        );
-        assert_eq!(
-            default_settings_path_from(None, Some(PathBuf::from("./home"))),
-            None
-        );
-
-        let abs_home = std::env::temp_dir();
-        assert_eq!(
-            default_settings_path_from(None, Some(abs_home.clone())),
-            Some(abs_home.join(".elfin").join("settings.json"))
-        );
-        assert_eq!(
-            default_settings_path_from(Some("/explicit/settings.json"), None),
-            Some(PathBuf::from("/explicit/settings.json"))
-        );
-    }
-
-    #[test]
-    fn n6_default_mcp_pins_path_and_workspace_boundary_validation() {
-        assert_eq!(default_mcp_pins_path_from(None, None), None);
-        assert_eq!(
-            default_mcp_pins_path_from(None, Some(PathBuf::from("./home"))),
-            None
-        );
-
-        let abs_home = std::env::temp_dir();
-        assert_eq!(
-            default_mcp_pins_path_from(None, Some(abs_home.clone())),
-            Some(abs_home.join(".elfin").join("mcp_pins.json"))
-        );
-        assert_eq!(
-            default_mcp_pins_path_from(Some(" /custom/pins.json "), None),
-            Some(PathBuf::from("/custom/pins.json"))
-        );
-
-        let root = std::env::temp_dir().join(format!("elfin_n6_boundary_{}", std::process::id()));
-        let ws = root.join("repo");
-        let outside = root.join("home_elfin");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-
-        assert!(validate_host_state_path_outside_workspace(
-            "pin_store_path",
-            &ws.join("mcp_pins.json"),
-            Some(&ws),
-        )
-        .is_err());
-        assert!(validate_host_state_path_outside_workspace(
-            "settings_path",
-            &ws.join(".elfin").join("settings.json"),
-            Some(&ws),
-        )
-        .is_err());
-        assert!(validate_host_state_path_outside_workspace(
-            "trust_path",
-            &outside.join("trust.json"),
-            Some(&ws),
-        )
-        .is_ok());
-        assert!(validate_host_state_path_outside_workspace(
-            "pin_store_path",
-            &outside.join("mcp_pins.json"),
-            None,
-        )
-        .is_ok());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn model_profiles_preserve_existing_relay_and_roundtrip_permission_mode() {
-        let mut settings = CliSettings {
-            provider: Some("deepseek".to_string()),
-            base_url: Some("http://relay.local:3000/v1".to_string()),
-            api_key: Some("sk-relay-123".to_string()),
-            model: Some("deepseek-v4.1-flash".to_string()),
-            permission_mode: Some(elfin_ir::PermissionMode::BypassPermissions),
-            ..Default::default()
-        };
-
-        // Adding a second profile automatically preserves the existing flat relay profile.
-        settings.upsert_profile(
-            "claude".to_string(),
-            ModelProfile {
-                provider: Some("anthropic".to_string()),
-                api: Some("anthropic-messages".to_string()),
-                base_url: Some("https://api.anthropic.com/v1".to_string()),
-                api_key: Some("sk-ant-999".to_string()),
-                api_key_env: None,
-                model: Some("claude-sonnet-4-5".to_string()),
-                reasoning: None,
-            },
-            true,
-        );
-        assert_eq!(settings.active_profile.as_deref(), Some("claude"));
-        assert_eq!(settings.provider.as_deref(), Some("anthropic"));
-        assert_eq!(settings.model.as_deref(), Some("claude-sonnet-4-5"));
-        assert!(settings.profiles.contains_key("deepseek"));
-        assert_eq!(
-            settings.profiles["deepseek"].base_url.as_deref(),
-            Some("http://relay.local:3000/v1")
-        );
-
-        // Switching back restores the exact DeepSeek relay URL & key intact.
-        settings.apply_profile("deepseek").expect("switch back");
-        assert_eq!(settings.active_profile.as_deref(), Some("deepseek"));
-        assert_eq!(
-            settings.base_url.as_deref(),
-            Some("http://relay.local:3000/v1")
-        );
-        assert_eq!(settings.api_key.as_deref(), Some("sk-relay-123"));
-
-        // Persisted permission_mode applies unless explicitly overridden by CLI flags.
-        let mut args = CliArgs::default();
-        apply_settings_to_args(&mut args, &settings).expect("apply settings");
-        assert_eq!(
-            args.permission_mode,
-            elfin_ir::PermissionMode::BypassPermissions
-        );
-
-        let mut explicit_args = CliArgs {
-            permission_mode: elfin_ir::PermissionMode::AcceptEdits,
-            permission_mode_explicit: true,
-            ..Default::default()
-        };
-        apply_settings_to_args(&mut explicit_args, &settings).expect("apply settings");
-        assert_eq!(
-            explicit_args.permission_mode,
-            elfin_ir::PermissionMode::AcceptEdits
-        );
-    }
-}
+mod tests;

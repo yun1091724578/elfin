@@ -1436,3 +1436,107 @@ async fn windows_deferred_tool_boundary_skips_startup_acls_enforces_on_first_she
         std::io::ErrorKind::PermissionDenied
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_appcontainer_resolves_batch_and_refuses_unsafe_arguments() {
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
+    let fixture = TestWorkspace::new("batch");
+    let root = &fixture.workspace;
+    fs::write(root.join("mytool"), "#!/bin/sh").unwrap();
+    fs::write(root.join("mytool.cmd"), "@echo ok:%~1\r\n").unwrap();
+    let sandbox =
+        Arc::new(InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(root.clone())).unwrap());
+    for arg in ["&", "%PATH%", "bad\\"] {
+        let result = sandbox.shell_boundary().spawn_shell(
+            Command::new(r".\mytool").current_dir(root).arg(arg),
+            ShellStdio {
+                stdin: None,
+                stdout: fs::File::create(root.join("out")).unwrap(),
+                stderr: fs::File::create(root.join("err")).unwrap(),
+            },
+        );
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+    let output = run_via_shell_boundary(
+        &sandbox,
+        Command::new(r".\mytool").current_dir(root).arg("hello"),
+    );
+    assert!(
+        output.status.success() && output.stdout.trim() == "ok:hello",
+        "{} {}",
+        output.stdout,
+        output.stderr
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_appcontainer_node_version_from_private_copy() {
+    // Only the fixture gets sandbox ACLs. Never grant access to a host installation.
+    fn copy_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            let ty = entry.file_type().unwrap();
+            if ty.is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else if ty.is_file() {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let Some(dir) =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).find(|dir| {
+            dir.is_absolute()
+                && [
+                    "node.exe",
+                    "npm.cmd",
+                    "npx.cmd",
+                    "node_modules/npm/bin/npm-cli.js",
+                    "node_modules/npm/bin/npx-cli.js",
+                ]
+                .iter()
+                .all(|name| dir.join(name).is_file())
+        })
+    else {
+        eprintln!("skip: no standard Node/npm/npx installation on PATH");
+        return;
+    };
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
+    let fixture = TestWorkspace::new("node_version");
+    let root = &fixture.workspace;
+    for file in ["node.exe", "npm.cmd", "npx.cmd"] {
+        fs::copy(dir.join(file), root.join(file)).unwrap();
+    }
+    copy_tree(
+        &dir.join("node_modules/npm"),
+        &root.join("node_modules/npm"),
+    );
+    let sandbox =
+        Arc::new(InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(root.clone())).unwrap());
+    for name in [r".\npm", r".\npx"] {
+        let result = run_via_shell_boundary(
+            &sandbox,
+            Command::new(name).current_dir(root).arg("--version"),
+        );
+        assert!(
+            result.status.success()
+                && result
+                    .stdout
+                    .trim()
+                    .split('.')
+                    .take(3)
+                    .filter(|part| part.parse::<u32>().is_ok())
+                    .count()
+                    == 3,
+            "{name}: {} {}",
+            result.stdout,
+            result.stderr
+        );
+    }
+}

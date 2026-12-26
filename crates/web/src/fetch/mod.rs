@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 const MAX_SAME_SITE_REDIRECTS: usize = 2;
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(250);
-const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(5);
+const MAX_FETCH_RETRY_WAIT: Duration = Duration::from_secs(15);
 
 /// Build-owned fetch coordinator with independent `DestinationPolicy` and session-scoped cache.
 pub struct WebFetchCoordinator {
@@ -112,7 +112,7 @@ impl WebFetchCoordinator {
                             .with_hint("Web fetch deadline exceeded"));
                     }
                 };
-            let fetch_fut = self.fetch_network(&norm_url, runtime, total_timeout, cancel);
+            let fetch_fut = self.fetch_network(&norm_url, runtime, total_timeout, deadline, cancel);
             let fetched = match tokio::time::timeout_at(tokio_deadline, fetch_fut).await {
                 Ok(Ok(page)) => page,
                 Ok(Err(err)) => return Err(err),
@@ -172,6 +172,7 @@ impl WebFetchCoordinator {
         requested_url: &str,
         runtime: &WebEgressRuntime,
         total_timeout: Duration,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> WebResult<FetchedPage> {
         let hop_timeout = (total_timeout / 2).max(Duration::from_secs(1));
@@ -180,6 +181,11 @@ impl WebFetchCoordinator {
         let mut retries = 0usize;
 
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(WebError::new("fetch_timeout").with_hint("Web fetch deadline exceeded"));
+            }
+            let hop_timeout = hop_timeout.min(remaining);
             self.policy.check(&current)?;
             let mut headers = BTreeMap::new();
             headers.insert(
@@ -255,7 +261,17 @@ impl WebFetchCoordinator {
                 return Err(failure);
             }
             retries += 1;
-            let delay = retry_delay_from_ms(failure.retry_after_ms);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(delay) = fetch_retry_delay(failure.retry_after_ms, remaining) else {
+                let mut err = failure;
+                if err.retry_after_ms.is_some() {
+                    err.hint.push_str(" (exceeds fetch retry budget)");
+                }
+                return Err(err);
+            };
+            if delay.is_zero() {
+                continue;
+            }
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(WebError::cancelled("web fetch retry cancelled")),
@@ -265,9 +281,18 @@ impl WebFetchCoordinator {
     }
 }
 
-fn retry_delay_from_ms(ms_opt: Option<u64>) -> Duration {
-    match ms_opt {
-        Some(ms) => Duration::from_millis(ms).min(MAX_RETRY_AFTER_DELAY),
-        None => DEFAULT_RETRY_DELAY,
-    }
+fn fetch_retry_delay(ms: Option<u64>, remaining: Duration) -> Option<Duration> {
+    let wait = ms.map(Duration::from_millis).unwrap_or(DEFAULT_RETRY_DELAY);
+    (wait <= MAX_FETCH_RETRY_WAIT && wait.saturating_add(Duration::from_secs(1)) <= remaining)
+        .then_some(wait)
+}
+#[test]
+fn retry_must_fit_actual_fetch_budget() {
+    assert_eq!(
+        fetch_retry_delay(Some(0), Duration::from_secs(1)),
+        Some(Duration::ZERO)
+    );
+    assert!(fetch_retry_delay(Some(15000), Duration::from_secs(16)).is_some());
+    assert!(fetch_retry_delay(Some(15001), Duration::from_secs(40)).is_none());
+    assert!(fetch_retry_delay(Some(1000), Duration::from_millis(1999)).is_none());
 }

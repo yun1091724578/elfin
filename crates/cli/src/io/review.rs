@@ -3,27 +3,31 @@ use elfin_contracts::approval_cancelled_error;
 use elfin_ir::ApprovalRequest;
 use serde_json::Value;
 
+pub(super) fn sensitive_key(key: &str) -> bool {
+    let name = key.to_ascii_lowercase().replace('-', "_");
+    [
+        "authorization",
+        "cookie",
+        "password",
+        "passwd",
+        "token",
+        "api_key",
+        "apikey",
+        "secret",
+        "private_key",
+    ]
+    .iter()
+    .any(|pattern| name.contains(pattern))
+}
+
 /// A local display copy only. The dispatcher and token issuer retain the original arguments.
-pub(super) fn display_args(input: &Value) -> Value {
+pub(crate) fn display_args(input: &Value) -> Value {
     match input {
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
                 .map(|(key, value)| {
-                    let name = key.to_ascii_lowercase().replace('-', "_");
-                    let protected = [
-                        "authorization",
-                        "cookie",
-                        "password",
-                        "passwd",
-                        "token",
-                        "api_key",
-                        "apikey",
-                        "secret",
-                        "private_key",
-                    ]
-                    .iter()
-                    .any(|pattern| name.contains(pattern));
+                    let protected = sensitive_key(key);
                     (
                         key.clone(),
                         if protected {
@@ -36,7 +40,9 @@ pub(super) fn display_args(input: &Value) -> Value {
                 .collect(),
         ),
         Value::Array(values) => Value::Array(values.iter().map(display_args).collect()),
-        Value::String(s) => Value::String(elfin_ir::redact_secrets_in_text(s)),
+        Value::String(s) => Value::String(elfin_ir::redact_secrets_in_text(
+            &sanitize_terminal_text(&elfin_ir::redact_secrets_in_text(s)),
+        )),
         other => other.clone(),
     }
 }

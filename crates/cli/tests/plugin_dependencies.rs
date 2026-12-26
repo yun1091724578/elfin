@@ -26,7 +26,15 @@ fn verify_order(tools: &dyn Plugin, approval: &dyn Plugin) {
             .0
             .into_iter()
             .map(|(key, _)| key.into_string());
-        for key in required.chain(plugin.optional_inject()) {
+        let optional = plugin.optional_inject();
+        if plugin.name() == "elfin-cli" {
+            assert!(optional.iter().any(|k| k == "driver@1"));
+        }
+        for key in required.chain(
+            optional
+                .into_iter()
+                .filter(|k| plugin.name() != "elfin-cli" || k != "driver@1"),
+        ) {
             assert!(
                 provided.contains(&key),
                 "{} depends on absent or later service {key}",

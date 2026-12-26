@@ -31,7 +31,11 @@ impl FileReadStamp {
     /// (e.g. `git config core.autocrlf`) does not trigger false-positive content conflicts while
     /// any genuine content edit still fails closed.
     pub(crate) fn matches_bytes(&self, bytes: &[u8]) -> bool {
-        if self.content_hash == fnv1a64(bytes) {
+        self.matches_bytes_with_hash(bytes, fnv1a64(bytes))
+    }
+
+    pub(crate) fn matches_bytes_with_hash(&self, bytes: &[u8], content_hash: u64) -> bool {
+        if self.content_hash == content_hash {
             return true;
         }
         !is_binary_bytes(bytes) && self.lf_normalized_hash == fnv1a64_lf_normalized(bytes)
@@ -400,6 +404,14 @@ pub(crate) fn create_new_file_atomically(target: &Path, data: &[u8]) -> std::io:
     elfin_fs::create_exclusive_file_atomic(target, data, true)
 }
 
+pub(crate) fn create_new_file_atomically_with_unix_mode(
+    target: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    elfin_fs::create_exclusive_file_atomic_with_unix_mode(target, data, true, mode)
+}
+
 pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
     memchr::memchr(0, &bytes[..probe_len]).is_some()
@@ -669,30 +681,24 @@ fn uniform_indent_adjustment(
     Some(adj.unwrap_or(IndentAdjustment::None))
 }
 
-/// Find a unique match for `needle_lines` inside `haystack_lines` using progressive fallback:
-/// 1) exact slice equality; 2) `trim_end()` equality (preserving indentation);
-/// 3) `trim_end()` + Unicode punctuation normalization (preserving indentation);
-/// 4) `trim()` + Unicode punctuation normalization ONLY when all matched lines share a uniform
-///    leading-whitespace shift, returning the exact [`IndentAdjustment`] for replacement lines.
-///
-/// When multiple positions match and `anchor_hint` is provided, narrows to the unique candidate
-/// closest after a line containing `anchor_hint`.
-pub(crate) fn find_unique_fuzzy_line_match(
+/// Try exact, trailing whitespace, punctuation, then uniform indentation
+/// fallback independently within each half-open section.
+fn find_line_matches_in_range(
     haystack_lines: &[&str],
     needle_lines: &[&str],
-    anchor_hint: Option<&str>,
-) -> Result<(usize, IndentAdjustment), FuzzyMatchError> {
-    if needle_lines.is_empty() || needle_lines.len() > haystack_lines.len() {
-        return Err(FuzzyMatchError::NotFound);
+    start_min: usize,
+    end_exclusive: usize,
+) -> Vec<(usize, IndentAdjustment)> {
+    if needle_lines.is_empty() || needle_lines.len() > end_exclusive.saturating_sub(start_min) {
+        return Vec::new();
     }
-    let last_start = haystack_lines.len() - needle_lines.len();
-
-    let mut matches: Vec<(usize, IndentAdjustment)> = (0..=last_start)
+    let last_start = end_exclusive - needle_lines.len();
+    let mut matches: Vec<(usize, IndentAdjustment)> = (start_min..=last_start)
         .filter(|&start| haystack_lines[start..start + needle_lines.len()] == needle_lines[..])
         .map(|start| (start, IndentAdjustment::None))
         .collect();
     if matches.is_empty() {
-        matches = (0..=last_start)
+        matches = (start_min..=last_start)
             .filter(|&start| {
                 haystack_lines[start..start + needle_lines.len()]
                     .iter()
@@ -707,7 +713,7 @@ pub(crate) fn find_unique_fuzzy_line_match(
             .iter()
             .map(|l| normalize_unicode_punct(l.trim_end()))
             .collect();
-        matches = (0..=last_start)
+        matches = (start_min..=last_start)
             .filter(|&start| {
                 haystack_lines[start..start + needle_lines.len()]
                     .iter()
@@ -722,7 +728,7 @@ pub(crate) fn find_unique_fuzzy_line_match(
             .iter()
             .map(|l| normalize_unicode_punct(l.trim()))
             .collect();
-        matches = (0..=last_start)
+        matches = (start_min..=last_start)
             .filter_map(|start| {
                 let slice = &haystack_lines[start..start + needle_lines.len()];
                 let text_matches = slice
@@ -737,37 +743,89 @@ pub(crate) fn find_unique_fuzzy_line_match(
             .collect();
     }
 
-    match matches.as_slice() {
-        [] => Err(FuzzyMatchError::NotFound),
-        [(pos, adj)] => Ok((*pos, adj.clone())),
-        many => {
-            if let Some(hint) = anchor_hint.map(str::trim).filter(|h| !h.is_empty()) {
-                let mut best_dist = usize::MAX;
-                let mut best_entry: Option<(usize, IndentAdjustment)> = None;
-                let mut tied = false;
-                for (pos, adj) in many {
-                    if let Some(anchor_idx) = haystack_lines[..*pos]
-                        .iter()
-                        .rposition(|l| l.contains(hint))
-                    {
-                        let dist = *pos - anchor_idx;
-                        if dist < best_dist {
-                            best_dist = dist;
-                            best_entry = Some((*pos, adj.clone()));
-                            tied = false;
-                        } else if dist == best_dist {
-                            tied = true;
-                        }
-                    }
-                }
-                if let (Some(entry), false) = (best_entry, tied) {
-                    return Ok(entry);
-                }
-            }
-            Err(FuzzyMatchError::Ambiguous(
-                many.iter().map(|(pos, _)| *pos).collect(),
-            ))
+    matches
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PatchMatchError {
+    NotFound,
+    Ambiguous(Vec<usize>),
+    AnchorNotFound,
+    AnchorMismatch,
+}
+
+fn declaration_indent(line: &str) -> Option<usize> {
+    let mut words = line.split_whitespace();
+    let mut word = words.next()?;
+    while matches!(
+        word,
+        "pub"
+            | "async"
+            | "unsafe"
+            | "const"
+            | "export"
+            | "default"
+            | "public"
+            | "private"
+            | "protected"
+            | "static"
+    ) || word.starts_with("pub(")
+    {
+        word = words.next()?;
+    }
+    (matches!(
+        word,
+        "fn" | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "func"
+            | "function"
+            | "interface"
+            | "type"
+            | "mod"
+    ) || word.starts_with("impl<"))
+    .then(|| leading_ws(line).len())
+}
+
+pub(crate) fn find_patch_line_match(
+    lines: &[&str],
+    needle: &[&str],
+    hint: Option<&str>,
+) -> Result<(usize, IndentAdjustment), PatchMatchError> {
+    let hint = hint.map(str::trim).filter(|h| !h.is_empty());
+    let matches = if let Some(hint) = hint {
+        let anchors: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.contains(hint).then_some(i))
+            .collect();
+        if anchors.is_empty() {
+            return Err(PatchMatchError::AnchorNotFound);
         }
+        let mut hits = Vec::new();
+        for (i, &start) in anchors.iter().enumerate() {
+            let mut end = anchors.get(i + 1).copied().unwrap_or(lines.len());
+            if let Some(indent) = declaration_indent(lines[start]) {
+                end = (start + 1..end)
+                    .find(|&j| declaration_indent(lines[j]).is_some_and(|n| n <= indent))
+                    .unwrap_or(end);
+            }
+            hits.extend(find_line_matches_in_range(lines, needle, start, end));
+        }
+        hits
+    } else {
+        find_line_matches_in_range(lines, needle, 0, lines.len())
+    };
+    match matches.as_slice() {
+        [] if hint.is_some() => Err(PatchMatchError::AnchorMismatch),
+        [] => Err(PatchMatchError::NotFound),
+        [(pos, adj)] => Ok((*pos, adj.clone())),
+        many => Err(PatchMatchError::Ambiguous(
+            many.iter().map(|m| m.0).collect(),
+        )),
     }
 }
 
@@ -797,7 +855,18 @@ pub(crate) fn find_unique_fuzzy_text_span(
         byte_spans.push((offset, offset + len));
         offset += len + 1;
     }
-    let (pos, indent_adj) = find_unique_fuzzy_line_match(&line_slices, &needle_lines, None)?;
+    let (pos, indent_adj) =
+        match find_line_matches_in_range(&line_slices, &needle_lines, 0, line_slices.len())
+            .as_slice()
+        {
+            [] => return Err(FuzzyMatchError::NotFound),
+            [(pos, adj)] => (*pos, adj.clone()),
+            many => {
+                return Err(FuzzyMatchError::Ambiguous(
+                    many.iter().map(|m| m.0).collect(),
+                ))
+            }
+        };
     let start_byte = byte_spans[pos].0;
     let mut end_byte = byte_spans[pos + needle_lines.len() - 1].1;
     if needle.ends_with('\n') && haystack.as_bytes().get(end_byte) == Some(&b'\n') {

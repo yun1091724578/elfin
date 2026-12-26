@@ -137,6 +137,15 @@ impl RunIdGenerator for AtomicRunIdGenerator {
 /// [`crate::config::EnginePluginConfig`] so hot config updates never split-brain against stale
 /// store-side settings.
 pub trait SessionStore: Send + Sync + 'static {
+    /// Only the paired Corin backend can fence ordinary and controlled writes together.
+    fn supports_control(&self) -> bool {
+        false
+    }
+    /// Persistent Session backends can fence ordinary operations before side effects.
+    /// Custom/in-memory stores do not participate in Goal storage.
+    fn check_ordinary(&self, _id: &str, _ctx: &StoreCallCtx) -> BoxFuture<EngineResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Load the current session record (including its monotonic `version`).
     fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>>;
 

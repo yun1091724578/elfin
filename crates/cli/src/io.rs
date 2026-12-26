@@ -2,7 +2,7 @@ use crate::access::{SandboxEscalationApplier, SandboxEscalationChoice};
 mod review;
 use crate::editor::{
     clear_active_live_region_externally, display_width, flush_coordinated, inspect_folds_crossterm,
-    merge_pending_steer_draft, read_prompt_crossterm_preserving_draft, read_secret_line_crossterm,
+    merge_pending_steer_draft, read_prompt_crossterm_with_live_files, read_secret_line_crossterm,
     read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
     watch_interrupt_or_steer_crossterm, write_stderr_coordinated, write_stdout_coordinated,
     FoldInspectEntry, LiveControlSync, LiveSteerState, PromptOutcome, PromptReadParams,
@@ -14,12 +14,14 @@ use corin::core::{BoxFuture, CancelToken};
 use elfin_contracts::{approval_cancelled_error, ApprovalDecision, ApprovalProvider};
 use elfin_ir::ApprovalRequest;
 use elfin_permission::routing::allows_blanket_session_tool_grant;
-use review::{cancel_turn, clean, display_args, heading};
+pub(crate) use review::display_args as redact_args_for_display;
+use review::{cancel_turn, clean, heading};
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub trait TerminalIo: Send + Sync {
+    fn set_workspace_file_index(&self, _index: Option<crate::editor::WorkspaceFileIndex>) {}
     fn is_tty(&self) -> bool;
     fn write_out(&self, text: &str);
     fn write_err(&self, text: &str);
@@ -139,6 +141,9 @@ pub trait TerminalIo: Send + Sync {
     /// Persist an unapplied steer message/draft for automatic pre-fill into the next idle prompt.
     fn save_pending_steer_draft(&self, _draft: String) {}
 
+    fn take_prompt_prefill(&self) -> Option<String> {
+        None
+    }
     fn set_prompt_prefill(&self, _draft: Option<String>) {}
 
     /// Shared docked live steer composer state (available on interactive TTY terminals).
@@ -178,6 +183,7 @@ impl Drop for InterruptWatchPauseGuard {
 
 #[derive(Debug, Default)]
 pub struct StdTerminalIo {
+    workspace_file_index: Mutex<Option<crate::editor::WorkspaceFileIndex>>,
     interrupt_paused: Arc<AtomicBool>,
     watcher_in_raw: Arc<(Mutex<bool>, Condvar)>,
     stdin_lock: Arc<Mutex<()>>,
@@ -210,6 +216,9 @@ fn strip_ansi_width(s: &str) -> usize {
 }
 
 impl TerminalIo for StdTerminalIo {
+    fn set_workspace_file_index(&self, index: Option<crate::editor::WorkspaceFileIndex>) {
+        *self.workspace_file_index.lock() = index;
+    }
     fn is_tty(&self) -> bool {
         io::stdin().is_terminal() && io::stdout().is_terminal()
     }
@@ -273,14 +282,25 @@ impl TerminalIo for StdTerminalIo {
         let hint = mode_hint.to_string();
         let hist = history.to_vec();
         let cmds = slash_cmds.to_vec();
-        let files = workspace_files.to_vec();
+        let live_files = self.workspace_file_index.lock().clone();
+        let files = if live_files.is_some() {
+            Vec::new()
+        } else {
+            workspace_files.to_vec()
+        };
+        let dropped = self.live_steer.take_draft_warning();
+        if dropped > 0 {
+            self.write_out(&format!(
+                "[steer draft truncated (-{dropped} B); review before pressing Enter]\n"
+            ));
+        }
         let initial_draft = self.prompt_prefill.lock().take();
         let prompt_prefill = Arc::clone(&self.prompt_prefill);
         let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
                 let _stdin_guard = stdin_lock.lock();
-                read_prompt_crossterm_preserving_draft(
+                read_prompt_crossterm_with_live_files(
                     &PromptReadParams {
                         prompt_prefix: &prefix,
                         prompt_cols,
@@ -290,6 +310,7 @@ impl TerminalIo for StdTerminalIo {
                         workspace_files: &files,
                         initial_draft: initial_draft.as_deref(),
                     },
+                    live_files,
                     c,
                 )
             })
@@ -465,6 +486,9 @@ impl TerminalIo for StdTerminalIo {
         merge_pending_steer_draft(&self.pending_steer_draft, draft);
     }
 
+    fn take_prompt_prefill(&self) -> Option<String> {
+        self.prompt_prefill.lock().take()
+    }
     fn set_prompt_prefill(&self, draft: Option<String>) {
         *self.prompt_prefill.lock() = draft.filter(|s| !s.is_empty());
     }
@@ -607,7 +631,9 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 _=cancel.cancelled()=>return Err(approval_cancelled_error("approval queue cancelled")),
                 permit=prompt.acquire()=>permit.map_err(|_|approval_cancelled_error("approval queue closed"))?,
             };
-            let args = display_args(&req.arguments);
+            let meta =
+                approval_preview::ApprovalPreviewMeta::from_raw(&req.tool_name, &req.arguments);
+            let args = redact_args_for_display(&req.arguments);
             let context = heading(&req, workspace.as_deref());
             if let Some(esc) = req.sandbox_escalation.as_ref() {
                 let Some(applier) = escalation_applier else {
@@ -713,7 +739,8 @@ impl ApprovalProvider for TerminalApprovalProvider {
             }
             io.write_out(&context);
             let clean_name = sanitize_terminal_text(&req.tool_name);
-            let preview = format_approval_preview(&req.tool_name, &args);
+            let preview =
+                approval_preview::format_approval_preview_with_meta(&req.tool_name, &args, meta);
             let has_preview = preview.is_some();
             if let Some(preview) = preview {
                 io.write_out(&format!("\n{preview}"));

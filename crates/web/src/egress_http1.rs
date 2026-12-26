@@ -182,6 +182,111 @@ pub fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+const MAX_PARSED_RETRY_AFTER_MS: u64 = 300_000;
+
+// Count Gregorian days from the start of year 1. Parse only IMF-fixdate.
+fn http_date_seconds(raw: &str) -> Option<i64> {
+    if !raw.is_ascii()
+        || raw.len() != 29
+        || !matches!(
+            &raw[..3],
+            "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+        )
+        || &raw[3..5] != ", "
+        || &raw[7..8] != " "
+        || &raw[11..12] != " "
+        || &raw[16..17] != " "
+        || &raw[19..20] != ":"
+        || &raw[22..23] != ":"
+        || &raw[25..] != " GMT"
+    {
+        return None;
+    }
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<i64>().ok())
+            .flatten()
+    };
+    let day = number(&raw[5..7])?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == &raw[8..11])?;
+    let year = number(&raw[12..16])?;
+    let (h, m, s) = (
+        number(&raw[17..19])?,
+        number(&raw[20..22])?,
+        number(&raw[23..25])?,
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let lengths = [
+        31,
+        28 + i64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if year == 0 || day == 0 || day > lengths[month] || h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+    let before = |y: i64| 365 * y + y / 4 - y / 100 + y / 400;
+    let days = before(year - 1) - before(1969) + lengths[..month].iter().sum::<i64>() + day - 1;
+    Some(days * 86400 + h * 3600 + m * 60 + s)
+}
+
+// Integer decimal arithmetic avoids rounding up an exact millisecond or losing a tiny fraction.
+fn retry_parts(header: &str, now: i64) -> Option<(u64, u64)> {
+    let raw = header.trim();
+    if raw.contains(',') {
+        return Some((http_date_seconds(raw)?.saturating_sub(now).max(0) as u64, 0));
+    }
+    let (whole, frac) = match raw.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (raw, ""),
+    };
+    if (whole.is_empty() && frac.is_empty())
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let secs = whole.bytes().fold(0u64, |n, d| {
+        n.saturating_mul(10).saturating_add(u64::from(d - b'0'))
+    });
+    let mut ms = 0;
+    for (i, d) in frac.bytes().enumerate() {
+        if i < 3 {
+            ms += u64::from(d - b'0') * [100, 10, 1][i]
+        } else if d != b'0' {
+            ms += 1;
+            break;
+        }
+    }
+    Some((secs, ms))
+}
+pub(crate) fn parse_retry_after_secs(header: &str, now_unix_secs: i64) -> Option<u64> {
+    retry_parts(header, now_unix_secs).map(|(s, ms)| s.saturating_add(u64::from(ms > 0)))
+}
+pub(crate) fn parse_retry_after_ms(header: &str, now_unix_secs: i64) -> Option<u64> {
+    retry_parts(header, now_unix_secs).map(|(s, ms)| {
+        s.saturating_mul(1000)
+            .saturating_add(ms)
+            .min(MAX_PARSED_RETRY_AFTER_MS)
+    })
+}
+
 pub(crate) fn check_status_with_retry_after(
     status: u16,
     retry_after: Option<&str>,
@@ -197,15 +302,28 @@ pub(crate) fn check_status_with_retry_after(
         "redirect_not_allowed"
     };
     let retryable = matches!(status, 408 | 429) || (500..=599).contains(&status);
-    let parsed_retry_after_ms = retry_after
-        .map(str::trim)
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .map(|secs| (secs.clamp(0.0, 5.0) * 1000.0).round() as u64);
-    Err(WebError::new(code)
+    let mut err = WebError::new(code)
         .with_status(status)
-        .with_retryable(retryable)
-        .with_retry_after_ms(parsed_retry_after_ms))
+        .with_retryable(retryable);
+    if let Some(header) = retry_after.filter(|_| retryable) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if let Some(secs) = parse_retry_after_secs(header, now) {
+            let what = if status == 429 {
+                "Rate limited"
+            } else {
+                "Service unavailable"
+            };
+            err = err
+                .with_retry_after_ms(parse_retry_after_ms(header, now))
+                .with_hint(format!(
+                    "{what} (HTTP {status}); server requested retry after {secs}s"
+                ));
+        }
+    }
+    Err(err)
 }
 
 fn is_http_token_byte(b: u8) -> bool {
@@ -663,4 +781,42 @@ async fn read_connect_status(
         }
     }
     Err((WebError::new("protocol_error"), false))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn retry_dates_and_fractional_seconds() {
+        for (v, ms) in [
+            ("0", 0),
+            (".0001", 1),
+            ("1.001", 1001),
+            ("1.0021", 1003),
+            ("Thu, 01 Jan 1970 00:01:00 GMT", 60000),
+            ("Sat, 29 Feb 2020 00:00:00 GMT", 300000),
+        ] {
+            assert_eq!(parse_retry_after_ms(v, 0), Some(ms));
+        }
+        assert_eq!(
+            parse_retry_after_ms("Thu, 01 Jan 1970 00:01:00 GMT", 61),
+            Some(0)
+        );
+        for v in [
+            "-1",
+            "NaN",
+            "inf",
+            "Thu, 29 Feb 1900 00:00:00 GMT",
+            "Thu, 01 Jan 1970 00:00:00 UTC",
+            "Thu, 01 Jan 1970 24:00:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after_ms(v, 0), None);
+        }
+        for code in [429, 503] {
+            let e = check_status_with_retry_after(code, Some("600")).unwrap_err();
+            assert!(e.retryable && e.hint.contains("600s"));
+            assert_eq!(e.retry_after_ms, Some(300000));
+            assert_eq!(e.to_error_payload().detail["retry_after_ms"], 300000);
+        }
+    }
 }

@@ -22,20 +22,26 @@ pub use live_control::{
 };
 pub(crate) use live_region::{FrameLine, LiveFrame, LiveRegion};
 pub(crate) use live_steer::merge_pending_steer_draft;
-pub use live_steer::{LiveSteerSnapshot, LiveSteerState};
+pub use live_steer::{
+    LiveSteerSnapshot, LiveSteerState, SteerTruncationState, MAX_LIVE_STEER_BYTES,
+};
 pub(crate) use state::MAX_HISTORY_ENTRIES;
 pub use state::{
     default_history_path, load_history_sync, CompletionItem, EditorState, PromptOutcome,
 };
-pub(crate) use terminal::{measure_wrapped_line, read_prompt_crossterm_preserving_draft};
+pub(crate) use terminal::{measure_wrapped_line, read_prompt_crossterm_with_live_files};
 pub use terminal::{
     read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_single_approval_key_crossterm,
     select_menu_crossterm, PromptReadParams,
 };
+pub use text_util::WorkspaceFileIndex;
 pub use text_util::{
     append_history_sync, char_display_width, clamp_banner_line, display_width, format_section_rule,
     mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_cancellable,
     scan_workspace_files_sync, should_record_history,
+};
+pub(crate) use text_util::{
+    sanitize_terminal_text_cow, scan_workspace_files_with_deny_cancellable,
 };
 
 #[cfg(test)]
@@ -97,6 +103,43 @@ mod tests {
         assert!(state.completions().is_empty());
     }
 
+    #[test]
+    fn live_files_generation_boundaries_and_selection() {
+        let index = WorkspaceFileIndex::default();
+        let old = index.begin_scan();
+        let new = index.begin_scan();
+        assert!(index.publish_if_current(new, vec!["a".into(), "c".into()]));
+        assert!(!index.publish_if_current(old, vec!["stale".into()]));
+        assert!(!index.publish_if_current(new, vec!["a".into(), "c".into()]));
+        assert_eq!(index.generation(), 1);
+        for text in ["alice@example.com", "foo.bar@baz", "@@a", "a+@b"] {
+            assert!(active_at_token(text, text.len()).is_none());
+        }
+        for text in ["帮我看看@README.md", "(@src/lib", "请看@a.rs、@b.rs"] {
+            assert_eq!(
+                active_at_token(text, text.len()).unwrap().1,
+                text.rsplit('@').next().unwrap()
+            );
+        }
+        let mut st = EditorState::new(vec![]);
+        st.insert_str("看@");
+        assert!(st.refresh_completions_preserving_selection(&[], &index.snapshot().1));
+        st.next_completion();
+        let files = ["a".into(), "b".into(), "c".into()];
+        assert!(st.refresh_completions_preserving_selection(&[], &files));
+        assert_eq!(st.completions()[st.completion_idx()].label, "c");
+        assert!(!st.refresh_completions_preserving_selection(&[], &files));
+        st.start_or_next_reverse_search();
+        assert!(!st.refresh_completions_preserving_selection(&[], &[]));
+        let mut st = EditorState::new(vec![]);
+        st.insert_str("看@README.md");
+        for _ in 0..5 {
+            st.move_left();
+        }
+        st.update_completions(&[], &["README.md".into()]);
+        assert!(st.accept_completion());
+        assert_eq!(st.text(), "看@README.md ");
+    }
     #[test]
     fn clipped_hints_fit_wide_character_boundaries() {
         for width in 0..40 {

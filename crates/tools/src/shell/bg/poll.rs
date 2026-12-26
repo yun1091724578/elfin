@@ -50,10 +50,12 @@ pub(crate) fn proc_poll_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
                     "type": "boolean",
                     "description": "If true, block until the process exits or `wait_ms` elapses instead of waking on incremental progress output. May return running earlier to fit the caller deadline. Continue with the same proc_id."
                 },
+                "stdout_offset": {"type":"integer","minimum":0,"description":"Read stdout history at this raw byte offset, without waiting or advancing cursors. Only specified streams are read."},
+                "stderr_offset": {"type":"integer","minimum":0,"description":"Read stderr history at this raw byte offset, without waiting or advancing cursors. Only specified streams are read."},
                 "max_output_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Max combined stdout/stderr bytes to read."
+                    "description": "Max combined stdout/stderr bytes to read (default 24 KiB, subject to configuration)."
                 }
             },
             "required": ["proc_id"],
@@ -78,9 +80,17 @@ struct ProcPollArgs {
     wait_for_exit: bool,
     #[serde(default, alias = "max_bytes")]
     max_output_bytes: Option<usize>,
+    stdout_offset: Option<u64>,
+    stderr_offset: Option<u64>,
 }
 
 impl ProcPollArgs {
+    fn output_budget(&self, cap: usize) -> usize {
+        self.max_output_bytes
+            .unwrap_or(24 * 1024)
+            .clamp(1, cap.max(1))
+    }
+
     fn wait_budget(&self, timeout_ms: Option<u64>, max_wait_ms: u64) -> Duration {
         let cap = max_wait_ms.max(1);
         let requested = if self.wait_for_exit {
@@ -218,6 +228,51 @@ fn drain_unread_sync(
     }
 }
 
+fn read_history(
+    snap: PollSnapshot,
+    args: ProcPollArgs,
+    budget: usize,
+) -> std::io::Result<ToolExecutionOutput> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut streams = Vec::new();
+    let mut remaining = [0; 2];
+    for (i, (name, path, offset)) in [
+        ("stdout", snap.out_path, args.stdout_offset),
+        ("stderr", snap.err_path, args.stderr_offset),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(start) = offset {
+            let file = std::fs::File::open(path)?;
+            let total = file.metadata()?.len();
+            let start = start.min(total);
+            remaining[i] = total - start;
+            streams.push((i, name, file, start, total));
+        }
+    }
+    let (out, err) = split_dual_stream_budget(budget, remaining[0], remaining[1]);
+    let mut text = format!("proc_id={} historical output (raw bytes)", args.proc_id);
+    for (i, name, mut file, start, total) in streams {
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(remaining[i].min([out, err][i] as u64))
+            .read_to_end(&mut bytes)?;
+        let end = start + bytes.len() as u64;
+        text.push_str(&format!(
+            "\n--- {name} [{start}, {end}) / {total} ---\n{}",
+            decode_shell_bytes(&bytes)
+        ));
+        if end < total {
+            text.push_str(&format!("\n[continue with {name}_offset={end}]"));
+        }
+    }
+    let mut output = ToolExecutionOutput::ok_text(text);
+    output.metadata =
+        Some(json!({"kind":"proc_poll_history","historical_poll":true,"proc_id":args.proc_id}));
+    Ok(output)
+}
+
 pub(crate) async fn exec_proc_poll(
     cfg: &ToolsPluginConfig,
     registry: &Arc<BackgroundProcessRegistry>,
@@ -242,10 +297,7 @@ pub(crate) async fn exec_proc_poll(
     let sess = session_key(session_id);
     let max_wait = max_wait_for_exit_ms(cfg);
     let deadline = Instant::now() + parsed.wait_budget(timeout_ms, max_wait);
-    let max_bytes = parsed
-        .max_output_bytes
-        .unwrap_or(cfg.max_shell_output_bytes)
-        .clamp(1, cfg.max_shell_output_bytes);
+    let max_bytes = parsed.output_budget(cfg.max_shell_output_bytes);
     let max_disk_bytes = disk_safety_cap_bytes(cfg.max_shell_output_bytes);
 
     loop {
@@ -260,6 +312,29 @@ pub(crate) async fn exec_proc_poll(
             Ok(s) => s,
             Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
         };
+
+        if parsed.stdout_offset.is_some() || parsed.stderr_offset.is_some() {
+            return match run_blocking_io(cancel.clone(), move |_| {
+                read_history(snap, parsed, max_bytes)
+            })
+            .await
+            {
+                Ok(Ok(out)) => ToolExecOutcome::Completed(out),
+                Ok(Err(e)) => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                    "cannot read process history: {e}"
+                ))),
+                Err(BlockingError::Failed(m)) => {
+                    ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                }
+                Err(
+                    BlockingError::CancelledBeforeStart(message)
+                    | BlockingError::CancelledInFlight(message),
+                ) => ToolExecOutcome::Cancelled {
+                    certainty: "not_executed",
+                    message,
+                },
+            };
+        }
 
         // In `wait_for_exit` mode, never wake early on incremental output bytes; sleep cleanly
         // until exit, disk-cap trip, cancellation, or deadline.
@@ -304,6 +379,7 @@ pub(crate) async fn exec_proc_poll(
             }
         }
 
+        let offsets = (snap.out_off, snap.err_off);
         let running = snap.running;
         let exit_code = snap.exit_code;
         let duration_ms = snap.duration_ms;
@@ -417,6 +493,28 @@ pub(crate) async fn exec_proc_poll(
                     drain.unread_out_after, drain.unread_err_after
                 ));
             }
+            if truncated || has_more {
+                for (name, start, end, unread) in [
+                    (
+                        "stdout",
+                        offsets.0,
+                        drain.new_out_off,
+                        drain.unread_out_after,
+                    ),
+                    (
+                        "stderr",
+                        offsets.1,
+                        drain.new_err_off,
+                        drain.unread_err_after,
+                    ),
+                ] {
+                    let total = end + unread;
+                    if unread > 0 || (truncated && end > start) {
+                        let offset = if truncated { start } else { end };
+                        body.push_str(&format!("\n[{name} total={total} bytes; replay with proc_poll {name}_offset={offset}]"));
+                    }
+                }
+            }
             let test_signal = (!running)
                 .then(|| crate::shell::diagnostics::observe(&drain.out_text, &drain.err_text))
                 .flatten();
@@ -469,7 +567,13 @@ mod tests {
             wait_ms: Some(60_000),
             wait_for_exit: true,
             max_output_bytes: None,
+            stdout_offset: None,
+            stderr_offset: None,
         };
+        assert_eq!(args.output_budget(128 * 1024), 24 * 1024);
+        assert_eq!(args.output_budget(128), 128);
+        args.max_output_bytes = Some(48 * 1024);
+        assert_eq!(args.output_budget(128 * 1024), 48 * 1024);
         assert_eq!(args.wait_budget(None, max_wait).as_millis(), 60_000);
         assert_eq!(args.wait_budget(Some(60_000), max_wait).as_millis(), 58_500);
         assert_eq!(args.wait_budget(Some(59_999), max_wait).as_millis(), 58_499);

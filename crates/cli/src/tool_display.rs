@@ -631,29 +631,128 @@ pub(crate) fn format_error_preview_line(result: &ToolResultMessage) -> String {
     format_error_preview(result)
 }
 
-fn format_error_preview(result: &ToolResultMessage) -> String {
-    let raw = result
+pub(crate) fn result_text(result: &ToolResultMessage) -> String {
+    result
         .content
         .iter()
-        .find_map(|c| match c {
+        .filter_map(|c| match c {
             UserContent::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
-        .unwrap_or("");
-    let first_line = raw
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let clean = sanitize_line(first_line);
-    const MAX_CHARS: usize = 160;
-    let mut chars = clean.chars();
-    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn error_signal(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    if [
+        "fail:",
+        "panic",
+        "exception",
+        "traceback",
+        "denied",
+        "not found",
+        "cannot ",
+        "fatal:",
+        "enoent",
+        "eacces",
+        "undefined",
+    ]
+    .iter()
+    .any(|word| line.contains(word))
+    {
+        return true;
     }
+    ["error", "failed"].iter().any(|word| {
+        line.match_indices(word).any(|(i, _)| {
+            let prev = line[..i].split_whitespace().next_back();
+            let after = line[i + word.len()..].trim_start_matches('s').trim_start();
+            let zero = after.strip_prefix(':').is_some_and(|v| {
+                v.trim_start().split(|c: char| !c.is_ascii_digit()).next() == Some("0")
+            });
+            prev != Some("0") && !zero
+        })
+    })
+}
+fn diagnostic_line(raw: &str) -> &str {
+    let mut stream = 0;
+    let mut first = [None; 3];
+    let mut signal = [None; 3];
+    let mut count = 0;
+    let mut segmented = false;
+    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if line.ends_with("---")
+            && (line.starts_with("--- stderr") || line.starts_with("--- stdout"))
+        {
+            stream = if line.starts_with("--- stderr") { 1 } else { 2 };
+            count = 0;
+            segmented = true;
+            continue;
+        }
+        if count >= 40
+            || signal[stream].is_some()
+            || line
+                .chars()
+                .all(|c| matches!(c, '-' | '=' | '─' | '*' | ' '))
+            || matches!(line, "(no output captured)" | "(no new output)")
+            || [
+                "exit_code:",
+                "exit_scope:",
+                "cwd:",
+                "duration_ms:",
+                "shell:",
+                "proc_id=",
+                "[hint:",
+                "[truncated",
+                "[more unread output",
+                "[stdout total=",
+                "[stderr total=",
+                "[test output",
+                "[continue with ",
+            ]
+            .iter()
+            .any(|p| line.starts_with(p))
+        {
+            continue;
+        }
+        count += 1;
+        first[stream].get_or_insert(line);
+        if error_signal(line) {
+            signal[stream] = Some(line);
+        }
+    }
+    let selected = if segmented {
+        signal[1].or(first[1]).or(signal[2]).or(first[2])
+    } else {
+        signal[0].or(first[0])
+    };
+    let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+    selected
+        .or_else(|| {
+            lines
+                .clone()
+                .find(|s| !s.starts_with("exit_code:") && !s.starts_with("exit_scope:"))
+        })
+        .or_else(|| lines.next())
+        .unwrap_or_default()
+}
+fn format_error_preview(result: &ToolResultMessage) -> String {
+    let raw = result_text(result);
+    let line = if allows_error_excerpt(&result.tool_name) {
+        diagnostic_line(&raw)
+    } else {
+        raw.lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+    };
+    let clean = elfin_ir::redact_secrets_in_text(&sanitize_line(line));
+    let mut chars = clean.chars();
+    let mut preview: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        preview.pop();
+        preview.push('…');
+    }
+    preview
 }
 
 /// Strip ANSI escape sequences (CSI + OSC) via the canonical Tier-0 `editor::sanitize_terminal_text`
@@ -676,6 +775,35 @@ pub(crate) fn sanitize_line(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shell_diagnostics_prefer_stderr_and_ignore_zero_statistics() {
+        let mut result = mk_result(
+            "proc_poll",
+            true,
+            "exit_code: 2\n--- stdout ---\nfatal: wrong stream",
+        );
+        result.content.push(UserContent::text("--- stderr [old] ---\n---\nbuilding\n0 errors\n0 failed\nfailed: 0\nerror: real failure"));
+        assert_eq!(format_error_preview(&result), "error: real failure");
+        assert_eq!(
+            diagnostic_line("exit_scope: cmd\n(no output captured)\nbody"),
+            "body"
+        );
+        assert_eq!(diagnostic_line("10 errors\nfailed: 2"), "10 errors");
+        assert_eq!(
+            diagnostic_line(&("info\n".repeat(40) + "fatal: late")),
+            "info"
+        );
+        let more = format!(
+            "--- stderr ---\n{}--- stderr [history] ---\nfatal: second",
+            "info\n".repeat(41)
+        );
+        assert_eq!(diagnostic_line(&more), "fatal: second");
+        assert!(!error_signal("0 errors, 0 failed; failed: 0"));
+        assert!(error_signal("10 errors, 0 failed"));
+        assert!(error_signal("0 failed; ENOENT"));
+        result.tool_name = "read_file".into();
+        assert_eq!(format_error_preview(&result), "exit_code: 2");
+    }
     fn mk_result(name: &str, is_error: bool, text: &str) -> ToolResultMessage {
         ToolResultMessage {
             check: None,
@@ -896,4 +1024,8 @@ mod tests {
         );
         assert!(preview.contains("more diff line(s)"), "{preview}");
     }
+}
+
+pub fn allows_error_excerpt(name: &str) -> bool {
+    matches!(name, "shell" | "proc_start" | "proc_poll")
 }

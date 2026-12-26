@@ -15,6 +15,7 @@ use std::sync::Arc;
 // ============================================================================
 
 struct ActiveRunState {
+    owner: Option<elfin_ir::goal::Owner>,
     run_cancel: CancelToken,
     steer_queue: VecDeque<Vec<UserContent>>,
     steer_notify: Arc<tokio::sync::Notify>,
@@ -36,6 +37,7 @@ enum SessionSlot {
 /// single-source `max_sessions` admission + optional LRU eviction, and RAII slot cleanup so a
 /// `session_id` can never become permanently stuck as busy.
 pub(crate) struct AcquireRunParams<'a> {
+    pub owner: Option<elfin_ir::goal::Owner>,
     pub session_id: &'a str,
     pub may_create: bool,
     pub run_cancel: CancelToken,
@@ -167,6 +169,7 @@ impl SessionCoordinator {
         params: AcquireRunParams<'_>,
     ) -> EngineResult<SessionRunGuard> {
         let AcquireRunParams {
+            owner,
             session_id,
             may_create,
             run_cancel,
@@ -190,6 +193,7 @@ impl SessionCoordinator {
             active.insert(
                 session_id.to_string(),
                 SessionSlot::Running(ActiveRunState {
+                    owner,
                     run_cancel,
                     steer_queue: VecDeque::new(),
                     steer_notify: Arc::new(tokio::sync::Notify::new()),
@@ -250,6 +254,7 @@ impl SessionCoordinator {
             self.lock_active().insert(
                 session_id.to_string(),
                 SessionSlot::Running(ActiveRunState {
+                    owner,
                     run_cancel,
                     steer_queue: VecDeque::new(),
                     steer_notify: Arc::new(tokio::sync::Notify::new()),
@@ -272,6 +277,10 @@ impl SessionCoordinator {
         }
     }
 
+    pub(crate) fn completely_idle(&self) -> bool {
+        self.lock_active().is_empty()
+    }
+
     pub(crate) fn slot_state(&self, session_id: &str) -> SessionSlotState {
         match self.lock_active().get(session_id) {
             None => SessionSlotState::Idle,
@@ -291,6 +300,9 @@ impl SessionCoordinator {
             let Some(SessionSlot::Running(state)) = active.get_mut(session_id) else {
                 return Err(EngineError::session_not_found(session_id));
             };
+            if state.owner.is_some() {
+                return Err(EngineError::session_busy(session_id));
+            }
             if state.steer_queue.len() >= state.max_steer_queue {
                 return Err(EngineError::queue_full(session_id, state.max_steer_queue));
             }
@@ -376,8 +388,22 @@ impl SessionCoordinator {
     }
 
     pub(crate) fn cancel_session(&self, session_id: &str) -> CancelOutcome {
+        self.cancel_matching(session_id, None)
+    }
+
+    pub(crate) fn cancel_attempt(&self, owner: &elfin_ir::goal::Owner) -> CancelOutcome {
+        self.cancel_matching(&owner.session_id, Some(owner))
+    }
+
+    fn cancel_matching(
+        &self,
+        session_id: &str,
+        owner: Option<&elfin_ir::goal::Owner>,
+    ) -> CancelOutcome {
         let token = match self.lock_active().get(session_id) {
-            Some(SessionSlot::Running(s)) => Some(s.run_cancel.clone()),
+            Some(SessionSlot::Running(s)) if s.owner.as_ref() == owner => {
+                Some(s.run_cancel.clone())
+            }
             _ => None,
         };
         match token {
@@ -670,6 +696,7 @@ mod tests {
 
         let mut guard = coord
             .try_acquire_run(AcquireRunParams {
+                owner: None,
                 session_id: "s1",
                 may_create: true,
                 run_cancel: CancelToken::new(),
@@ -709,6 +736,7 @@ mod tests {
         store.append("kept", 0, Default::default()).await.unwrap();
         let admit = |session_id| {
             coord.try_acquire_run(AcquireRunParams {
+                owner: None,
                 session_id,
                 may_create: true,
                 run_cancel: CancelToken::new(),
@@ -791,6 +819,7 @@ mod tests {
         assert!(coord.admission_gate.try_lock().is_ok());
         let admit = |session_id| {
             coord.try_acquire_run(AcquireRunParams {
+                owner: None,
                 session_id,
                 may_create: true,
                 run_cancel: CancelToken::new(),
@@ -831,6 +860,7 @@ mod tests {
         store.append("old", 0, Default::default()).await.unwrap();
         let admit = || {
             coord.try_acquire_run(AcquireRunParams {
+                owner: None,
                 session_id: "new",
                 may_create: true,
                 run_cancel: CancelToken::new(),

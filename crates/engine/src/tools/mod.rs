@@ -719,19 +719,18 @@ pub(crate) async fn execute_single_tool_with_deltas(
     let after_fut = env
         .tool_policy
         .after_tool(auth.tool_ctx, output, auth.tool_cancel.clone());
-    let after_res = match tokio::time::timeout_at(after_deadline, after_fut).await {
-        Ok(res) => res,
+    let after_res = tokio::time::timeout_at(after_deadline, after_fut).await;
+    let outcome_unknown = !matches!(&after_res, Ok(Ok(_)));
+    let mut output = match after_res {
+        Ok(Ok(shaped)) => shaped,
         Err(_) => {
             auth.tool_cancel.cancel();
-            Ok(ToolExecutionOutput::err_text(format!(
+            ToolExecutionOutput::err_text(format!(
                 "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy timed out (fail-closed); do not blindly repeat side-effecting calls",
                 call.name
-            )))
+            ))
         }
-    };
-    let mut output = match after_res {
-        Ok(shaped) => shaped,
-        Err(err) => ToolExecutionOutput::err_text(elfin_ir::redact_secrets_in_text(&format!(
+        Ok(Err(err)) => ToolExecutionOutput::err_text(elfin_ir::redact_secrets_in_text(&format!(
             "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy failed (fail-closed): {err}; do not blindly repeat side-effecting calls",
             call.name
         ))),
@@ -803,6 +802,9 @@ pub(crate) async fn execute_single_tool_with_deltas(
     };
     let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
     let mut result = build_tool_result(call, output, env.clock, true, duration_ms);
+    if outcome_unknown {
+        result.message.error_kind = Some(elfin_ir::ToolErrorKind::OutcomeUnknown);
+    }
     result.message.skill = skill_receipt;
     result.message.file_reads = file_reads;
     result.hook_records = hook_records;

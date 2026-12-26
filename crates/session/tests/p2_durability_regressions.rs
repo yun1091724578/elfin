@@ -652,6 +652,9 @@ fn recovery_state_persists_across_turns_reloads_vacuums_forks_and_legacy_journal
         .unwrap()
         .expect("reloaded vacuumed");
     assert_eq!(after_vacuum.version, v3);
+    // The prefix was fully visible and contained no tool results. Once it is
+    // dropped, a positive tracking record distinguishes this from legacy data.
+    rec_state.effects_tracked = Some(true);
     assert_eq!(after_vacuum.recovery, rec_state);
 
     // 5. Fork of vacuumed session preserves recovery state.
@@ -659,7 +662,7 @@ fn recovery_state_persists_across_turns_reloads_vacuums_forks_and_legacy_journal
     let forked_vac = store.load("rec-fork-vac").unwrap().expect("forked vac");
     assert_eq!(forked_vac.recovery, rec_state);
 
-    // 6. Explicit clear via `Some(SessionRecoveryState::default())` clears persisted state.
+    // 6. Clear model recovery flags without discarding Session-owned facts.
     store
         .append(
             sid,
@@ -675,7 +678,13 @@ fn recovery_state_persists_across_turns_reloads_vacuums_forks_and_legacy_journal
         .load(sid)
         .unwrap()
         .expect("cleared");
-    assert!(cleared.recovery.is_empty());
+    assert_eq!(
+        cleared.recovery,
+        SessionRecoveryState {
+            effects_tracked: Some(true),
+            ..Default::default()
+        }
+    );
 }
 
 #[test]

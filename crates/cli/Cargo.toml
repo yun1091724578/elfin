@@ -11,6 +11,9 @@ description = "Minimal Corin CLI/TUI plugin and binary entry point for elfin"
 name = "elfin"
 path = "src/main.rs"
 
+[features]
+driver-experiment = ["elfin-host/driver-experiment"]
+
 [dependencies]
 elfin-fs.workspace = true
 elfin-ir.workspace = true

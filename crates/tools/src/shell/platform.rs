@@ -444,7 +444,6 @@ pub(crate) fn format_shell_output(
     stderr: &str,
     direct: bool,
     signal: Option<elfin_ir::TestOutputSignal>,
-    sandbox_report: Option<&elfin_ir::SandboxStatusReport>,
 ) -> String {
     let scope = if direct {
         "process"
@@ -470,11 +469,8 @@ pub(crate) fn format_shell_output(
         out.push_str(stderr.trim_end_matches(['\r', '\n']));
     }
     if let Some(exit_code) = exit_code {
-        if let Some(hint) = sandbox_report.and_then(|report| {
-            super::diagnostics::sandbox_denial_hint(exit_code, stdout, stderr, report)
-        }) {
-            out.push_str(&hint);
-        } else if !direct {
+        // The service attaches sandbox guidance and approval metadata together.
+        if !direct {
             out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
         }
     }

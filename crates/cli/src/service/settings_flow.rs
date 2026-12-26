@@ -1,13 +1,13 @@
 use super::core::CliService;
+use super::quick_actions::{ModelPickOutcome, ProfileMenuOutcome};
 use crate::commands::{SettingsCommand, SettingsField};
 use crate::config::{validate_api_name, ProviderPreset, ResolvedUiMode};
 use crate::editor::sanitize_terminal_text;
 use crate::render::HeaderState;
 use crate::render::Renderer;
-use crate::settings::switch_settings_provider;
 use crate::settings::{
-    build_live_provider_config, load_settings_sync, redact_api_key, save_settings_sync,
-    settings_match_target_scope, CliSettings,
+    build_live_provider_config_with_options, load_settings_sync, redact_api_key,
+    settings_match_target_scope, update_settings_sync, CliSettings, SettingsPatch,
 };
 use corin::core::{run_blocking_io, CancelToken};
 use std::path::Path;
@@ -71,6 +71,8 @@ impl CliService {
         } else {
             CliSettings::default()
         };
+        settings.fill_from_active_profile();
+        let disk = settings.current_as_profile();
         let cli_preset = self
             .config
             .provider
@@ -79,23 +81,14 @@ impl CliService {
         if !settings_match_target_scope(&settings, cli_preset, self.config.base_url.as_deref())
             .unwrap_or(false)
         {
-            let preserved_mcp = settings.mcp_servers;
-            let preserved_spill = settings.spill_dir;
-            let preserved_profiles = settings.profiles;
-            let preserved_active_profile = settings.active_profile;
-            let preserved_perm = settings.permission_mode;
-            let preserved_web = settings.web;
-            let preserved_projects = settings.projects;
-            let preserved_skills = settings.skills;
-            settings = CliSettings::default();
-            settings.mcp_servers = preserved_mcp;
-            settings.spill_dir = preserved_spill;
-            settings.profiles = preserved_profiles;
-            settings.active_profile = preserved_active_profile;
-            settings.permission_mode = preserved_perm;
-            settings.web = preserved_web;
-            settings.projects = preserved_projects;
-            settings.skills = preserved_skills;
+            settings.active_profile = None;
+            settings.provider = None;
+            settings.api = None;
+            settings.base_url = None;
+            settings.api_key = None;
+            settings.api_key_env = None;
+            settings.model = None;
+            settings.reasoning = None;
         }
         if let Some(cli_provider) = self.config.provider.as_deref() {
             settings.provider = Some(cli_provider.to_string());
@@ -113,55 +106,104 @@ impl CliService {
         if current_model != "default" {
             settings.model = Some(current_model.to_string());
         }
+        if self.config.connection_overridden_by_cli {
+            let preset = settings.preset();
+            if self
+                .runtime_api_key
+                .as_ref()
+                .is_some_and(|key| Some(key) != disk.api_key.as_ref())
+                || settings.api_key_env != disk.api_key_env
+                || settings.model.as_deref().unwrap_or(preset.default_model())
+                    != disk.model.as_deref().unwrap_or(preset.default_model())
+                || settings.api.as_deref().unwrap_or(preset.default_api())
+                    != disk.api.as_deref().unwrap_or(preset.default_api())
+            {
+                settings.active_profile = None;
+            }
+        }
         settings.reasoning = self.config.reasoning;
         settings
     }
 
+    pub(crate) fn credential_warning(settings: &CliSettings) -> Option<String> {
+        use crate::provider_config::{resolve_credential, Credential};
+        match resolve_credential(settings.api_key.as_deref(), settings.api_key_env.as_deref()) {
+            Ok(Credential::ExplicitMissingEnv(var)) => Some(format!("Missing environment variable ${{{var}}}. Set it before launch or use /settings setup.")),
+            Err(e) => Some(e),
+            _ => None,
+        }
+    }
+
     pub(crate) fn settings_have_key(&self, settings: &CliSettings) -> bool {
-        if let Some(raw) = settings
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-                return std::env::var(var)
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
+        use crate::provider_config::{default_env, resolve_credential, Credential};
+        match resolve_credential(settings.api_key.as_deref(), settings.api_key_env.as_deref()) {
+            Ok(Credential::Resolved(_)) => true,
+            Ok(Credential::Unconfigured) => {
+                default_env(settings.preset(), settings.effective_base_url())
+                    .is_none_or(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
             }
-            return true;
+            _ => false,
         }
-        if let Some(env_var) = settings
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return std::env::var(env_var)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-        }
-        let preset = settings
-            .provider
-            .as_deref()
-            .and_then(|p| ProviderPreset::parse(p).ok())
-            .unwrap_or(ProviderPreset::DeepSeek);
-        std::env::var(preset.default_api_key_env())
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
+    }
+
+    pub(super) async fn persist_patch(
+        &self,
+        patch: SettingsPatch,
+    ) -> Result<Option<CliSettings>, String> {
+        let Some(path) = self.config.settings_path.clone() else {
+            return Ok(None);
+        };
+        run_blocking_io(CancelToken::new(), move |_| {
+            update_settings_sync(Path::new(&path), |disk| disk.apply_patch(&patch))
+        })
+        .await
+        .map_err(|e| format!("save settings failed: {e:?}"))?
+        .map(Some)
     }
 
     pub(crate) async fn apply_and_persist_settings(
         &self,
-        prev: &CliSettings,
-        next: &CliSettings,
-        prev_runtime_key: Option<&str>,
-        next_runtime_key: Option<&str>,
-        current_model: &mut String,
-        header: &mut HeaderState,
+        session: &mut SettingsSession<'_>,
+        renderer: &Renderer,
+        patch: SettingsPatch,
     ) -> Result<String, String> {
+        let prev = &*session.active;
+        let mut next = prev.clone();
+        next.apply_patch(&patch)?;
+        let origin_changed = matches!(
+            &patch,
+            SettingsPatch::SetBaseUrl { .. } | SettingsPatch::ConfigureSetup { .. }
+        ) && crate::settings::base_url_origin_changed(
+            prev.effective_base_url(),
+            next.effective_base_url(),
+        );
+        let clear_runtime = origin_changed
+            || match &patch {
+                SettingsPatch::SwitchProvider { preset } => *preset != prev.preset(),
+                SettingsPatch::SetBaseUrl {
+                    clear_credentials, ..
+                } => *clear_credentials,
+                SettingsPatch::ConfigureSetup {
+                    clear_credentials,
+                    provider_changed,
+                    new_api_key,
+                    ..
+                } => *clear_credentials || *provider_changed || new_api_key.is_some(),
+                SettingsPatch::SetCredential { .. }
+                | SettingsPatch::ClearCredential { .. }
+                | SettingsPatch::ActivateProfile { .. }
+                | SettingsPatch::UpsertProfile { activate: true, .. } => true,
+                _ => false,
+            };
+        let prev_runtime_key = session.runtime_api_key.as_deref();
+        let next_runtime_key = if clear_runtime {
+            None
+        } else {
+            prev_runtime_key
+        };
+        let current_model = &mut *session.current_model;
         let prev_effective = Self::effective_settings(prev, prev_runtime_key);
-        let next_effective = Self::effective_settings(next, next_runtime_key);
+        let next_effective = Self::effective_settings(&next, next_runtime_key);
         let prev_provider_name = prev_effective
             .provider
             .as_deref()
@@ -186,41 +228,60 @@ impl CliService {
 
         let ca_cert = self.config.ca_cert_path.as_deref();
         let prev_provider_cfg =
-            build_live_provider_config(&prev_effective, &prev_aliases, ca_cert).ok();
-        let provider_cfg = build_live_provider_config(&next_effective, &next_aliases, ca_cert)?;
+            build_live_provider_config_with_options(&prev_effective, &prev_aliases, ca_cert, true)
+                .ok();
+        let provider_cfg =
+            build_live_provider_config_with_options(&next_effective, &next_aliases, ca_cert, true)?;
         let effective_model = provider_cfg
             .default_model
             .clone()
             .unwrap_or_else(|| preset.default_model().to_string());
 
-        if let Some(updater) = &self.provider_config_updater {
-            updater(provider_cfg).await?;
+        let saves_connection = matches!(
+            &patch,
+            SettingsPatch::ConfigureSetup { .. }
+                | SettingsPatch::SwitchProvider { .. }
+                | SettingsPatch::ActivateProfile { .. }
+                | SettingsPatch::UpsertProfile { activate: true, .. }
+        );
+        let commit = async {
+            if let Some(updater) = &self.provider_config_updater {
+                updater(provider_cfg).await?;
+            }
+            self.persist_patch(patch).await
         }
-
-        if let Some(path) = self.config.settings_path.as_deref() {
-            let p = path.to_string();
-            let cloned = next.clone();
-            let save_res = run_blocking_io(CancelToken::new(), move |_| {
-                save_settings_sync(Path::new(&p), &cloned)
-            })
-            .await;
-            let err_msg = match save_res {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e),
-                Err(e) => Some(format!("save settings failed: {e:?}")),
-            };
-            if let Some(e) = err_msg {
-                if let (Some(updater), Some(rollback_cfg)) =
+        .await;
+        match commit {
+            Ok(Some(disk)) => {
+                // Archives must be built from persisted fields, never from CLI defaults or keys.
+                next.profiles = disk.profiles;
+                if saves_connection {
+                    *session.connection_detached = false;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if let (Some(updater), Some(rollback)) =
                     (&self.provider_config_updater, prev_provider_cfg)
                 {
-                    let _ = updater(rollback_cfg).await;
+                    updater(rollback)
+                        .await
+                        .map_err(|e| format!("{err}; provider rollback failed: {e}"))?;
                 }
-                return Err(e);
+                return Err(err);
             }
         }
-
+        *session.active = next;
+        if clear_runtime {
+            *session.runtime_api_key = None;
+        }
+        if origin_changed {
+            renderer.render_info(
+                "Base URL origin changed. Cleared previous credentials for this connection.",
+            );
+        }
         *current_model = effective_model.clone();
-        header.model = effective_model;
+        session.header.model = effective_model;
 
         let loc = self.config.settings_path.as_deref().unwrap_or("in-memory");
         Ok(loc.to_string())
@@ -269,7 +330,17 @@ impl CliService {
                 .unwrap_or(false);
             format!("${{{env_var}}} ({})", if set { "set" } else { "unset" })
         } else {
-            let env_var = preset.default_api_key_env();
+            let Some(env_var) =
+                crate::provider_config::default_env(preset, settings.effective_base_url())
+            else {
+                return (
+                    preset.name().to_string(),
+                    api,
+                    base_url,
+                    "(not set)".to_string(),
+                    model,
+                );
+            };
             let set = std::env::var(env_var)
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
@@ -344,7 +415,7 @@ impl CliService {
             "settings ({path}):\n  profile:  {profile_desc} ({} saved)\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n  reasoning: {reasoning_desc}\n  access:   {}\n  perm:     {perm_desc}\n  ca_cert:  {ca_desc}\n  {sandbox_desc}\n\n\
             Usage (changes apply immediately and save to settings.json):\n  \
             /settings                        Interactive menu (profiles, provider, model, api, perm)\n  \
-            /settings setup                  Interactive wizard (base_url, api_key, model)\n  \
+            /settings setup                  Interactive wizard (provider, api, base_url, api_key, model)\n  \
             /settings profile [name]         Manage or switch saved model profiles\n  \
             /settings provider [name]        deepseek | openai | anthropic | openrouter | moonshot\n  \
             /settings model [id]             Pick or set default model\n  \
@@ -407,6 +478,7 @@ impl CliService {
 
 pub(crate) struct SettingsSession<'a> {
     pub(crate) active: &'a mut CliSettings,
+    pub(crate) connection_detached: &'a mut bool,
     pub(crate) runtime_api_key: &'a mut Option<String>,
     pub(crate) current_model: &'a mut String,
     pub(crate) header: &'a mut HeaderState,
@@ -422,7 +494,6 @@ impl CliService {
     ) -> Result<bool, String> {
         let active_settings = &mut *session.active;
         let runtime_api_key = &mut *session.runtime_api_key;
-        let current_model = &mut *session.current_model;
         let header = &mut *session.header;
 
         let display_settings =
@@ -458,99 +529,70 @@ impl CliService {
             .as_deref()
             .unwrap_or_else(|| preset.default_api());
 
-        let mut next = active_settings.clone();
-        let mut clears_runtime_key = false;
-
-        let changed = match field {
-            SettingsField::Profile => {
-                let did = self.manage_profiles_menu(&mut next, cancel).await?;
-                if did {
-                    clears_runtime_key = true;
-                }
-                did
-            }
-            SettingsField::Provider => match self.select_provider_menu(preset, cancel).await? {
-                Some(p) => {
-                    next.preserve_current_profile_if_untracked();
-                    if let Some(saved) = next
-                        .profiles
-                        .keys()
-                        .find(|k| {
-                            next.profiles[*k]
-                                .provider
-                                .as_deref()
-                                .is_some_and(|pv| pv.eq_ignore_ascii_case(p.name()))
-                        })
-                        .cloned()
-                    {
-                        next.apply_profile(&saved)?;
-                        clears_runtime_key = true;
-                    } else if switch_settings_provider(&mut next, p) {
-                        next.active_profile = None;
-                        clears_runtime_key = true;
-                    }
-                    true
-                }
-                None => false,
-            },
-            SettingsField::Model => match self
-                .pick_model_interactive(cur_model, &next, cancel.clone())
+        let expected_active_profile = active_settings.active_profile.clone();
+        let patch = match field {
+            SettingsField::Profile => match self
+                .manage_profiles_menu(active_settings, cancel)
                 .await?
             {
-                super::quick_actions::ModelPickOutcome::SwitchProfile(name) => {
-                    next.apply_profile(&name)?;
-                    clears_runtime_key = true;
-                    true
+                ProfileMenuOutcome::Activated(name) => {
+                    Some(SettingsPatch::ActivateProfile { name })
                 }
-                super::quick_actions::ModelPickOutcome::SwitchModel(m) => {
-                    next.model = Some(m);
-                    next.sync_active_profile();
-                    true
-                }
-                super::quick_actions::ModelPickOutcome::AddProfile => {
-                    let added = self
-                        .run_add_profile_wizard(&mut next, cancel)
-                        .await?
-                        .is_some();
-                    if added {
-                        clears_runtime_key = true;
-                    }
-                    added
-                }
-                super::quick_actions::ModelPickOutcome::Cancelled => false,
+                ProfileMenuOutcome::Added(patch) => Some(*patch),
+                ProfileMenuOutcome::Deleted(name) => Some(SettingsPatch::DeleteProfile { name }),
+                ProfileMenuOutcome::Cancelled => None,
             },
-            SettingsField::Api => match self.select_api_menu(cur_api, cancel).await? {
-                Some(v) => {
-                    next.api = Some(v);
-                    next.sync_active_profile();
-                    true
+            SettingsField::Provider => {
+                self.select_provider_menu(preset, cancel)
+                    .await?
+                    .map(|preset| {
+                        if let Some((name, _)) = active_settings.profiles.iter().find(|(_, p)| {
+                            p.provider
+                                .as_deref()
+                                .is_some_and(|pv| pv.eq_ignore_ascii_case(preset.name()))
+                        }) {
+                            SettingsPatch::ActivateProfile { name: name.clone() }
+                        } else {
+                            SettingsPatch::SwitchProvider { preset }
+                        }
+                    })
+            }
+            SettingsField::Model => match self
+                .pick_model_interactive(cur_model, active_settings, cancel.clone())
+                .await?
+            {
+                ModelPickOutcome::SwitchProfile(name) => {
+                    Some(SettingsPatch::ActivateProfile { name })
                 }
-                None => false,
+                ModelPickOutcome::SwitchModel(model) => Some(SettingsPatch::SetModel {
+                    expected_active_profile,
+                    model,
+                }),
+                ModelPickOutcome::AddProfile => {
+                    self.run_add_profile_wizard(active_settings, cancel).await?
+                }
+                ModelPickOutcome::Cancelled => None,
             },
-            SettingsField::BaseUrl => match self
+            SettingsField::Api => {
+                self.select_api_menu(cur_api, cancel)
+                    .await?
+                    .map(|api| SettingsPatch::SetApi {
+                        expected_active_profile,
+                        api,
+                    })
+            }
+            SettingsField::BaseUrl => self
                 .prompt_setting_field("base_url", &cur_url, cancel)
                 .await?
-            {
-                Some(v) => {
-                    next.base_url = Some(v);
-                    next.sync_active_profile();
-                    true
-                }
-                None => false,
-            },
-            SettingsField::ApiKey => match self
+                .map(|url| active_settings.base_url_patch(url)),
+            SettingsField::ApiKey => self
                 .prompt_secret_field("api_key", &cur_key, cancel)
                 .await?
-            {
-                Some(v) => {
-                    next.api_key = Some(v);
-                    next.api_key_env = None;
-                    next.sync_active_profile();
-                    clears_runtime_key = true;
-                    true
-                }
-                None => false,
-            },
+                .map(|key| SettingsPatch::SetCredential {
+                    expected_active_profile,
+                    api_key: Some(key),
+                    api_key_env: None,
+                }),
             SettingsField::PermissionMode => {
                 const MODES: &[elfin_ir::PermissionMode] = &[
                     elfin_ir::PermissionMode::Auto,
@@ -578,35 +620,129 @@ impl CliService {
                         ));
                         return Ok(true);
                     }
-                    None => false,
+                    None => None,
                 }
             }
         };
+        let Some(patch) = patch else { return Ok(false) };
+        let loc = self
+            .apply_and_persist_settings(session, renderer, patch)
+            .await?;
+        renderer.render_info(&format!(
+            "saved settings to {loc} (model={})",
+            session.current_model
+        ));
+        Ok(true)
+    }
 
-        if !changed {
-            return Ok(false);
+    async fn setup_patch(
+        &self,
+        current: &CliSettings,
+        tui: bool,
+        cancel: CancelToken,
+    ) -> Result<SettingsPatch, String> {
+        let label = |en, zh| if tui { crate::ui_text::tr(en, zh) } else { en };
+        self.io.write_out(label(
+            "Configure settings (Enter keeps the displayed value, Ctrl+C cancels). Use ${ENV_VAR} for a key reference.\n",
+            "连接模型服务，Enter 保留显示值，Ctrl+C 取消。可用 ${环境变量名} 引用密钥。\n",
+        ));
+        let old = current.preset();
+        let preset = self
+            .prompt_setting_field(
+                label("1/5 provider", "1/5 服务商"),
+                old.name(),
+                cancel.clone(),
+            )
+            .await?
+            .as_deref()
+            .map(ProviderPreset::parse)
+            .transpose()?
+            .unwrap_or(old);
+        let provider_changed = old != preset;
+        let default_api = if provider_changed {
+            preset.default_api()
+        } else {
+            current
+                .api
+                .as_deref()
+                .unwrap_or_else(|| preset.default_api())
+        };
+        let api = self
+            .prompt_setting_field(
+                label("2/5 api", "2/5 接口协议"),
+                default_api,
+                cancel.clone(),
+            )
+            .await?
+            .unwrap_or_else(|| default_api.into());
+        validate_api_name(&api)?;
+        let default_url = if provider_changed {
+            preset.default_base_url()
+        } else {
+            current.effective_base_url()
+        };
+        let base_url = self
+            .prompt_setting_field(
+                label("3/5 base_url", "3/5 服务地址"),
+                &elfin_ir::redact_url(default_url),
+                cancel.clone(),
+            )
+            .await?
+            .unwrap_or_else(|| default_url.into());
+        if elfin_provider::config::canonical_endpoint(&base_url).is_none() {
+            return Err("invalid base_url".into());
         }
-        let next_rk = if clears_runtime_key {
+        let clear_credentials = provider_changed
+            || crate::settings::base_url_origin_changed(current.effective_base_url(), &base_url);
+        let key_display = if clear_credentials {
             None
         } else {
-            runtime_api_key.as_deref()
-        };
-        let loc = self
-            .apply_and_persist_settings(
-                active_settings,
-                &next,
-                runtime_api_key.as_deref(),
-                next_rk,
-                current_model,
-                header,
+            current.api_key.as_deref().map(redact_api_key).or_else(|| {
+                current
+                    .api_key_env
+                    .as_ref()
+                    .map(|name| format!("${{{name}}}"))
+            })
+        }
+        .unwrap_or_else(|| "(not set)".into());
+        let new_api_key = self
+            .prompt_secret_field(
+                label("4/5 api_key", "4/5 密钥"),
+                &key_display,
+                cancel.clone(),
             )
             .await?;
-        *active_settings = next;
-        if clears_runtime_key {
-            *runtime_api_key = None;
+        if let Some(key) = &new_api_key {
+            elfin_provider::config::validate_env_placeholder_syntax(key)?;
         }
-        renderer.render_info(&format!("saved settings to {loc} (model={current_model})"));
-        Ok(true)
+        let default_model = if provider_changed {
+            preset.default_model()
+        } else {
+            current
+                .model
+                .as_deref()
+                .unwrap_or_else(|| preset.default_model())
+        };
+        let model = self
+            .prompt_setting_field(
+                label("5/5 model", "5/5 模型"),
+                default_model,
+                cancel.clone(),
+            )
+            .await?
+            .unwrap_or_else(|| default_model.into());
+        if cancel.is_cancelled() || self.lifecycle_cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        Ok(SettingsPatch::ConfigureSetup {
+            preset,
+            provider_changed,
+            api,
+            base_url,
+            clear_credentials,
+            new_api_key,
+            model,
+        })
     }
 
     pub(crate) async fn handle_settings(
@@ -736,24 +872,14 @@ impl CliService {
                                 }
                             }
                         } else {
-                            let mut next = session.active.clone();
-                            next.api_key = None;
-                            next.api_key_env = None;
-                            next.sync_active_profile();
+                            let patch = SettingsPatch::ClearCredential {
+                                expected_active_profile: session.active.active_profile.clone(),
+                            };
                             match self
-                                .apply_and_persist_settings(
-                                    session.active,
-                                    &next,
-                                    session.runtime_api_key.as_deref(),
-                                    None,
-                                    session.current_model,
-                                    session.header,
-                                )
+                                .apply_and_persist_settings(session, renderer, patch)
                                 .await
                             {
                                 Ok(loc) => {
-                                    *session.active = next;
-                                    *session.runtime_api_key = None;
                                     renderer.render_info(&format!(
                                         "cleared saved api_key (saved to {loc})"
                                     ));
@@ -782,11 +908,9 @@ impl CliService {
         }
         let active_settings = &mut *session.active;
         let runtime_api_key = &mut *session.runtime_api_key;
-        let current_model = &mut *session.current_model;
         let header = &mut *session.header;
-        // Validate edits on a copy and only publish after provider update and persistence.
-        let mut next = active_settings.clone();
-        let (summary, clear_runtime) = match cmd {
+        let expected_active_profile = active_settings.active_profile.clone();
+        let (summary, patch) = match cmd {
             SettingsCommand::Menu | SettingsCommand::EditField(_) => return,
             SettingsCommand::Show => {
                 return {
@@ -831,178 +955,56 @@ impl CliService {
                 }
             }
             SettingsCommand::Setup => {
-                return {
-                    if renderer.mode() == ResolvedUiMode::Json {
-                        renderer.render_error(
-                            "/settings setup requires interactive mode (unavailable with --json)",
-                        );
-                        return;
-                    }
-                    let display_settings =
-                        Self::effective_settings(active_settings, runtime_api_key.as_deref());
-                    let preset = display_settings
-                        .provider
-                        .as_deref()
-                        .and_then(|p| ProviderPreset::parse(p).ok())
-                        .unwrap_or(ProviderPreset::DeepSeek);
-                    let cur_url = elfin_ir::redact_url(
-                        display_settings
-                            .base_url
-                            .as_deref()
-                            .unwrap_or_else(|| preset.default_base_url()),
+                if renderer.mode() == ResolvedUiMode::Json {
+                    return renderer.render_error(
+                        "/settings setup requires interactive mode (unavailable with --json)",
                     );
-                    let cur_key = display_settings
-                        .api_key
-                        .as_deref()
-                        .map(redact_api_key)
-                        .or_else(|| {
-                            display_settings
-                                .api_key_env
-                                .as_deref()
-                                .map(|v| format!("${{{v}}}"))
-                        })
-                        .unwrap_or_else(|| "(not set)".to_string());
-                    let cur_model = display_settings
-                        .model
-                        .as_deref()
-                        .unwrap_or_else(|| preset.default_model());
-
-                    let mut next = active_settings.clone();
-                    let mut clears_runtime_key = false;
-                    let tui = renderer.mode() == ResolvedUiMode::Tui;
-                    let label = |name, zh| {
-                        if tui {
-                            crate::ui_text::tr(name, zh)
-                        } else {
-                            name
-                        }
-                    };
-                    self.io.write_out(label(
-                        "Configure settings (press Enter to keep current value):\n",
-                        "\n  连接模型服务   Enter 保留原值   Ctrl+C 取消\n",
-                    ));
-                    if tui {
-                        self.io.write_out(crate::ui_text::tr(
-                            "  Values are saved to settings.json.\n  Use \x24{ENV_VAR} to reference a key instead.\n\n",
-                            "  配置会写入 settings.json。\n  密钥可填 \x24{环境变量名}，避免保存明文。\n\n",
+                }
+                let current = Self::effective_settings(active_settings, runtime_api_key.as_deref());
+                let tui = renderer.mode() == ResolvedUiMode::Tui;
+                match self.setup_patch(&current, tui, cancel).await {
+                    Ok(patch) => ("updated settings".into(), patch),
+                    Err(e) if e == "input closed" || e == "cancelled" => {
+                        return renderer.render_info(crate::ui_text::tr(
+                            "Setup cancelled. Nothing saved.",
+                            "已取消配置，未保存更改。",
                         ));
                     }
-                    self.io.flush();
-                    let url_res = self
-                        .prompt_setting_field(
-                            label("base_url", "1/3 服务地址"),
-                            &cur_url,
-                            cancel.clone(),
-                        )
-                        .await;
-                    let key_res = match url_res {
-                        Ok(v) => {
-                            if let Some(u) = v {
-                                next.base_url = Some(u);
-                            }
-                            self.prompt_secret_field(
-                                label("api_key", "2/3 密钥"),
-                                &cur_key,
-                                cancel.clone(),
-                            )
-                            .await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    let model_res = match key_res {
-                        Ok(v) => {
-                            if let Some(k) = v {
-                                next.api_key = Some(k);
-                                next.api_key_env = None;
-                                clears_runtime_key = true;
-                            }
-                            self.prompt_setting_field(
-                                label("model", "3/3 模型"),
-                                cur_model,
-                                cancel.clone(),
-                            )
-                            .await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    match model_res {
-                        Ok(v) => {
-                            if let Some(m) = v {
-                                next.model = Some(m);
-                            }
-                            next.sync_active_profile();
-                            let next_rk = if clears_runtime_key {
-                                None
-                            } else {
-                                runtime_api_key.as_deref()
-                            };
-                            match self
-                                .apply_and_persist_settings(
-                                    active_settings,
-                                    &next,
-                                    runtime_api_key.as_deref(),
-                                    next_rk,
-                                    current_model,
-                                    header,
-                                )
-                                .await
-                            {
-                                Ok(loc) => {
-                                    *active_settings = next;
-                                    if clears_runtime_key {
-                                        *runtime_api_key = None;
-                                    }
-                                    renderer.render_info(&format!(
-                                        "updated settings ({loc}): model={current_model}"
-                                    ));
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                        Err(e) if tui && (e == "input closed" || e == "cancelled") => renderer
-                            .render_info(crate::ui_text::tr(
-                                "Setup cancelled. Nothing saved.",
-                                "已取消配置，未保存更改。",
-                            )),
-                        Err(e) => renderer.render_error(&e),
-                    }
+                    Err(e) => return renderer.render_error(&e),
                 }
             }
-            SettingsCommand::UseProfile(name) => {
-                if let Err(e) = next.apply_profile(&name) {
-                    return renderer.render_error(&e);
-                }
-                (format!("profile={name}"), true)
-            }
-            SettingsCommand::SetBaseUrl(url) => {
-                let summary = format!("base_url={}", elfin_ir::redact_url(&url));
-                next.base_url = Some(url);
-                next.sync_active_profile();
-                (summary, false)
-            }
-            SettingsCommand::SetApiKey(key) => {
-                let summary = format!("api_key={}", redact_api_key(&key));
-                next.api_key = Some(key);
-                next.api_key_env = None;
-                next.sync_active_profile();
-                (summary, true)
-            }
-            SettingsCommand::SetModel(model) => {
-                let summary = format!("model={model}");
-                next.model = Some(model);
-                next.sync_active_profile();
-                (summary, false)
-            }
+            SettingsCommand::UseProfile(name) => (
+                format!("profile={name}"),
+                SettingsPatch::ActivateProfile { name },
+            ),
+            SettingsCommand::SetBaseUrl(base_url) => (
+                format!("base_url={}", elfin_ir::redact_url(&base_url)),
+                active_settings.base_url_patch(base_url),
+            ),
+            SettingsCommand::SetApiKey(key) => (
+                format!("api_key={}", redact_api_key(&key)),
+                SettingsPatch::SetCredential {
+                    expected_active_profile,
+                    api_key: Some(key),
+                    api_key_env: None,
+                },
+            ),
+            SettingsCommand::SetModel(model) => (
+                format!("model={model}"),
+                SettingsPatch::SetModel {
+                    expected_active_profile,
+                    model,
+                },
+            ),
             SettingsCommand::SetProvider(raw) => {
                 let preset = match ProviderPreset::parse(&raw) {
                     Ok(preset) => preset,
                     Err(e) => return renderer.render_error(&e),
                 };
-                let changed = switch_settings_provider(&mut next, preset);
-                if changed {
-                    next.active_profile = None;
-                }
-                (format!("provider={}", preset.name()), changed)
+                (
+                    format!("provider={}", preset.name()),
+                    SettingsPatch::SwitchProvider { preset },
+                )
             }
             SettingsCommand::SetApi(api) => {
                 if let Err(e) = validate_api_name(&api) {
@@ -1014,9 +1016,13 @@ impl CliService {
                     return renderer.render_error(&hint);
                 }
                 let summary = format!("api={api}");
-                next.api = Some(api);
-                next.sync_active_profile();
-                (summary, false)
+                (
+                    summary,
+                    SettingsPatch::SetApi {
+                        expected_active_profile,
+                        api,
+                    },
+                )
             }
             SettingsCommand::SetPermissionMode(raw) => {
                 let Some(pm) = elfin_ir::PermissionMode::parse_cli(&raw) else {
@@ -1031,33 +1037,18 @@ impl CliService {
                 }
                 return;
             }
-            SettingsCommand::ClearApiKey => {
-                next.api_key = None;
-                next.api_key_env = None;
-                next.sync_active_profile();
-                ("cleared saved api_key".into(), true)
-            }
+            SettingsCommand::ClearApiKey => (
+                "cleared saved api_key".into(),
+                SettingsPatch::ClearCredential {
+                    expected_active_profile,
+                },
+            ),
         };
-        let key = runtime_api_key.as_deref();
-        let next_key = if clear_runtime { None } else { key };
         match self
-            .apply_and_persist_settings(
-                active_settings,
-                &next,
-                key,
-                next_key,
-                current_model,
-                header,
-            )
+            .apply_and_persist_settings(session, renderer, patch)
             .await
         {
-            Ok(loc) => {
-                *active_settings = next;
-                if clear_runtime {
-                    *runtime_api_key = None;
-                }
-                renderer.render_info(&format!("{summary} (saved to {loc})"));
-            }
+            Ok(loc) => renderer.render_info(&format!("{summary} (saved to {loc})")),
             Err(e) => renderer.render_error(&e),
         }
     }

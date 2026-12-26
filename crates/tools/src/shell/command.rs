@@ -72,7 +72,7 @@ pub(crate) fn validate_shell_invocation(
             || (cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")))
         {
             return Err(
-                "argv requires a single executable in `command` without embedded quotes or newlines (e.g. command=\"python\", argv=[\"-m\", \"pytest\"]); Windows batch scripts require shell mode"
+                "argv requires a single executable in `command` without embedded quotes or newlines (e.g. command=\"python\", argv=[\"-m\", \"pytest\"]); explicit Windows .cmd/.bat paths require shell mode, or use bare npm/npx or node.exe with argv"
                     .to_string(),
             );
         }

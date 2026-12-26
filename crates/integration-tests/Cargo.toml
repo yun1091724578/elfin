@@ -7,6 +7,7 @@ license-file.workspace = true
 publish = false
 
 [dev-dependencies]
+elfin-driver.workspace = true
 elfin-engine.workspace = true
 elfin-provider.workspace = true
 elfin-context.workspace = true
@@ -16,7 +17,7 @@ elfin-web.workspace = true
 elfin-skills.workspace = true
 elfin-permission.workspace = true
 elfin-hooks.workspace = true
-elfin-host.workspace = true
+elfin-host = { workspace = true, features = ["driver-probes"] }
 elfin-contracts.workspace = true
 elfin-ir.workspace = true
 corin.workspace = true

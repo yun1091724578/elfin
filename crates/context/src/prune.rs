@@ -919,15 +919,30 @@ fn truncate_text_for_overflow(text: &mut String, max_block_bytes: usize) {
     text.truncate(floor_char_boundary(text, max_block_bytes));
 }
 
+pub(crate) fn latest_real_user(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|m| {
+        matches!(
+            m,
+            Message::User {
+                synthetic: false,
+                ..
+            }
+        )
+    })
+}
+
 pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes: usize) {
     let drop_images = max_block_bytes <= 512;
-    for msg in messages {
+    let protected = latest_real_user(messages);
+    for (index, msg) in messages.iter_mut().enumerate() {
         match msg {
             Message::User { content, .. } => {
                 for item in content {
                     match item {
                         UserContent::Text { text } => {
-                            truncate_text_for_overflow(text, max_block_bytes);
+                            if Some(index) != protected {
+                                truncate_text_for_overflow(text, max_block_bytes);
+                            }
                         }
                         UserContent::Image(_) if drop_images => {
                             *item = UserContent::text("[image omitted due to context overflow]");

@@ -5,7 +5,8 @@ use crate::error::{run_blocking_io, SessionStoreError, SessionStoreResult};
 use crate::jsonl::JsonlSessionStore;
 use corin::core::{CancelToken, ErrorPayload};
 use corin::CallContext;
-use elfin_contracts::SessionContract;
+use elfin_contracts::{SessionContract, SessionControl};
+use elfin_ir::goal::*;
 use elfin_ir::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse,
@@ -360,5 +361,134 @@ impl SessionContract for SessionService {
         })
         .await
         .map_err(to_abi_error_payload)
+    }
+}
+
+// An independent key and handler checks keep ordinary session@1 grants from
+// inheriting any goal capability, even without a host interceptor.
+impl SessionService {
+    async fn restricted<T: Send + 'static>(
+        &self,
+        ctx: CallContext,
+        plugin: Option<&str>,
+        write: bool,
+        op: impl FnOnce(&JsonlSessionStore, &CancelToken) -> SessionStoreResult<T> + Send + 'static,
+    ) -> Result<T, Box<ErrorPayload>> {
+        let caller = ctx.caller();
+        let allowed = match plugin {
+            Some(name) => !caller.is_root && caller.plugin == name,
+            None => caller.is_root,
+        };
+        if !allowed {
+            return Err(Box::new(
+                ErrorPayload::new("restricted session operation")
+                    .with_code("session.forbidden")
+                    .with_category("permission")
+                    .with_certainty("not_executed")
+                    .with_retry("never"),
+            ));
+        }
+        let store = self.store.clone();
+        let token = ctx.cancel().clone();
+        let pre = token.is_cancelled();
+        run_blocking_io(token, move |c| op(&store, c))
+            .await
+            .map_err(|e| Box::new(to_abi_error_payload_with_cancel_certainty(e, write && !pre)))
+    }
+}
+
+#[corin::service_impl]
+impl SessionControl for SessionService {
+    async fn goal_load(
+        &self,
+        ctx: CallContext,
+        req: SessionLoadRequest,
+    ) -> std::result::Result<GoalView, ErrorPayload> {
+        self.restricted(ctx, Some("elfin-driver"), false, move |s, c| {
+            s.control().goal_load(&req.session_id, c)
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn goal_cas(
+        &self,
+        ctx: CallContext,
+        req: GoalCas,
+    ) -> std::result::Result<GoalRecord, ErrorPayload> {
+        self.restricted(ctx, Some("elfin-driver"), true, move |s, c| {
+            s.control().goal_cas(req, c)
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn ordinary(
+        &self,
+        ctx: CallContext,
+        req: SessionLoadRequest,
+    ) -> std::result::Result<bool, ErrorPayload> {
+        self.restricted(ctx, Some("elfin-engine"), false, move |s, c| {
+            s.control().ordinary(&req.session_id, c).map(|()| true)
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn controlled_read(
+        &self,
+        ctx: CallContext,
+        req: ControlledRead,
+    ) -> std::result::Result<elfin_ir::goal::Admission, ErrorPayload> {
+        self.restricted(ctx, Some("elfin-engine"), false, move |s, c| {
+            s.control().controlled_read(&req, c)
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn controlled_append(
+        &self,
+        ctx: CallContext,
+        req: ControlledAppend,
+    ) -> std::result::Result<SessionAppendResponse, ErrorPayload> {
+        self.restricted(ctx, Some("elfin-engine"), true, move |s, c| {
+            s.controlled_append(req, c)
+                .map(|version| SessionAppendResponse { version })
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn confirm_effect(
+        &self,
+        ctx: CallContext,
+        req: ConfirmEffect,
+    ) -> std::result::Result<SessionAppendResponse, ErrorPayload> {
+        self.restricted(ctx, Some("elfin-engine"), true, move |s, c| {
+            s.confirm_effect(req, c)
+                .map(|version| SessionAppendResponse { version })
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn diagnose_tail(
+        &self,
+        ctx: CallContext,
+        req: SessionLoadRequest,
+    ) -> std::result::Result<TailProof, ErrorPayload> {
+        self.restricted(ctx, None, false, move |s, c| {
+            s.control().diagnose_tail(&req.session_id, c)
+        })
+        .await
+        .map_err(|e| *e)
+    }
+    async fn repair_tail(
+        &self,
+        ctx: CallContext,
+        req: TailProof,
+    ) -> std::result::Result<SessionAppendResponse, ErrorPayload> {
+        self.restricted(ctx, None, true, move |s, c| {
+            s.control()
+                .repair_tail(&req, c)
+                .map(|version| SessionAppendResponse { version })
+        })
+        .await
+        .map_err(|e| *e)
     }
 }

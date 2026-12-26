@@ -78,9 +78,9 @@ impl AdaptiveThrottle {
         if self.len == 0 {
             return MIN_FRAME_INTERVAL;
         }
-        let mut buf: Vec<Duration> = self.samples[..self.len].to_vec();
-        buf.sort_unstable();
-        let median = buf[buf.len() / 2];
+        let mut buf = self.samples;
+        buf[..self.len].sort_unstable();
+        let median = buf[self.len / 2];
         median
             .saturating_mul(2)
             .clamp(MIN_FRAME_INTERVAL, MAX_FRAME_INTERVAL)
@@ -328,7 +328,14 @@ impl LiveRegion {
     fn sync_external_clear(&mut self) {
         if take_live_region_cleared_externally() {
             self.prev = PrevRegion::default();
+            // The later diff check must also allow the first repaint after a clear.
+            self.throttle.last_render = None;
         }
+    }
+
+    pub(crate) fn can_skip_throttled_frame(&mut self, now: Instant) -> bool {
+        self.sync_external_clear();
+        !self.throttle.should_render(now)
     }
 
     /// Build the escape sequence to clear the active region (without touching scrollback).
@@ -463,6 +470,12 @@ mod tests {
         assert_eq!(th.interval(), MIN_FRAME_INTERVAL);
         assert!(!th.should_render(t0 + Duration::from_millis(5)));
         assert!(th.should_render(t0 + Duration::from_millis(16)));
+
+        // A partially populated history uses only recorded samples and the upper median.
+        th.record(t0, Duration::from_millis(30));
+        assert_eq!(th.interval(), Duration::from_millis(60));
+        th.record(t0, Duration::from_millis(20));
+        assert_eq!(th.interval(), Duration::from_millis(40));
 
         for _ in 0..5 {
             th.record(t0, Duration::from_millis(80));

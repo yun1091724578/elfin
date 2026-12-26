@@ -266,7 +266,16 @@ pub(crate) async fn run_tool_phase(
     }
 
     let outcome = execute_tool_phase(env, turn, &complete_calls, state).await;
+    let unknown =
+        state.journal.controlled.is_some() && outcome.ordered_results.iter().any(is_unknown);
     state.journal.stage_tool_results(outcome.ordered_results);
+    if unknown && outcome.interrupted.is_none() {
+        state.journal.flush_delta_terminal_best_effort().await;
+        return TurnDirective::Failed {
+            error: crate::error::EngineError::protocol("tool outcome requires verification"),
+            partial: None,
+        };
+    }
 
     match outcome.interrupted {
         Some(ToolInterrupt::Cancelled) => {
@@ -392,7 +401,7 @@ async fn execute_tool_phase(
                     state,
                 )
                 .await;
-                if interrupt.is_some() {
+                if interrupt.is_some() || hold_dispatch(state, &results) {
                     break;
                 }
             }
@@ -472,21 +481,25 @@ async fn execute_barrier_segment(
     let steer_notify = env.coordinator.steer_notify(env.cfg.session_id);
 
     while next_idx < seg.calls.len() || !in_flight.is_empty() {
-        fill_dispatch_window(
-            env,
-            turn,
-            seg,
-            concurrency_limit,
-            &mut DispatchWindowState {
-                next_idx: &mut next_idx,
-                in_flight: &mut in_flight,
-                started_at,
-                interrupted: &mut interrupted,
-            },
-            state,
-            Some(&delta_tx),
-        )
-        .await;
+        // Drain already launched peers. No further tool may start after an
+        // unknown effect, including a later segment in this same model turn.
+        if !hold_dispatch(state, results) {
+            fill_dispatch_window(
+                env,
+                turn,
+                seg,
+                concurrency_limit,
+                &mut DispatchWindowState {
+                    next_idx: &mut next_idx,
+                    in_flight: &mut in_flight,
+                    started_at,
+                    interrupted: &mut interrupted,
+                },
+                state,
+                Some(&delta_tx),
+            )
+            .await;
+        }
 
         if matches!(
             interrupted,
@@ -801,16 +814,7 @@ async fn handle_segment_selection(
             let fallback = if steer_woken.contains(&idx) {
                 make_steer_wait_interrupted_result(call, env.clock.as_ref())
             } else {
-                ToolResultMessage::new(
-                    call.id.clone(),
-                    call.name.clone(),
-                    vec![UserContent::text(format!(
-                        "tool `{}` execution task terminated unexpectedly",
-                        call.name
-                    ))],
-                    true,
-                    env.clock.now_ms(),
-                )
+                lost_result(call, env.clock.as_ref())
             };
             state
                 .sink
@@ -830,6 +834,20 @@ async fn handle_segment_selection(
     }
 }
 
+fn is_unknown(result: &ToolResultMessage) -> bool {
+    result.error_kind == Some(elfin_ir::ToolErrorKind::OutcomeUnknown)
+}
+fn hold_dispatch(state: &RunState, results: &[Option<ToolResultMessage>]) -> bool {
+    state.journal.controlled.is_some() && results.iter().flatten().any(is_unknown)
+}
+fn lost_result(call: &PendingCall, clock: &dyn Clock) -> ToolResultMessage {
+    make_outcome_unknown_result(
+        call,
+        Duration::ZERO,
+        "execution task terminated without a result",
+        clock,
+    )
+}
 fn retain_grace_result(exec: &ExecutedToolResult) -> bool {
     if !exec.cancelled {
         return true;
@@ -1030,4 +1048,30 @@ async fn drain_in_flight_on_abort(
         .await;
     }
     in_flight.clear();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropped_tool_sender_is_not_an_ordinary_failure() {
+    let (tx, rx) = oneshot::channel();
+    let tool = InFlightTool {
+        idx: 0,
+        steer_interruptible: false,
+        cancel: CancelToken::new(),
+        rx,
+        completed: false,
+    };
+    drop(tx);
+    let (idx, result) = tool.await;
+    assert!(result.is_none());
+    let call = PendingCall {
+        index: idx,
+        id: "write1".into(),
+        name: "write".into(),
+        arguments: serde_json::json!({}),
+        parse_error: None,
+    };
+    let result = lost_result(&call, &crate::session::SystemClock);
+    assert!(is_unknown(&result));
+    assert_eq!(result.tool_call_id, "write1");
 }

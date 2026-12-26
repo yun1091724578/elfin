@@ -1,7 +1,7 @@
 //! Collapsible turn-trace items (`thinking` and `tool call` process steps) for `elfin-cli`.
 //!
 //! By default, model thinking and tool-call steps render as compact single-line collapsed
-//! summaries (`▸ [#N] ...`), tool execution results are never rendered, and model intermediate
+//! summaries (`▸ [#N] ...`), failed shell tools can retain bounded diagnostics, and model intermediate
 //! and final conclusions render in full. Users can click items inside the interactive fold
 //! inspector (`Ctrl+O` / `/expand`) or run `/expand <id>` to inspect a thinking block or tool
 //! invocation details on demand.
@@ -14,6 +14,38 @@ use std::collections::VecDeque;
 /// Maximum number of collapsible trace items retained in memory per interactive session.
 pub const MAX_FOLD_ITEMS: usize = 200;
 
+pub const MAX_TOOL_ERROR_EXCERPT_BYTES: usize = 6 * 1024;
+
+pub use crate::tool_display::allows_error_excerpt;
+
+pub fn format_tool_error_excerpt(raw: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let clean = elfin_ir::redact_secrets_in_text(&sanitize_terminal_text(
+        &elfin_ir::redact_secrets_in_text(raw),
+    ));
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    const RESERVE: usize = 80;
+    if clean.len() <= max_bytes || max_bytes <= RESERVE {
+        return Some(clean[..clean.floor_char_boundary(max_bytes)].into());
+    }
+    let budget = max_bytes - RESERVE;
+    let head = clean.floor_char_boundary(budget / 3);
+    let tail = clean.ceil_char_boundary(clean.len() - (budget - budget / 3));
+    let mut excerpt = format!(
+        "{}\n… [diagnostic excerpt truncated: omitted {} bytes] …\n{}",
+        &clean[..head],
+        tail - head,
+        &clean[tail..]
+    );
+    excerpt.truncate(excerpt.floor_char_boundary(max_bytes));
+    Some(excerpt)
+}
+
 /// Maximum bytes of pretty-printed tool arguments retained for on-demand expansion.
 pub const MAX_TOOL_ARGS_DETAIL_BYTES: usize = 4096;
 
@@ -24,6 +56,8 @@ pub const MAX_THINKING_DETAIL_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolCallDetails {
     pub outcome_summary: Option<String>,
+    pub error_preview: Option<String>,
+    pub error_excerpt: Option<String>,
     pub diff_lines: Vec<String>,
 }
 
@@ -41,14 +75,15 @@ pub enum FoldKind {
         args_preview: String,
         is_error: bool,
         outcome_summary: Option<String>,
+        error_preview: Option<String>,
+        error_excerpt: Option<String>,
         diff_lines: Vec<String>,
     },
 }
 
 /// A single collapsible item stored for on-demand expansion.
 ///
-/// Tool execution outputs/results are intentionally excluded — only thinking text and
-/// tool-call invocation details (name, call ID, arguments, status) are stored.
+/// Only failed shell and process tools can retain an output excerpt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldItem {
     pub id: usize,
@@ -94,7 +129,7 @@ impl FoldItem {
         }
     }
 
-    /// Lines shown when the user expands this item (never includes tool execution output).
+    /// Lines shown when the user expands this item.
     pub fn detail_lines(&self) -> Vec<String> {
         match &self.kind {
             FoldKind::Thinking { .. } => {
@@ -111,6 +146,7 @@ impl FoldItem {
                 call_id,
                 is_error,
                 outcome_summary,
+                error_excerpt,
                 diff_lines,
                 ..
             } => {
@@ -131,6 +167,10 @@ impl FoldItem {
                     for line in trimmed.lines() {
                         lines.push(format!("  {line}"));
                     }
+                }
+                if let Some(excerpt) = error_excerpt {
+                    lines.push("error output:".into());
+                    lines.extend(excerpt.lines().map(|line| format!("  {line}")));
                 }
                 if !diff_lines.is_empty() {
                     lines.push("diff:".to_string());
@@ -233,6 +273,11 @@ impl FoldStore {
                 args_preview: args_preview.to_string(),
                 is_error,
                 outcome_summary: details.outcome_summary,
+                error_preview: details.error_preview.filter(|_| is_error),
+                error_excerpt: details
+                    .error_excerpt
+                    .filter(|_| is_error && allows_error_excerpt(name))
+                    .and_then(|raw| format_tool_error_excerpt(&raw, MAX_TOOL_ERROR_EXCERPT_BYTES)),
                 diff_lines: details.diff_lines,
             },
             truncate_utf8(&args_pretty, MAX_TOOL_ARGS_DETAIL_BYTES),
@@ -276,6 +321,102 @@ pub fn format_collapsed_line<F>(item: &FoldItem, mode: ResolvedUiMode, style: F)
 where
     F: Fn(&str, &str) -> String,
 {
+    format_collapsed_line_with_width(
+        item,
+        mode,
+        crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w)),
+        style,
+    )
+}
+fn failure_body(
+    head: &str,
+    preview: &str,
+    summary: Option<&str>,
+    error: &str,
+    budget: usize,
+) -> String {
+    use crate::editor::{clamp_banner_line, display_width};
+    let rem = budget.saturating_sub(display_width(head));
+    let min = (rem / 2).max(16).min(rem).min(display_width(error));
+    let cap = rem.saturating_sub(min + 2);
+    let state = summary.unwrap_or_default();
+    let cmd = preview
+        .strip_suffix(state)
+        .and_then(|s| s.strip_suffix(" · "))
+        .or_else(|| {
+            preview
+                .strip_prefix(state)
+                .and_then(|s| s.strip_prefix(" · "))
+        })
+        .unwrap_or(if preview == state { "" } else { preview });
+    let cmd = cmd.strip_prefix("command=").unwrap_or(cmd);
+    // Reserve enough room to show the executable instead of just the field label.
+    let cmd_min = if cmd.is_empty() {
+        0
+    } else {
+        3 + display_width(cmd).min(7)
+    };
+    let state_cap = cap.saturating_sub(cmd_min);
+    // Background summaries can put a long command in parentheses *before*
+    // the exit status. Preserve that status before shortening the duration.
+    let state = if display_width(state) > state_cap {
+        let status = state
+            .rsplit_once(" exited(")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(code, _)| format!("exited({code})"));
+        status.unwrap_or_else(|| {
+            state
+                .split_once(" (")
+                .map_or(state, |(short, _)| short)
+                .to_owned()
+        })
+    } else {
+        state.to_owned()
+    };
+    let state = if display_width(&state) > state_cap {
+        // Prefer the numeric exit code to a clipped tool name on narrow terminals.
+        if let Some((_, code)) = state.split_once(" exit=") {
+            let code = code.split_whitespace().next().unwrap_or_default();
+            if cap >= 5 + code.len() {
+                format!("exit={code}")
+            } else {
+                code.to_owned()
+            }
+        } else {
+            state
+        }
+    } else {
+        state
+    };
+    let state = clamp_banner_line(&state, cap);
+    let cmd = clamp_banner_line(
+        cmd,
+        cap.saturating_sub(display_width(&state) + if state.is_empty() { 0 } else { 3 }),
+    );
+    let context = match (cmd.is_empty(), state.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{cmd}: "),
+        (true, false) => format!("{state}: "),
+        (false, false) => format!("{cmd} · {state}: "),
+    };
+    clamp_banner_line(
+        &format!(
+            "{head}{context}{}",
+            crate::tool_display::sanitize_line(error)
+        ),
+        budget,
+    )
+}
+
+pub fn format_collapsed_line_with_width<F>(
+    item: &FoldItem,
+    mode: ResolvedUiMode,
+    cols: usize,
+    style: F,
+) -> String
+where
+    F: Fn(&str, &str) -> String,
+{
     match (&item.kind, mode) {
         (FoldKind::Thinking { .. }, ResolvedUiMode::Tui) => {
             let summary = item.header_summary();
@@ -290,6 +431,8 @@ where
                 name,
                 args_preview,
                 is_error,
+                outcome_summary,
+                error_preview,
                 ..
             },
             ResolvedUiMode::Tui,
@@ -303,11 +446,13 @@ where
             let label = crate::ui_text::action(&clean);
             let preview = crate::tool_display::sanitize_line(args_preview);
             let preview = preview.strip_prefix("path=").unwrap_or(&preview);
-            let cols = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w));
-            let body = crate::editor::clamp_banner_line(
-                &format!("{label}  #{id}  {preview}", id = item.id),
-                cols.saturating_sub(5),
-            );
+            let head = format!("{label}  #{}  ", item.id);
+            let budget = cols.saturating_sub(5);
+            let body = if let Some(error) = error_preview.as_deref().filter(|_| *is_error) {
+                failure_body(&head, preview, outcome_summary.as_deref(), error, budget)
+            } else {
+                crate::editor::clamp_banner_line(&format!("{head}{preview}"), budget)
+            };
             format!(
                 "  {} {}\n",
                 style(color, mark),
@@ -325,11 +470,19 @@ where
         ) => {
             let clean_name = sanitize_terminal_text(name);
             let tag = if *is_error { "[tool err]" } else { "[tool ok]" };
-            let suffix = if args_preview.is_empty() {
+            let mut suffix = if args_preview.is_empty() {
                 String::new()
             } else {
                 format!(" {}", sanitize_terminal_text(args_preview))
             };
+            if let FoldKind::ToolCall {
+                error_preview: Some(error),
+                ..
+            } = &item.kind
+            {
+                suffix.push_str(if suffix.is_empty() { " " } else { ": " });
+                suffix.push_str(&crate::tool_display::sanitize_line(error));
+            }
             format!("  ▸ [#{}] {tag} {clean_name}{suffix}\n", item.id)
         }
     }
@@ -386,6 +539,74 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn narrow_failure_shows_executable_and_exit_code_before_duration() {
+        let error = "error[E0308]: expected String, found usize · 类型不匹配";
+        for cols in [40, 60, 80, 120] {
+            let body = failure_body(
+                "Shell  #123  ",
+                "command=cargo test -p 中文示例 --locked · shell exit=101 (1.2s)",
+                Some("shell exit=101 (1.2s)"),
+                error,
+                cols - 5,
+            );
+            assert!(
+                body.contains("101") && body.contains("error[E0308]"),
+                "{body}"
+            );
+            if cols >= 60 {
+                assert!(body.contains("cargo"), "{body}");
+            }
+            assert!(crate::editor::display_width(&body) <= cols - 5);
+        }
+    }
+    #[test]
+    fn excerpt_limits_and_display_budget() {
+        let raw = "首".repeat(3000) + "\x1b[31m尾";
+        for n in [0, 1, 3, 79, 80, 81, 100, 6144] {
+            let text = format_tool_error_excerpt(&raw, n).unwrap_or_default();
+            assert!(text.len() <= n && !text.contains('\x1b'));
+            if n > 82 {
+                assert!(text.contains("omitted") && text.ends_with('尾'));
+            }
+        }
+        for (name, failed, allowed) in [
+            ("read_file", true, false),
+            ("shell", false, false),
+            ("proc_start", true, true),
+            ("proc_poll", true, true),
+            ("shell", true, true),
+        ] {
+            let mut item = FoldStore::new().push_tool_call_with_details(
+                name,
+                "id",
+                &"长命令".repeat(40),
+                String::new(),
+                failed,
+                ToolCallDetails {
+                    outcome_summary: Some("shell exit=101 (1.2s)".into()),
+                    error_preview: Some("fatal: 错误".into()),
+                    error_excerpt: Some(raw.clone()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                item.detail_lines().join("\n").contains("error output:"),
+                allowed
+            );
+            item.id = 123;
+            for w in [10, 40, 60, 80, 120] {
+                let line =
+                    format_collapsed_line_with_width(&item, ResolvedUiMode::Tui, w, |_, s| {
+                        s.into()
+                    });
+                assert!(crate::editor::display_width(line.trim_end()) <= w);
+                if failed && w >= 40 {
+                    assert!(line.contains("fatal:"), "{line}");
+                }
+            }
+        }
+    }
     #[test]
     fn fold_store_records_thinking_and_tool_calls_without_tool_outputs() {
         let store = FoldStore::new();

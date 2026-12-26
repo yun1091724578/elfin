@@ -5,6 +5,44 @@
 #[cfg(test)]
 mod tests;
 
+#[test]
+fn startup_mode_precedence_is_cli_project_global_then_interactive_default() {
+    use crate::{apply_settings_to_args, CliArgs, CliSettings, ProjectAccessSettings};
+    let startup = |args| {
+        resolve_startup_access(args, Some("ws"), true, true)
+            .unwrap()
+            .0
+            .permission_mode
+    };
+    assert_eq!(
+        startup(CliArgs::default()),
+        PermissionMode::BypassPermissions
+    );
+    let mut settings = CliSettings {
+        permission_mode: Some(PermissionMode::AcceptEdits),
+        ..Default::default()
+    };
+    let mut args = CliArgs::default();
+    apply_settings_to_args(&mut args, &settings).unwrap();
+    assert!(args.permission_mode_from_settings && !args.permission_mode_explicit);
+    assert_eq!(startup(args.clone()), PermissionMode::AcceptEdits);
+    settings.set_project_access(
+        "ws",
+        ProjectAccessSettings {
+            access_profile: Some(AccessProfile::Standard),
+            ..Default::default()
+        },
+    );
+    let mut explicit = args.clone();
+    explicit.permission_mode = PermissionMode::BypassPermissions;
+    explicit.permission_mode_explicit = true;
+    apply_settings_to_args(&mut explicit, &settings).unwrap();
+    apply_saved_project_access(&mut args, "ws", true, &settings);
+    apply_saved_project_access(&mut explicit, "ws", true, &settings);
+    assert_eq!(startup(args), PermissionMode::Auto);
+    assert_eq!(startup(explicit), PermissionMode::BypassPermissions);
+}
+
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{run_blocking_io, BoxFuture, CancelToken, Ctx, Disposable, Fiber};
 use elfin_contracts::PermissionContractClient;
@@ -199,6 +237,28 @@ impl AccessController {
         self
     }
 
+    pub(crate) fn workspace_deny_paths(&self) -> Vec<String> {
+        if let Some(local) = &self.local_tools {
+            return local.config().extra_deny_paths;
+        }
+        if let Some(remote) = &self.remote_tools {
+            return remote.config().extra_deny_paths;
+        }
+        self.tools_fiber
+            .as_ref()
+            .and_then(|fiber| {
+                fiber.resolved()["extra_deny_paths"]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
+    }
+
     /// Last confirmed state. Dispatch and interactive displays use checked_snapshot.
     pub fn snapshot(&self) -> AccessStateSnapshot {
         self.current.lock().state.clone()
@@ -245,16 +305,16 @@ impl AccessController {
             let _lock = lock;
             let canon = crate::trust::canonicalize_workspace_path(&workspace)?;
             let profile = current.state.profile;
-            let mut settings = crate::settings::load_settings_sync(&path)?;
-            settings.set_project_access(
-                &canon,
-                crate::settings::ProjectAccessSettings {
+            let patch = crate::settings::SettingsPatch::SaveProjectAccess {
+                workspace: canon.clone(),
+                entry: crate::settings::ProjectAccessSettings {
                     access_profile: Some(profile),
                     extra_read_dirs: canonical_roots(&current.state.extra_read_dirs)?,
                     extra_write_dirs: canonical_roots(&current.state.extra_write_dirs)?,
                 },
-            );
-            crate::settings::save_settings_sync(&path, &settings)?;
+            };
+            let settings =
+                crate::settings::update_settings_sync(&path, |disk| disk.apply_patch(&patch))?;
             *baseline.lock() = current;
             Ok((canon, profile, settings))
         })
@@ -445,7 +505,9 @@ impl AccessController {
             };
             Self::hot_update(fiber, cfg, "tools").await?;
         } else if let Some(local) = &self.local_tools {
-            local.set_access_posture(host, write, shell);
+            local
+                .set_access_posture(host, write, shell)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(local) = &self.local_tools {
             let sandbox = if next.state.sandbox_status.mode != SandboxModeKind::Off {
@@ -554,11 +616,13 @@ impl AccessController {
         }
         if reset {
             if let (Some(local), Some(roots)) = (&self.local_tools, &access.roots) {
-                local.restore_access_roots(
-                    roots,
-                    &access.state.extra_read_dirs,
-                    &access.state.extra_write_dirs,
-                );
+                local
+                    .restore_access_roots(
+                        roots,
+                        &access.state.extra_read_dirs,
+                        &access.state.extra_write_dirs,
+                    )
+                    .map_err(|e| format!("restore workspace admission: {e}"))?;
             }
         }
         Ok(())
@@ -654,9 +718,11 @@ impl AccessController {
             if abandoned() {
                 return Err("access change cancelled".to_string());
             }
-            if let Some((path, settings)) = save {
+            if let Some((path, _)) = save {
+                let patch =
+                    crate::settings::SettingsPatch::SetPermissionMode(next.state.permission_mode);
                 corin::core::run_tracked_blocking_io(CancelToken::new(), move |_| {
-                    crate::settings::save_settings_sync(&path, &settings)
+                    crate::settings::update_settings_sync(&path, |disk| disk.apply_patch(&patch))
                 })
                 .await
                 .map_err(|e| e.to_string())??;
@@ -867,8 +933,8 @@ pub(crate) fn resolve_startup_access(
         && args.extra_write_dirs.is_empty()
         && args.approval_routing.is_none()
     {
-        let mode_explicit = args.permission_mode_explicit;
-        args.apply_access_profile(AccessProfile::FullAccessBypass, !mode_explicit);
+        let preserve_mode = args.permission_mode_explicit || args.permission_mode_from_settings;
+        args.apply_access_profile(AccessProfile::FullAccessBypass, !preserve_mode);
     }
     args.extra_read_dirs = canonical_roots(&args.extra_read_dirs)?;
     args.extra_write_dirs = canonical_roots(&args.extra_write_dirs)?;

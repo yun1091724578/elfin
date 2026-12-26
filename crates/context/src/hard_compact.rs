@@ -36,6 +36,8 @@ pub(crate) struct HardCompactPlan {
     /// preceding turn sent on the wire so Cache-Safe Fork preserves provider KV-cache alignment and
     /// summarizes unpruned tool outputs.
     pub(crate) live_prefix: Vec<Message>,
+    /// Retry-only summary of a completed exchange after the first user message.
+    pub(crate) exchange_only: bool,
     pub(crate) auth_tail: Vec<Message>,
     pub(crate) new_covered_until: usize,
     pub(crate) existing_pruned_until: usize,
@@ -89,6 +91,7 @@ pub(crate) async fn finish_hard_compact(
 )> {
     let HardCompactPlan {
         live_prefix,
+        exchange_only,
         auth_tail,
         new_covered_until,
         existing_pruned_until,
@@ -146,12 +149,65 @@ pub(crate) async fn finish_hard_compact(
         }
         None => (deterministic_prefix_digest(prefix), None, false),
     };
+    // None means no summary was attempted. For a controlled call preserve the
+    // empty subtotal of an unmetered attempt; Engine treats it as unknown.
+    let summarizer_usage = if summarizer.is_some()
+        && env
+            .live_wire_profile
+            .is_some_and(|p| p.single_summary_request)
+    {
+        Some(summarizer_usage.unwrap_or_default())
+    } else {
+        summarizer_usage
+    };
     let summary_with_files = append_file_tracking_sections(&raw_summary, &file_ops);
     let summary_text = if cfg.preserve_active_skills {
         append_active_skills_section(&summary_with_files, &active_skills)
     } else {
         summary_with_files
     };
+    if exchange_only {
+        let mut messages = auth_tail;
+        messages.push(Message::synthetic_user_text(
+            format!("<tool_exchange_summary>\n{summary_text}\n</tool_exchange_summary>"),
+            0,
+        ));
+        let mut measured = measure_messages_with_options(&messages, estimate_opts);
+        if measured.bytes >= orig_bytes {
+            messages.pop();
+            messages.extend(live_prefix);
+            shrink_extreme_messages(
+                &mut messages,
+                initial_overflow_step_budget(compaction_level),
+            );
+            measured = measure_messages_with_options(&messages, estimate_opts);
+        }
+        let heuristic = measured.tokens.saturating_add(overhead_tokens);
+        return Ok((
+            messages,
+            None,
+            CompactionDecision {
+                stage: if measured.bytes < orig_bytes {
+                    CompactionStage::OverflowShrink
+                } else {
+                    CompactionStage::None
+                },
+                cut_at: None,
+                tokens_before,
+                tokens_after: calibrate_token_count(
+                    heuristic,
+                    orig_heuristic_tokens,
+                    tokens_before,
+                ),
+                heuristic_tokens_after: heuristic,
+                compaction_level,
+                summarizer_degraded,
+                thresholds: Some(thresholds),
+                boundary_deferred: false,
+            },
+            summarizer_usage,
+        ));
+    }
     let summary_ts = auth_tail.first().map(message_timestamp).unwrap_or(0);
     // Preserve Stage 1's folding watermark AND effective min_fold_bytes (128B on overflow,
     // window-scaled on tiny <8K windows, pinned threshold when already pruned) so overflow tail

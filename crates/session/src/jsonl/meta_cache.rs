@@ -16,6 +16,7 @@ const MAX_META_CACHE_ENTRIES: usize = 4096;
 pub(super) struct CachedSessionMeta {
     pub(super) instance: Option<u64>,
     pub(super) version: u64,
+    pub(super) tracked_without_effects: bool,
     pub(super) valid_prefix_bytes: usize,
     pub(super) message_count: usize,
     pub(super) dropped_prefix_messages: usize,
@@ -33,6 +34,7 @@ pub(super) struct CacheWriteUpdate<'a> {
     pub(super) path: &'a Path,
     pub(super) instance: Option<u64>,
     pub(super) version: u64,
+    pub(super) tracked_without_effects: bool,
     pub(super) valid_prefix_bytes: usize,
     pub(super) message_count: usize,
     pub(super) dropped_prefix_messages: usize,
@@ -75,6 +77,8 @@ impl SessionMetaCache {
             CachedSessionMeta {
                 instance: parsed.record.instance,
                 version: parsed.record.version,
+                tracked_without_effects: parsed.record.recovery.effects_tracked == Some(true)
+                    && parsed.record.recovery.effects.is_empty(),
                 valid_prefix_bytes: parsed.valid_prefix_bytes,
                 message_count: parsed.record.messages.len(),
                 dropped_prefix_messages: parsed.dropped_prefix_messages,
@@ -92,6 +96,7 @@ impl SessionMetaCache {
                 update.session_id,
                 CachedSessionMeta {
                     version: update.version,
+                    tracked_without_effects: update.tracked_without_effects,
                     instance: update.instance,
                     valid_prefix_bytes: update.valid_prefix_bytes,
                     message_count: update.message_count,

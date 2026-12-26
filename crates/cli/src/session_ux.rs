@@ -5,6 +5,24 @@ use elfin_ir::{ContentBlock, Message, SessionListResponse, SessionSummary, UserC
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Return verbatim assistant prose, excluding hidden reasoning and tool arguments.
+pub fn latest_assistant_reply_text(messages: &[Message]) -> Option<String> {
+    messages.iter().rev().find_map(|message| {
+        let Message::Assistant(reply) = message else {
+            return None;
+        };
+        let text: String = reply
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!text.trim().is_empty()).then_some(text)
+    })
+}
+
 // Keep the counter independent of clock changes and of the process seed.
 // Mixing a fresh timestamp into each counter can cancel adjacent increments.
 fn session_suffix() -> String {
@@ -378,6 +396,41 @@ mod tests {
         assert!(entries[1].label.contains("2h ago · 14 msgs"));
     }
 
+    #[test]
+    fn copy_retains_indentation_and_skips_empty_replies() {
+        let reply = |parts: &[&str]| {
+            Message::Assistant(elfin_ir::AssistantMessage {
+                content: parts
+                    .iter()
+                    .map(|text| ContentBlock::Text {
+                        text: text.to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
+                    })
+                    .collect(),
+                api: elfin_ir::Api::OpenAiCompletions,
+                provider: "test".into(),
+                model: "demo".into(),
+                usage: Default::default(),
+                stop_reason: elfin_ir::StopReason::Stop,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            })
+        };
+        let msgs = [
+            reply(&["old"]),
+            reply(&["  code\n", "    next\n"]),
+            reply(&["  "]),
+            Message::user_text("continue"),
+        ];
+        assert_eq!(
+            latest_assistant_reply_text(&msgs).as_deref(),
+            Some("  code\n    next\n")
+        );
+        assert_eq!(latest_assistant_reply_text(&msgs[2..]), None);
+    }
     #[test]
     fn recent_recap_skips_project_context_wrappers() {
         let msgs = vec![

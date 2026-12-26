@@ -39,7 +39,10 @@ impl Plugin for SessionPlugin {
     }
 
     fn provision(&self) -> Vec<String> {
-        vec![SESSION_SERVICE_KEY.to_string()]
+        vec![
+            SESSION_SERVICE_KEY.to_string(),
+            elfin_ir::goal::SERVICE_KEY.to_string(),
+        ]
     }
 
     fn config_schema(&self) -> Option<String> {
@@ -88,6 +91,7 @@ impl Plugin for SessionPlugin {
                 .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
             );
             SessionContractService::provide(&ctx, Arc::clone(&service))?;
+            elfin_contracts::SessionControlService::provide(&ctx, Arc::clone(&service))?;
             mounted.publish(&ctx, service)?;
             Ok(())
         })

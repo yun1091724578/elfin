@@ -159,6 +159,7 @@ impl Plugin for EnginePlugin {
         vec![
             TOOLS_SERVICE_KEY.to_string(),
             SESSION_SERVICE_KEY.to_string(),
+            elfin_ir::goal::SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
             elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             PERMISSION_SERVICE_KEY.to_string(),
@@ -303,6 +304,11 @@ impl Plugin for EnginePlugin {
             engine.run_prompt = run_prompt;
             let service = Arc::new(engine);
             EngineContractService::provide(&ctx, Arc::clone(&service))?;
+            if service.is_persistent_session_store()
+                && ctx.get(elfin_ir::goal::SERVICE_KEY).is_some()
+            {
+                elfin_contracts::EngineControlService::provide(&ctx, Arc::clone(&service))?;
+            }
             mounted.publish(&ctx, service)?;
             Ok(())
         })

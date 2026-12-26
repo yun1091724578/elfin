@@ -125,6 +125,9 @@ impl WebError {
             "web_code": self.code,
             "retryable": self.retryable,
         });
+        if let Some(ms) = self.retry_after_ms {
+            detail["retry_after_ms"] = json!(ms);
+        }
         if let Some(status) = self.status {
             detail["status"] = json!(status);
         }

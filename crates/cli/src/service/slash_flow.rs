@@ -5,77 +5,75 @@ use super::core::{engine_error_message, CliService};
 use crate::commands::{help_text, parse_reasoning_level, SlashCommand};
 use crate::config::{resolve_ui_mode, ResolvedUiMode};
 use crate::render::{HeaderState, Renderer};
+use crate::settings::SettingsPatch;
 use corin::core::{run_blocking_io, CancelToken};
 use elfin_engine::{RunRequest, UserContent};
 
-/// Maximum output bytes attached to the next prompt from a `!cmd` local quick shell run (32 KiB).
-pub(crate) const MAX_LOCAL_SHELL_ATTACH_BYTES: usize = 32 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LocalShellAttachment {
-    pub(crate) text: String,
-    pub(crate) secrets_redacted: bool,
-    pub(crate) truncated: bool,
+fn resolve_image_path(raw: &str, workspace: Option<&str>) -> Result<std::path::PathBuf, String> {
+    use std::path::Path;
+    let path = Path::new(raw);
+    let bytes = raw.as_bytes();
+    let drive = bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic();
+    let windows = raw.replace('/', "\\");
+    if raw.is_empty()
+        || raw.contains('\0')
+        || windows.starts_with(r"\\.\")
+        || windows.starts_with(r"\\?\")
+        || (drive && !matches!(bytes.get(2), Some(b'/' | b'\\')))
+        || (raw.starts_with('\\') && !raw.starts_with(r"\\"))
+    {
+        return Err("invalid or ambiguous /image path".into());
+    }
+    if path.is_absolute() {
+        return Ok(path.into());
+    }
+    if path.has_root() {
+        return Err("use a fully qualified absolute /image path".into());
+    }
+    let Some(workspace) = workspace else {
+        return Ok(path.into());
+    };
+    if workspace.trim().is_empty() {
+        return Err("empty image workspace".into());
+    }
+    let root = Path::new(workspace)
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve image workspace: {e}"))?;
+    let hint = "use an explicit absolute path to attach an image outside the workspace";
+    let file = root
+        .join(path)
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace image: {e}; {hint}"))?;
+    if !file.starts_with(&root) {
+        return Err(hint.into());
+    }
+    Ok(file)
 }
 
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
+fn combine_unapplied_steers_and_draft(
+    queued: &[Vec<UserContent>],
+    rejected: &[String],
+    draft: Option<&str>,
+    prefill: Option<&str>,
+) -> (String, usize, usize) {
+    let mut parts = Vec::new();
+    let mut other = 0;
+    for block in queued.iter().flatten() {
+        match block {
+            UserContent::Text { text } => parts.push(text.as_str()),
+            _ => other += 1,
+        }
     }
-    i
+    parts.extend(rejected.iter().map(String::as_str));
+    parts.extend(draft);
+    parts.retain(|s| !s.trim().is_empty());
+    let count = parts.len();
+    parts.extend(prefill.filter(|s| !s.trim().is_empty()));
+    (parts.join("\n"), count, other)
 }
 
-fn ceil_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
-fn cap_head_tail_utf8(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text.to_string(), false);
-    }
-    if max_bytes < 64 {
-        let end = floor_char_boundary(text, max_bytes);
-        return (text[..end].to_string(), true);
-    }
-    let marker_reserve = 64usize;
-    let budget = max_bytes.saturating_sub(marker_reserve);
-    let head_budget = budget / 2;
-    let tail_budget = budget - head_budget;
-    let head_end = floor_char_boundary(text, head_budget);
-    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
-    let omitted = tail_start.saturating_sub(head_end);
-    (
-        format!(
-            "{}\n... [truncated {omitted} bytes] ...\n{}",
-            &text[..head_end],
-            &text[tail_start..]
-        ),
-        true,
-    )
-}
-
-/// Redact secrets from both `cmd` and `output` and cap attached output bytes before injecting
-/// local `!cmd` shell context into the next LLM turn.
-pub(crate) fn format_local_shell_attachment(
-    cmd: &str,
-    output: &str,
-    max_output_bytes: usize,
-) -> LocalShellAttachment {
-    let redacted_cmd = elfin_ir::redact_secrets_in_text(cmd);
-    let redacted_output = elfin_ir::redact_secrets_in_text(output);
-    let secrets_redacted = redacted_cmd != cmd || redacted_output != output;
-    let (capped_output, truncated) = cap_head_tail_utf8(&redacted_output, max_output_bytes);
-    LocalShellAttachment {
-        text: format!("$ {redacted_cmd}\n{capped_output}"),
-        secrets_redacted,
-        truncated,
-    }
-}
+mod attachment;
+pub(crate) use attachment::{format_local_shell_attachment, MAX_LOCAL_SHELL_ATTACH_BYTES};
 
 /// Transient output belongs to one conversation, even when the renderer is reused.
 #[derive(Default)]
@@ -103,9 +101,10 @@ pub(super) struct InteractiveState {
     pub(super) header: HeaderState,
     pub(super) history_path: Option<std::path::PathBuf>,
     pub(super) history: Vec<String>,
-    pub(super) workspace_files: Vec<String>,
-    pub(super) workspace_files_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>>,
+    pub(super) workspace_file_index: crate::editor::WorkspaceFileIndex,
+    pub(super) workspace_scan_cancel: Option<CancelToken>,
     pub(super) active_settings: crate::settings::CliSettings,
+    pub(super) connection_detached: bool,
     pub(super) runtime_api_key: Option<String>,
     pub(super) view: ConversationView,
     pub(super) interactive_cancel: CancelToken,
@@ -152,33 +151,70 @@ where
 }
 
 impl CliService {
+    pub(super) fn blocked_by_credential(state: &InteractiveState) -> bool {
+        let effective =
+            Self::effective_settings(&state.active_settings, state.runtime_api_key.as_deref());
+        if let Some(warning) = Self::credential_warning(&effective) {
+            state.renderer.render_error(&warning);
+            return true;
+        }
+        false
+    }
+
     pub(super) async fn run_interactive_turn(
         &self,
-        renderer: &Renderer,
-        current_model: &str,
+        state: &mut InteractiveState,
         req: RunRequest,
-        header: &mut HeaderState,
-        last_assistant_reply: &mut String,
-        cancel: Option<CancelToken>,
     ) -> u8 {
-        let summary = self
-            .run_with_renderer(renderer, Some(current_model), req, cancel)
-            .await;
-        for content in summary.unconsumed_steers.iter().flatten() {
-            if let elfin_ir::UserContent::Text { text } = content {
-                renderer.render_info(&format!("Unapplied input (resend manually): {text}"));
-            }
+        if Self::blocked_by_credential(state) {
+            return 1;
         }
-        if let Some(draft) = self.io.take_pending_steer_draft() {
-            renderer.render_info("preserved unfinished steer draft in prompt");
-            self.io.set_prompt_prefill(Some(draft));
+        let renderer = &state.renderer;
+        let (summary, _) =
+            run_cancellable_by_sigint(&state.interactive_cancel, &mut state.sigint_rx, |cancel| {
+                self.run_with_renderer(renderer, Some(&state.current_model), req, Some(cancel))
+            })
+            .await;
+        let header = &mut state.header;
+        let draft = self.io.take_pending_steer_draft();
+        let tty = self.io.is_tty();
+        if !summary.unconsumed_steers.is_empty()
+            || !summary.rejected_steers.is_empty()
+            || draft.is_some()
+        {
+            let prefill = if tty {
+                self.io.take_prompt_prefill()
+            } else {
+                None
+            };
+            let (merged, count, other) = combine_unapplied_steers_and_draft(
+                &summary.unconsumed_steers,
+                &summary.rejected_steers,
+                draft.as_deref(),
+                prefill.as_deref(),
+            );
+            if tty && !merged.is_empty() {
+                self.io.set_prompt_prefill(Some(merged));
+                if count > 0 {
+                    renderer.render_info(&format!(
+                        "restored {count} unapplied input(s) to prompt draft"
+                    ));
+                }
+            } else if count > 0 {
+                renderer.render_info(&format!("{count} unapplied input(s); resend manually"));
+            }
+            if other > 0 {
+                renderer.render_info(&format!(
+                    "{other} non-text block(s) not applied; reattach manually"
+                ));
+            }
         }
         header.total_turns += summary.stats.turns;
         header.total_in += summary.stats.input_tokens;
         header.total_out += summary.stats.output_tokens;
         header.total_cache_read += summary.stats.cache_read_tokens;
         if !summary.assistant_text.trim().is_empty() {
-            *last_assistant_reply = summary.assistant_text;
+            state.view.reply = summary.assistant_text;
         }
         summary.exit_code
     }
@@ -307,27 +343,27 @@ impl CliService {
             }
             SlashCommand::Reasoning(Some(raw)) => match parse_reasoning_level(&raw) {
                 Ok(next) => {
+                    let label = next.map(|r| r.as_str()).unwrap_or("default");
+                    let saved_note = if state.connection_detached {
+                        " (session-only: launched with temporary CLI override)"
+                    } else {
+                        let patch = SettingsPatch::SetReasoning {
+                            expected_active_profile: state.active_settings.active_profile.clone(),
+                            reasoning: next,
+                        };
+                        match self.persist_patch(patch).await {
+                            Ok(Some(_)) => " (saved)",
+                            Ok(None) => "",
+                            Err(e) => {
+                                state
+                                    .renderer
+                                    .render_error(&format!("failed saving reasoning setting: {e}"));
+                                return SlashOutcome::Continue;
+                            }
+                        }
+                    };
                     state.active_settings.reasoning = next;
                     state.active_settings.sync_active_profile();
-                    let label = next.map(|r| r.as_str()).unwrap_or("default");
-                    let mut saved_note = "";
-                    if let Some(path) = self.config.settings_path.as_deref() {
-                        let p = path.to_string();
-                        let snapshot = state.active_settings.clone();
-                        match run_blocking_io(CancelToken::new(), move |_| {
-                            crate::settings::save_settings_sync(std::path::Path::new(&p), &snapshot)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => saved_note = " (saved)",
-                            Ok(Err(e)) => state
-                                .renderer
-                                .render_error(&format!("failed saving reasoning setting: {e}")),
-                            Err(e) => state
-                                .renderer
-                                .render_error(&format!("failed saving reasoning setting: {e:?}")),
-                        }
-                    }
                     state
                         .renderer
                         .render_info(&format!("reasoning effort -> {label}{saved_note}"));
@@ -399,6 +435,31 @@ impl CliService {
             }
             SlashCommand::Copy => {
                 if state.view.reply.trim().is_empty() {
+                    match self
+                        .engine
+                        .get_session_with(
+                            elfin_ir::SessionRequest {
+                                session_id: state.session_id.clone(),
+                            },
+                            self.engine_call_opts(),
+                        )
+                        .await
+                    {
+                        Ok(snap) => {
+                            state.view.reply =
+                                crate::session_ux::latest_assistant_reply_text(&snap.messages)
+                                    .unwrap_or_default()
+                        }
+                        Err(err) => {
+                            state.renderer.render_error(&format!(
+                                "cannot read session snapshot for /copy: {}",
+                                engine_error_message(&err)
+                            ));
+                            return SlashOutcome::Continue;
+                        }
+                    }
+                }
+                if state.view.reply.trim().is_empty() {
                     state
                         .renderer
                         .render_error("nothing to copy yet (no assistant reply in this session)");
@@ -432,6 +493,7 @@ impl CliService {
             SlashCommand::Settings(cmd) => {
                 let mut settings_session = super::settings_flow::SettingsSession {
                     active: &mut state.active_settings,
+                    connection_detached: &mut state.connection_detached,
                     runtime_api_key: &mut state.runtime_api_key,
                     current_model: &mut state.current_model,
                     header: &mut state.header,
@@ -494,7 +556,7 @@ impl CliService {
                 self.handle_image_slash_command(path, prompt, state).await;
             }
             SlashCommand::Unknown(raw) => {
-                if raw.starts_with("usage:") {
+                if raw.starts_with("usage:") || raw.ends_with("/image path") {
                     state.renderer.render_error(&raw);
                 } else {
                     state
@@ -667,21 +729,7 @@ impl CliService {
             state.active_settings.reasoning,
             &mut req.provider_options,
         );
-        let _ = run_cancellable_by_sigint(
-            &state.interactive_cancel,
-            &mut state.sigint_rx,
-            |turn_cancel| {
-                self.run_interactive_turn(
-                    &state.renderer,
-                    &state.current_model,
-                    req,
-                    &mut state.header,
-                    &mut state.view.reply,
-                    Some(turn_cancel),
-                )
-            },
-        )
-        .await;
+        self.run_interactive_turn(state, req).await;
     }
 
     async fn handle_web_slash_command(&self, action: Option<String>, state: &mut InteractiveState) {
@@ -814,8 +862,10 @@ impl CliService {
         }
         state.renderer.render_info(notice);
         if show_recap {
-            self.render_session_recap(&state.session_id, &state.renderer)
-                .await;
+            state.view.reply = self
+                .render_session_recap(&state.session_id, &state.renderer)
+                .await
+                .unwrap_or_default();
         }
     }
 
@@ -831,6 +881,7 @@ impl CliService {
             |action_cancel| self.run_local_quick_shell(cmd.clone(), action_cancel),
         )
         .await;
+        state.renderer.mark_workspace_mutated();
         match shell_res {
             Ok(output) => {
                 let display_body = format!("$ {cmd}\n{output}");
@@ -913,30 +964,38 @@ impl CliService {
             }
         };
 
-        let mut next = state.active_settings.clone();
-        let (clear_runtime_key, label) = match outcome {
+        let (patch, label) = match outcome {
             ModelPickOutcome::Cancelled => return,
             ModelPickOutcome::SwitchProfile(name) => {
-                if let Err(e) = next.apply_profile(&name) {
-                    state.renderer.render_error(&e);
-                    return;
-                }
-                (true, format!("profile `{name}`"))
+                let label = format!("profile `{name}`");
+                (SettingsPatch::ActivateProfile { name }, label)
             }
-            ModelPickOutcome::SwitchModel(id) => {
-                next.model = Some(id);
-                next.sync_active_profile();
-                (false, String::new())
-            }
+            ModelPickOutcome::SwitchModel(model) => (
+                SettingsPatch::SetModel {
+                    expected_active_profile: state.active_settings.active_profile.clone(),
+                    model,
+                },
+                String::new(),
+            ),
             ModelPickOutcome::AddProfile => {
                 let (wiz_res, interrupted) = run_cancellable_by_sigint(
                     &state.interactive_cancel,
                     &mut state.sigint_rx,
-                    |action_cancel| self.run_add_profile_wizard(&mut next, action_cancel),
+                    |action_cancel| {
+                        self.run_add_profile_wizard(&state.active_settings, action_cancel)
+                    },
                 )
                 .await;
                 match wiz_res {
-                    Ok(Some(name)) => (true, format!("profile `{name}`")),
+                    Ok(Some(patch)) => {
+                        let label = match &patch {
+                            SettingsPatch::UpsertProfile { name, .. } => {
+                                format!("profile `{name}`")
+                            }
+                            _ => String::new(),
+                        };
+                        (patch, label)
+                    }
                     Ok(None) => return,
                     Err(_) if interrupted && !state.interactive_cancel.is_cancelled() => {
                         state.renderer.render_info("profile creation cancelled");
@@ -950,27 +1009,18 @@ impl CliService {
             }
         };
 
-        let next_rk = if clear_runtime_key {
-            None
-        } else {
-            state.runtime_api_key.as_deref()
+        let mut session = super::settings_flow::SettingsSession {
+            active: &mut state.active_settings,
+            connection_detached: &mut state.connection_detached,
+            runtime_api_key: &mut state.runtime_api_key,
+            current_model: &mut state.current_model,
+            header: &mut state.header,
         };
         match self
-            .apply_and_persist_settings(
-                &state.active_settings,
-                &next,
-                state.runtime_api_key.as_deref(),
-                next_rk,
-                &mut state.current_model,
-                &mut state.header,
-            )
+            .apply_and_persist_settings(&mut session, &state.renderer, patch)
             .await
         {
             Ok(loc) => {
-                state.active_settings = next;
-                if clear_runtime_key {
-                    state.runtime_api_key = None;
-                }
                 if label.is_empty() {
                     state
                         .renderer
@@ -992,10 +1042,10 @@ impl CliService {
         prompt: String,
         state: &mut InteractiveState,
     ) {
-        let path_clone = path.clone();
+        let workspace = self.config.workspace_label.clone();
         let loaded = run_blocking_io(self.lifecycle_cancel.clone(), move |_| {
-            elfin_tools::load_image_from_path(std::path::Path::new(&path_clone), 2 * 1024 * 1024)
-                .map_err(|e| e.to_string())
+            let resolved = resolve_image_path(&path, workspace.as_deref())?;
+            elfin_tools::load_image_from_path(&resolved, 2 * 1024 * 1024).map_err(|e| e.to_string())
         })
         .await;
         match loaded {
@@ -1007,21 +1057,7 @@ impl CliService {
                     state.active_settings.reasoning,
                     &mut req.provider_options,
                 );
-                let _ = run_cancellable_by_sigint(
-                    &state.interactive_cancel,
-                    &mut state.sigint_rx,
-                    |turn_cancel| {
-                        self.run_interactive_turn(
-                            &state.renderer,
-                            &state.current_model,
-                            req,
-                            &mut state.header,
-                            &mut state.view.reply,
-                            Some(turn_cancel),
-                        )
-                    },
-                )
-                .await;
+                self.run_interactive_turn(state, req).await;
             }
             Ok(Err(err)) => state.renderer.render_error(&format!("image error: {err}")),
             Err(err) => state
@@ -1032,35 +1068,4 @@ impl CliService {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn m3_local_shell_attachment_redacts_cmd_and_output_and_caps_utf8_size() {
-        let cmd = "curl -H 'Authorization: Bearer tok_secret_1234567890' https://alice:pw@api.local/v1?key=xyz";
-        let output = "API_KEY=sk-proj-1234567890abcdef123456\nsafe output line";
-        let att = format_local_shell_attachment(cmd, output, MAX_LOCAL_SHELL_ATTACH_BYTES);
-        assert!(att.secrets_redacted);
-        assert!(!att.truncated);
-        assert!(!att.text.contains("tok_secret_1234567890"));
-        assert!(!att.text.contains("alice:pw"));
-        assert!(!att.text.contains("sk-proj-1234567890abcdef123456"));
-        assert!(att.text.contains("safe output line"));
-
-        // Oversized multi-byte UTF-8 output is capped via head+tail truncation without panicking.
-        let huge = format!("HEAD_MARKER_{}_TAIL_MARKER", "中".repeat(20_000));
-        let capped = format_local_shell_attachment("echo big", &huge, MAX_LOCAL_SHELL_ATTACH_BYTES);
-        assert!(!capped.secrets_redacted);
-        assert!(capped.truncated);
-        assert!(capped.text.contains("HEAD_MARKER_"));
-        assert!(capped.text.contains("_TAIL_MARKER"));
-        assert!(capped.text.contains("truncated"));
-        let (_, attached_out) = capped.text.split_once('\n').expect("cmd + output newline");
-        assert!(
-            attached_out.len() <= MAX_LOCAL_SHELL_ATTACH_BYTES,
-            "attached output {} exceeds cap {}",
-            attached_out.len(),
-            MAX_LOCAL_SHELL_ATTACH_BYTES
-        );
-    }
-}
+mod tests;

@@ -323,6 +323,7 @@ fn push_msvcrt_quoted_arg(line: &mut Vec<u16>, arg: &std::ffi::OsStr) -> io::Res
 #[cfg(windows)]
 pub(super) fn build_windows_command_line(
     exe: &Path,
+    prepend_args: &[std::ffi::OsString],
     cmd: &std::process::Command,
 ) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
@@ -331,7 +332,11 @@ pub(super) fn build_windows_command_line(
     let cmd_mode = is_cmd_exe(exe);
     let mut after_cmd_exec_flag = false;
 
-    for arg in cmd.get_args() {
+    for arg in prepend_args
+        .iter()
+        .map(|arg| arg.as_os_str())
+        .chain(cmd.get_args())
+    {
         line.push(b' ' as u16);
         if cmd_mode && after_cmd_exec_flag {
             // Preserve `cmd.exe /C` / `/K` raw command payload without MSVCRT `\"` mangling.

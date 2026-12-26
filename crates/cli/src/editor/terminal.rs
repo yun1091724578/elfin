@@ -20,6 +20,10 @@ fn clear_rendered_block(out: &mut impl Write, region: &mut LiveRegion) {
     }
 }
 
+pub(super) fn editor_terminal_width() -> usize {
+    size().map(|(w, _)| usize::from(w)).unwrap_or(80).max(1)
+}
+
 /// Compute exact terminal visual rows and ending column for a single logical line with
 /// `prefix_w` leading columns, accounting for wide CJK characters that wrap to column 0 of the
 /// next row when they do not fit in the remaining 1 column at the right edge.
@@ -44,6 +48,47 @@ pub(crate) fn measure_wrapped_line(prefix_w: usize, text: &str, term_w: usize) -
         }
     }
     (rows as u16, col.min(w.saturating_sub(1)) as u16)
+}
+
+pub(super) fn peek_non_release_with<P, R, N>(
+    deadline: Instant,
+    mut now_fn: N,
+    mut poll_fn: P,
+    mut read_fn: R,
+) -> io::Result<Option<Event>>
+where
+    P: FnMut(Duration) -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+    N: FnMut() -> Instant,
+{
+    loop {
+        let now = now_fn();
+        if now >= deadline || !poll_fn(deadline - now)? {
+            return Ok(None);
+        }
+        let ev = read_fn()?;
+        if !matches!(
+            ev,
+            Event::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..
+            })
+        ) {
+            return Ok(Some(ev));
+        }
+    }
+}
+pub(super) fn event_indicates_paste_followup(ev: &Event) -> bool {
+    match ev {
+        Event::Paste(_) => true,
+        Event::Key(KeyEvent {
+            code: KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab,
+            modifiers,
+            kind: KeyEventKind::Press | KeyEventKind::Repeat,
+            ..
+        }) => !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        _ => false,
+    }
 }
 
 /// Decide whether an unmodified `Enter` key event is part of a Windows/ConPTY clipboard paste
@@ -84,8 +129,8 @@ fn redraw_editor(
     let line_start_byte = before_cursor.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let clean_before_cursor =
         normalize_display_tabs(&sanitize_terminal_text(&before_cursor[line_start_byte..]));
-    let term_w_u16 = size().map(|(w, _)| w.max(20)).unwrap_or(80);
-    let term_w = usize::from(term_w_u16);
+    let term_w = editor_terminal_width();
+    let term_w_u16 = term_w as u16;
     let mut frame_lines = Vec::new();
     let mut visual_rows_before_cursor = 0u16;
     let mut cursor_col = 0u16;
@@ -95,6 +140,9 @@ fn redraw_editor(
         } else {
             4
         };
+        let prefix = if idx == 0 { prompt_prefix } else { "  · " };
+        let narrow = prefix_w >= term_w;
+        let prefix_w = prefix_w.min(term_w - 1);
         let clean_line = normalize_display_tabs(&sanitize_terminal_text(line));
         let (wrapped, _) = measure_wrapped_line(prefix_w, &clean_line, term_w);
         if idx < cursor_line_idx {
@@ -105,10 +153,10 @@ fn redraw_editor(
                 visual_rows_before_cursor.saturating_add(cur_rows.saturating_sub(1));
             cursor_col = cur_c;
         }
-        let rendered = if idx == 0 {
-            format!("{prompt_prefix}{clean_line}")
+        let rendered = if narrow {
+            format!("{}{clean_line}", " ".repeat(prefix_w))
         } else {
-            format!("  · {clean_line}")
+            format!("{prefix}{clean_line}")
         };
         frame_lines.push(FrameLine::new(rendered, wrapped));
     }
@@ -222,15 +270,26 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
     params: &PromptReadParams<'_>,
     cancel: &CancelToken,
 ) -> Result<(PromptOutcome, Option<String>), String> {
+    read_prompt_crossterm_with_live_files(params, None, cancel)
+}
+pub(crate) fn read_prompt_crossterm_with_live_files(
+    params: &PromptReadParams<'_>,
+    live_files: Option<super::text_util::WorkspaceFileIndex>,
+    cancel: &CancelToken,
+) -> Result<(PromptOutcome, Option<String>), String> {
     let prompt_prefix = params.prompt_prefix;
     let prompt_cols = params.prompt_cols;
     let mode_hint = params.mode_hint;
     let slash_cmds = params.slash_cmds;
-    let workspace_files = params.workspace_files;
+    let (mut seen_gen, mut active_files) = live_files.as_ref().map_or_else(
+        || (0, std::sync::Arc::new(params.workspace_files.to_vec())),
+        |index| index.snapshot(),
+    );
     let _guard = RawModeGuard::enter(true)?;
     let mut state = EditorState::new(params.history.to_vec());
     if let Some(draft) = params.initial_draft.filter(|d| !d.is_empty()) {
         state.insert_str(&sanitize_terminal_text(draft));
+        state.refresh_completions_preserving_selection(slash_cmds, &active_files);
     }
     let mut out = io::stdout();
     let mut region = LiveRegion::new();
@@ -251,6 +310,22 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
             clear_rendered_block(&mut out, &mut region);
             return Err("cancelled".to_string());
         }
+        if let Some(index) = live_files
+            .as_ref()
+            .filter(|index| index.generation() != seen_gen)
+        {
+            (seen_gen, active_files) = index.snapshot();
+            if state.refresh_completions_preserving_selection(slash_cmds, &active_files) {
+                redraw_editor(
+                    &mut out,
+                    &mut region,
+                    prompt_prefix,
+                    prompt_cols,
+                    mode_hint,
+                    &state,
+                );
+            }
+        }
         let has_event = poll(Duration::from_millis(40)).map_err(|e| format!("poll event: {e}"))?;
         if !has_event {
             continue;
@@ -269,6 +344,7 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
             let now = Instant::now();
             match ev {
                 Event::Resize(_, _) => {
+                    state.clear_preferred_visual_col();
                     dirty = true;
                 }
                 Event::Paste(pasted) => {
@@ -279,8 +355,8 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                     refresh_completions = true;
                     let clean = sanitize_terminal_text(&pasted);
                     state.insert_pasted(&clean);
-                    last_char_at = Some(now);
-                    burst_chars = burst_chars.saturating_add(clean.chars().count().max(4));
+                    last_char_at = None;
+                    burst_chars = 0;
                     dirty = true;
                 }
                 Event::Key(KeyEvent {
@@ -369,26 +445,17 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                             // Windows queues a release even for a single Enter. Only
                             // look past releases and preserve the next input for the burst.
                             let deadline = now + Duration::from_millis(10);
-                            while poll(deadline.saturating_duration_since(Instant::now()))
-                                .map_err(|e| format!("poll after Enter: {e}"))?
-                            {
-                                let next = read().map_err(|e| format!("read after Enter: {e}"))?;
-                                if !matches!(
-                                    next,
-                                    Event::Key(KeyEvent {
-                                        kind: KeyEventKind::Release,
-                                        ..
-                                    })
-                                ) {
-                                    pending = Some(next);
-                                    break;
-                                }
-                            }
-                            let has_queued = pending.is_some();
-                            if should_treat_enter_as_paste_newline(
-                                has_queued,
-                                burst_chars,
-                                since_last,
+                            pending = peek_non_release_with(deadline, Instant::now, poll, read)
+                                .map_err(|e| format!("peek after Enter: {e}"))?;
+                            if pending.as_ref().map_or_else(
+                                || {
+                                    should_treat_enter_as_paste_newline(
+                                        false,
+                                        burst_chars,
+                                        since_last,
+                                    )
+                                },
+                                event_indicates_paste_followup,
                             ) {
                                 burst_buf.push('\n');
                                 last_char_at = Some(now);
@@ -435,7 +502,9 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                             burst_chars = 0;
                             if !state.completions().is_empty() {
                                 state.prev_completion();
-                            } else if !state.move_line_up() {
+                            } else if !state
+                                .move_visual_up(usize::from(prompt_cols), editor_terminal_width())
+                            {
                                 state.history_prev();
                             }
                             dirty = true;
@@ -444,7 +513,9 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
                             burst_chars = 0;
                             if !state.completions().is_empty() {
                                 state.next_completion();
-                            } else if !state.move_line_down() {
+                            } else if !state
+                                .move_visual_down(usize::from(prompt_cols), editor_terminal_width())
+                            {
                                 state.history_next();
                             }
                             dirty = true;
@@ -618,7 +689,7 @@ pub(crate) fn read_prompt_crossterm_preserving_draft(
         }
         if dirty {
             if refresh_completions && !state.in_reverse_search() {
-                state.update_completions(slash_cmds, workspace_files);
+                state.update_completions(slash_cmds, &active_files);
             }
             redraw_editor(
                 &mut out,
@@ -854,5 +925,74 @@ pub fn select_menu_crossterm(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use super::*;
+    #[test]
+    fn release_deadline_and_followup_classification() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(10);
+        let mut calls = 0;
+        let release = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert_eq!(
+            peek_non_release_with(
+                deadline,
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        start
+                    } else {
+                        deadline
+                    }
+                },
+                |d| {
+                    assert!(!d.is_zero());
+                    Ok(true)
+                },
+                || Ok(release.clone())
+            )
+            .unwrap(),
+            None
+        );
+        let mut events = [release, Event::Resize(40, 4)].into_iter();
+        assert_eq!(
+            peek_non_release_with(
+                deadline,
+                || start,
+                |_| Ok(true),
+                || Ok(events.next().unwrap())
+            )
+            .unwrap(),
+            Some(Event::Resize(40, 4))
+        );
+        for code in [
+            KeyCode::Esc,
+            KeyCode::Backspace,
+            KeyCode::Left,
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('a'),
+        ] {
+            assert_eq!(
+                event_indicates_paste_followup(&Event::Key(KeyEvent::new(
+                    code,
+                    KeyModifiers::NONE
+                ))),
+                matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::Char(_))
+            );
+        }
+        assert!(!event_indicates_paste_followup(&Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ))));
+        assert!(!event_indicates_paste_followup(&Event::Resize(40, 4)));
+        assert!(event_indicates_paste_followup(&Event::Paste("x".into())));
     }
 }

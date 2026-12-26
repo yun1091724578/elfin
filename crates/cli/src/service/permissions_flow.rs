@@ -4,7 +4,7 @@
 use super::core::{CliService, PermissionMode};
 use super::slash_flow::InteractiveState;
 use crate::render::{HeaderState, Renderer};
-use crate::settings::{save_settings_sync, CliSettings};
+use crate::settings::{update_settings_sync, CliSettings, SettingsPatch};
 use crate::ui_text::tr;
 use corin::core::run_blocking_io;
 use corin::core::CancelToken;
@@ -196,13 +196,15 @@ impl CliService {
         active: &mut CliSettings,
         header: &mut HeaderState,
     ) -> Result<String, String> {
-        let mut next = active.clone();
-        next.permission_mode = Some(mode);
-        let save = self
-            .config
-            .settings_path
-            .as_deref()
-            .map(|p| (Path::new(p).to_owned(), next.clone()));
+        let save = self.config.settings_path.as_deref().map(|p| {
+            (
+                Path::new(p).to_owned(),
+                CliSettings {
+                    permission_mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+        });
         if let Some(ctrl) = &self.access_controller {
             ctrl.change_mode(Some(mode), save).await?;
         } else {
@@ -213,9 +215,11 @@ impl CliService {
                 .map_err(|e| e.to_string())?
                 .ok_or("permission@1 service is not mounted")?;
             self.set_permission_mode(mode).await?;
-            if let Some((path, settings)) = save {
+            if let Some((path, _)) = save {
                 let saved = run_blocking_io(CancelToken::new(), move |_| {
-                    save_settings_sync(&path, &settings)
+                    update_settings_sync(&path, |disk| {
+                        disk.apply_patch(&SettingsPatch::SetPermissionMode(mode))
+                    })
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -229,7 +233,7 @@ impl CliService {
             }
         }
         header.permission_mode = Some(mode);
-        *active = next;
+        active.permission_mode = Some(mode);
         Ok(self
             .config
             .settings_path
@@ -260,7 +264,7 @@ impl CliService {
             .await
         {
             Ok((canon, profile, updated)) => {
-                state.active_settings = updated;
+                state.active_settings.projects = updated.projects;
                 state.renderer.render_info(&format!(
                     "saved project access `{}` for `{canon}` -> `{settings_path}`",
                     profile.label()

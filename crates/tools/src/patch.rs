@@ -295,9 +295,10 @@ fn apply_hunk_lines(
     file_lines: &mut Vec<String>,
     hunk: &PatchHunk,
 ) -> Result<(), String> {
+    use crate::fs_tools::common::PatchMatchError;
     let haystack_refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
     let needle_refs: Vec<&str> = hunk.old_lines.iter().map(String::as_str).collect();
-    match crate::fs_tools::common::find_unique_fuzzy_line_match(
+    match crate::fs_tools::common::find_patch_line_match(
         &haystack_refs,
         &needle_refs,
         hunk.anchor.as_deref(),
@@ -309,7 +310,7 @@ fn apply_hunk_lines(
             );
             Ok(())
         }
-        Err(crate::fs_tools::common::FuzzyMatchError::Ambiguous(starts)) => {
+        Err(PatchMatchError::Ambiguous(starts)) => {
             let locations =
                 crate::fs_tools::common::format_ambiguous_line_matches(&haystack_refs, &starts, 8);
             Err(format!(
@@ -318,7 +319,15 @@ fn apply_hunk_lines(
                 starts.len()
             ))
         }
-        Err(crate::fs_tools::common::FuzzyMatchError::NotFound) => {
+        Err(e @ (PatchMatchError::AnchorMismatch | PatchMatchError::AnchorNotFound)) => {
+            let reason = if e == PatchMatchError::AnchorNotFound {
+                "anchor not found"
+            } else {
+                "context did not match within anchored section"
+            };
+            Err(format!("[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] {reason}: @@ {}", hunk_idx + 1, hunk.anchor.as_deref().unwrap_or_default()))
+        }
+        Err(PatchMatchError::NotFound) => {
             let probe = hunk
                 .old_lines
                 .iter()
@@ -683,7 +692,12 @@ fn exec_apply_patch_inner(
                             existing_raw.into_bytes(),
                             meta.permissions(),
                         ));
-                        planned.push(Change::add(actual_dest, dest_rel, final_text));
+                        planned.push(Change::add_with_unix_mode(
+                            actual_dest,
+                            dest_rel,
+                            final_text,
+                            Change::unix_mode(&meta.permissions()),
+                        ));
                     } else {
                         planned.push(Change::update(
                             target,
@@ -716,4 +730,83 @@ fn exec_apply_patch_inner(
             PatchCancel::NotExecuted(msg)
         }
     })
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use crate::fs_tools::common::{
+        find_patch_line_match as locate, IndentAdjustment, PatchMatchError as Error,
+    };
+
+    #[test]
+    fn anchored_hunks_cannot_escape_their_section() {
+        let lines = [
+            "fn a()",
+            "    old",
+            "pub async fn b()",
+            "        old",
+            "fn c()",
+            "    other",
+        ];
+        assert_eq!(
+            locate(&lines, &["    old"], Some("fn b")),
+            Ok((3, IndentAdjustment::AddPrefix("    ".into())))
+        );
+        assert_eq!(
+            locate(&lines, &["    other"], Some("fn b")),
+            Err(Error::AnchorMismatch)
+        );
+        assert_eq!(
+            locate(&lines, &["        old", "fn c()"], Some("fn b")),
+            Err(Error::AnchorMismatch)
+        );
+        assert_eq!(
+            locate(&lines, &lines[2..4], Some("fn b")),
+            Ok((2, IndentAdjustment::None))
+        );
+        assert_eq!(
+            locate(&lines, &["    old"], Some("fn ")),
+            Err(Error::Ambiguous(vec![1, 3]))
+        );
+        assert_eq!(
+            locate(&lines, &["    other"], Some("fn missing")),
+            Err(Error::AnchorNotFound)
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn move_to_preserves_executable_bits_without_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = WorkspaceSandbox::new(dir.path()).unwrap();
+    let src = dir.path().join("source");
+    std::fs::write(&src, "old\n").unwrap();
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o7751)).unwrap();
+    let cfg = ToolsPluginConfig {
+        enable_write: true,
+        require_read_before_edit: false,
+        ..Default::default()
+    };
+    let ledger = crate::fs_tools::common::ReadLedger::default();
+    let patch="*** Begin Patch\n*** Update File: source\n*** Move to: dest\n@@\n-old\n+new\n*** End Patch";
+    let result = exec_apply_patch(
+        &sandbox,
+        &cfg,
+        ledger.for_session(None),
+        serde_json::json!({"patch":patch}),
+        &CancelToken::new(),
+    );
+    let ToolExecOutcome::Completed(out) = result else {
+        panic!("move cancelled")
+    };
+    assert!(!out.is_error, "{:?}", out.content);
+    let dest = dir.path().join("dest");
+    assert!(!src.exists());
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new\n");
+    assert_eq!(
+        dest.metadata().unwrap().permissions().mode() & 0o7777,
+        0o751
+    );
 }

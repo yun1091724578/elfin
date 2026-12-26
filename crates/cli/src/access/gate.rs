@@ -93,9 +93,10 @@ impl AccessGate {
                 state.check()?;
                 state.active_calls.insert(call.call_id);
             }
-            (ENGINE_SERVICE_KEY, "run" | "run_stream") | (PERMISSION_SERVICE_KEY, "evaluate") => {
-                state.check()?
-            }
+            (elfin_ir::goal::ENGINE_CONTROL_KEY, "run_stream")
+            | ("driver@1", "drive_stream" | "create" | "reconcile" | "abandon")
+            | (ENGINE_SERVICE_KEY, "run" | "run_stream")
+            | (PERMISSION_SERVICE_KEY, "evaluate") => state.check()?,
             (PERMISSION_SERVICE_KEY, "set_mode" | "cycle_mode") => {
                 return Err("change permission mode through the access controller".into());
             }

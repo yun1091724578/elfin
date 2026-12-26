@@ -3,7 +3,10 @@
 
 mod accumulator;
 mod cache_telemetry;
+mod controlled;
 mod journal;
+pub(crate) use controlled::{paired, ControlledJournal};
+mod provider_stream;
 mod recovery;
 pub(crate) mod route;
 mod settle;
@@ -32,6 +35,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 pub(crate) struct LoopRuntime {
+    pub(crate) controlled: Option<ControlledJournal>,
     pub(crate) ctx: Ctx,
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) coordinator: Arc<SessionCoordinator>,
@@ -78,7 +82,7 @@ impl RunExecution {
             rt.terminal_result_tx,
         )
         .with_observers(rt.ctx.clone(), rt.policies.observers.clone());
-        let state = RunState {
+        let mut state = RunState {
             budget: BudgetGuard::new(plan.budget, rt.cancel, wall_deadline, plan.soft_budget),
             journal: SessionJournal::new(
                 plan.session_id.clone(),
@@ -107,6 +111,7 @@ impl RunExecution {
             cached_skill_restoration: None,
             active_overlay_fingerprint: None,
         };
+        state.journal.controlled = rt.controlled;
         Self {
             plan,
             guard,
@@ -267,7 +272,18 @@ impl RunExecution {
             }
         }
 
-        if !self.plan.initial_input.is_empty() {
+        if self
+            .state
+            .journal
+            .controlled
+            .as_ref()
+            .is_some_and(|control| control.synthetic)
+        {
+            self.state.journal.stage_synthetic_user_text("<goal_continue>Continue the existing goal within its current permissions.</goal_continue>".into(),self.clock.now_ms());
+        } else if !self.plan.initial_input.is_empty() {
+            if let Some(control) = &mut self.state.journal.controlled {
+                control.input_staged = true;
+            }
             self.state
                 .journal
                 .stage_user_input(self.plan.initial_input.clone(), self.clock.now_ms());
@@ -375,6 +391,13 @@ impl RunExecution {
                             .await;
                         if outcome.decision != elfin_ir::HookDecision::Allow {
                             consecutive_stop_blocks += 1;
+                            if consecutive_stop_blocks == crate::policy::MAX_STOP_HOOK_BLOCKS {
+                                if let Some(control) = &mut self.state.journal.controlled {
+                                    control
+                                        .blockers
+                                        .push(elfin_ir::goal::ExecutionBlocker::GuardExhausted);
+                                }
+                            }
                             let reason = outcome
                                 .reason
                                 .map(|r| crate::policy::hooks::sanitize_hook_context_block(&r))
@@ -436,6 +459,9 @@ impl RunExecution {
             .journal
             .flush_recovery_terminal_best_effort()
             .await;
+        if let Some(control) = self.state.journal.controlled.take() {
+            control.freeze(&self.state.budget);
+        }
         let failed_steers = self.state.journal.take_failed_steers();
         let counters = RunCounters {
             session_id: self.plan.session_id,

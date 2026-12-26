@@ -3,6 +3,44 @@ use base64::Engine as _;
 use elfin_ir::{redact_high_confidence_secrets, redact_known_secrets, redact_secrets_in_text};
 
 #[test]
+fn assignment_syntax_preserves_spacing_quotes_and_original_key_case() {
+    let raw = concat!(
+        "中文 TOKEN \t  =  \t'abc123456';PASSWORD=\"pass123456\"\n",
+        "\"client-secret\"\t  : \t\"correct123\",'Api-Key' :  'secret987'\n",
+        "db-password \t: \tvalue9876#注释\n",
+        "TOKEN=supersecretpw token=supersecretpw",
+    );
+    assert_eq!(redact_high_confidence_secrets(raw), raw);
+    assert_eq!(
+        redact_secrets_in_text(raw),
+        concat!(
+            "中文 TOKEN \t  =  \t'[REDACTED]';PASSWORD=\"[REDACTED]\"\n",
+            "\"client-secret\"\t  : \t\"[REDACTED]\",'Api-Key' :  '[REDACTED]'\n",
+            "db-password \t: \t[REDACTED]#注释\n",
+            "TOKEN=[REDACTED] token=supersecretpw",
+        )
+    );
+    let safe = "中文 hello_word-123 😀 TOKEN == value9876 TOKEN=>abc123456 token:abc123456 'token\": 'abc123456' foo_token = decision_token;";
+    assert_eq!(redact_high_confidence_secrets(safe), safe);
+    assert_eq!(redact_secrets_in_text(safe), safe);
+}
+
+#[test]
+fn adjacent_credentials_and_pem_after_word_are_redacted_in_both_modes() {
+    let raw = "前x-----BEGIN PRIVATE KEY-----\nYWJjZA==\n-----END PRIVATE KEY-----sk-ant-123456789abc,ghp_123456789abc后";
+    for redact in [redact_high_confidence_secrets, redact_secrets_in_text] {
+        assert_eq!(
+            redact(raw),
+            "前x[REDACTED_PRIVATE_KEY][REDACTED_KEY],[REDACTED_KEY]后"
+        );
+        assert_eq!(
+            redact("sk-ant-12345678 sk-proj-12345678"),
+            "sk-ant-12345678 sk-proj-12345678"
+        );
+    }
+}
+
+#[test]
 fn redact_secrets_in_text_handles_multibyte_utf8_without_panicking() {
     let inputs = [
         "请求失败：认证无效 中文错误",

@@ -1257,3 +1257,41 @@ async fn wire_prefix_is_byte_identical_across_multiturn_and_reused_session() {
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn overflow_explains_only_a_protected_input_veto() {
+    for (retries, size, explain) in [(2, 32_000, true), (0, 32_000, false), (2, 2, false)] {
+        let transport = Arc::new(AlwaysContextOverflowTransport(AtomicUsize::new(0)));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(transport.clone())),
+            provider_cfg(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(ContextPlugin::new()),
+            json!({ "max_overflow_retries": retries }),
+        )
+        .await
+        .unwrap();
+        let svc = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
+            json!({ "default_model": "gpt-4o" }),
+        )
+        .await;
+        let res = svc
+            .run(RunRequest::user_text("protected", "x".repeat(size)), None)
+            .await
+            .unwrap();
+        let error = res.error.unwrap();
+        assert_eq!(
+            error.provider_kind,
+            Some(elfin_engine::ProviderErrorKind::ContextLengthExceeded)
+        );
+        assert_eq!(error.message.contains("left intact"), explain, "{error}");
+        assert_eq!(transport.0.load(Ordering::Relaxed), 1);
+        app.close().await;
+    }
+}

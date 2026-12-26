@@ -24,25 +24,29 @@ pub(crate) fn contains_ascii_ci(
     first_lo: u8,
     first_hi: u8,
 ) -> bool {
+    find_ascii_ci(haystack, needle_lower, first_lo, first_hi).is_some()
+}
+
+#[inline]
+pub(crate) fn find_ascii_ci(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    first_lo: u8,
+    first_hi: u8,
+) -> Option<usize> {
     if needle_lower.is_empty() {
-        return true;
+        return Some(0);
     }
-    if haystack.len() < needle_lower.len() {
-        return false;
-    }
-    let last_start = haystack.len() - needle_lower.len();
-    let mut pos = 0usize;
+    let last_start = haystack.len().checked_sub(needle_lower.len())?;
+    let mut pos = 0;
     while pos <= last_start {
-        let Some(rel) = memchr::memchr2(first_lo, first_hi, &haystack[pos..=last_start]) else {
-            return false;
-        };
-        let idx = pos + rel;
+        let idx = pos + memchr::memchr2(first_lo, first_hi, &haystack[pos..=last_start])?;
         if haystack[idx..idx + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
-            return true;
+            return Some(idx);
         }
         pos = idx + 1;
     }
-    false
+    None
 }
 
 #[derive(Clone)]
@@ -93,13 +97,16 @@ impl Prefilter {
         match self {
             Self::None => true,
             Self::SingleByte(b) => memchr::memchr(*b, haystack).is_some(),
-            Self::SingleByteCi(lo, hi) => memchr::memchr2(*lo, *hi, haystack).is_some(),
+            // Unicode case folding can map non-ASCII input (e.g. K) to ASCII.
+            Self::SingleByteCi(lo, hi) => {
+                !haystack.is_ascii() || memchr::memchr2(*lo, *hi, haystack).is_some()
+            }
             Self::Bytes(finder) => finder.find(haystack).is_some(),
             Self::AsciiCi {
                 lower,
                 first_lo,
                 first_hi,
-            } => contains_ascii_ci(haystack, lower, *first_lo, *first_hi),
+            } => !haystack.is_ascii() || contains_ascii_ci(haystack, lower, *first_lo, *first_hi),
         }
     }
 }
@@ -239,8 +246,13 @@ impl SimpleRegex {
     }
 
     #[inline]
+    pub(crate) fn may_match_bytes(&self, haystack: &[u8]) -> bool {
+        self.prefilter.may_match(haystack)
+    }
+
+    #[inline]
     pub(crate) fn is_match(&self, text: &str, exec: &mut RegexExecState) -> bool {
-        if !self.prefilter.may_match(text.as_bytes()) {
+        if !self.may_match_bytes(text.as_bytes()) {
             return false;
         }
         if !self.has_word_boundary && !text.is_empty() && !exec.dfa.overflowed && text.is_ascii() {
@@ -433,6 +445,68 @@ impl SimpleRegex {
             }
         }
         false
+    }
+
+    // Seeds stay ordered by starting byte. The first visit to a state at this
+    // position dominates every later start, including through epsilon cycles.
+    pub(crate) fn find_first_match_range(
+        &self,
+        line: &str,
+        state: &mut RegexExecState,
+    ) -> Option<std::ops::Range<usize>> {
+        let scratch = &mut state.scratch;
+        let (mut seeds, mut next) = (Vec::new(), Vec::new());
+        let mut best: Option<std::ops::Range<usize>> = None;
+        let mut prev_word = false;
+        for (pos, ch) in line
+            .char_indices()
+            .map(|(i, c)| (i, Some(c)))
+            .chain(std::iter::once((line.len(), None)))
+        {
+            let word = ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let epoch = scratch.next_epoch();
+            scratch.stack.clear();
+            if best.is_none() {
+                seeds.push((self.start, pos));
+            }
+            for (seed, start) in seeds.drain(..) {
+                if best.as_ref().is_some_and(|r| r.start <= start) {
+                    break;
+                }
+                scratch.stack.push(seed);
+                while let Some(idx) = scratch.stack.pop() {
+                    if scratch.seen[idx] == epoch {
+                        continue;
+                    }
+                    scratch.seen[idx] = epoch;
+                    match self.states[idx] {
+                        NfaState::Match => {
+                            best = Some(start..pos);
+                            scratch.stack.clear();
+                            break;
+                        }
+                        NfaState::Split(a, b) => scratch.stack.extend([a, b]),
+                        NfaState::AnchorStart(out) if pos == 0 => scratch.stack.push(out),
+                        NfaState::AnchorEnd(out) if ch.is_none() => scratch.stack.push(out),
+                        NfaState::WordBoundary { negated, out }
+                            if (prev_word != word) != negated =>
+                        {
+                            scratch.stack.push(out)
+                        }
+                        NfaState::Step(ref m, cs, out) if ch.is_some_and(|c| m.matches(c, cs)) => {
+                            next.push((out, start))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if best.is_some() && next.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut seeds, &mut next);
+            prev_word = word;
+        }
+        best
     }
 
     pub(super) fn is_match_nfa(&self, text: &str, scratch: &mut NfaScratch) -> bool {

@@ -252,7 +252,10 @@ impl ContextSummarizer for ProviderContextSummarizer {
                 DEFAULT_SUMMARY_PROMPT.to_string()
             }
         });
-        let can_try_cache_safe = !using_different_model
+        let can_try_cache_safe = !live_wire_profile
+            .as_ref()
+            .is_some_and(|p| p.single_summary_request)
+            && !using_different_model
             && req.compaction_level == 0
             && !req.messages.is_empty()
             && (req.live_system_prompt.is_some() || !req.live_tools.is_empty());

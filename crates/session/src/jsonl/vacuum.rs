@@ -178,6 +178,25 @@ pub(crate) fn try_vacuum_and_commit(
     }
 
     let drops_new_messages = new_dropped > req.parsed.dropped_prefix_messages;
+    // Preserve whether the prefix was checked before losing the only copy.
+    let mut tracked_recovery;
+    let unresolved = drops_new_messages
+        && (super::control::unresolved_calls(
+            &record.messages[..new_dropped.min(record.messages.len())],
+        ) || super::control::unresolved_calls(
+            &delta.messages[..new_dropped
+                .saturating_sub(record.messages.len())
+                .min(delta.messages.len())],
+        ));
+    let effective_recovery =
+        if drops_new_messages && (unresolved || effective_recovery.effects_tracked.is_none()) {
+            tracked_recovery = effective_recovery.clone();
+            tracked_recovery.effects_tracked =
+                Some(!unresolved && super::control::history_tracked(record));
+            &tracked_recovery
+        } else {
+            effective_recovery
+        };
     let total_compaction_lines = req
         .parsed
         .compaction_line_count
@@ -186,7 +205,15 @@ pub(crate) fn try_vacuum_and_commit(
     let exceeds_cap = req.next_append_bytes > req.max_file_bytes;
     let has_multi_append_at_cap = exceeds_cap && req.parsed.append_line_count > 1;
 
-    if !drops_new_messages && !has_redundant_compaction && !has_multi_append_at_cap {
+    // Confirmation replaces the evidence list in a checkpoint. Even a single
+    // snapshot can fit the new evidence while an additional copy cannot.
+    let replaces_effects_at_cap =
+        exceeds_cap && delta.set_recovery.is_some() && !record.recovery.effects.is_empty();
+    if !drops_new_messages
+        && !has_redundant_compaction
+        && !has_multi_append_at_cap
+        && !replaces_effects_at_cap
+    {
         return Ok(None);
     }
 

@@ -12,6 +12,12 @@ pub const SESSION_SERVICE_KEY: &str = "session@1";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionRecoveryState {
+    /// Stable execution provenance. Model switches must never discard it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<Effect>,
+    /// Absent on pre-marker tool history. Never infer execution certainty from text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects_tracked: Option<bool>,
     /// Active `provider:model` key for which image inputs were rejected and must be stripped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_images_for: Option<String>,
@@ -32,7 +38,9 @@ pub struct SessionRecoveryState {
 
 impl SessionRecoveryState {
     pub fn is_empty(&self) -> bool {
-        self.strip_images_for.is_none()
+        self.effects_tracked.is_none()
+            && self.effects.is_empty()
+            && self.strip_images_for.is_none()
             && self.strip_reasoning_for.is_none()
             && self.boundary_compaction_pending_for.is_none()
             && self.boundary_compaction_suspended_for.is_none()
@@ -344,4 +352,24 @@ pub struct SessionReadArtifactResponse {
     pub content: String,
     pub total_bytes: usize,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub enum ExecutionOrigin {
+    Attempt(u64),
+    JournalVersion(u64),
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct EffectId {
+    pub source_instance: u64,
+    pub origin: ExecutionOrigin,
+    pub tool_call_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Effect {
+    pub id: EffectId,
+    pub evidence: Option<String>,
 }

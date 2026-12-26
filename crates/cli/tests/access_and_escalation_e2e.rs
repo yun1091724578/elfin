@@ -755,18 +755,16 @@ async fn on_demand_sandbox_escalation_supports_once_grant_dir_and_full_access_re
     let _ = std::fs::remove_dir_all(&base);
 }
 
-fn run_offline_cli(base: &Path, cwd: &Path, flags: &[&str], script: &str) -> String {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let iso_home = base.join("isolated_home");
-    let _ = std::fs::create_dir_all(&iso_home);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_elfin"))
-        .current_dir(cwd)
-        .env("HOME", &iso_home)
-        .env("USERPROFILE", &iso_home)
-        .env("APPDATA", &iso_home)
-        .env("ELFIN_TRUST_PATH", base.join("trust.json"))
-        .args([
+async fn run_offline_cli(base: &Path, cwd: &Path, flags: &[&str], script: &str) -> String {
+    type MockTerminalIo = ScriptedIo;
+    let io = Arc::new(MockTerminalIo::new(
+        &script.lines().collect::<Vec<_>>(),
+        &[],
+    ));
+    let settings_path = base.join("settings.json");
+    let workspace = base.join("ws");
+    let CliParseOutcome::Run(mut args) = CliArgs::parse_from(
+        [
             "--cli",
             "--no-web",
             "--no-hooks",
@@ -780,35 +778,37 @@ fn run_offline_cli(base: &Path, cwd: &Path, flags: &[&str], script: &str) -> Str
             "test-fixture",
             "--base-url",
             "http://127.0.0.1:1/v1",
-        ])
-        .arg("--settings")
-        .arg(base.join("settings.json"))
-        .arg("--workspace")
-        .arg(base.join("ws"))
-        .args(flags)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start CLI");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
+            "--settings",
+            settings_path.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .map(str::to_owned),
+    )
+    .unwrap() else {
+        panic!("expected CLI run")
+    };
+    // Resolve explicit grants against the simulated process cwd without changing other tests' cwd.
+    for dir in &mut args.extra_read_dirs {
+        *dir = cwd.join(&*dir).to_string_lossy().into_owned();
+    }
+    let saved = elfin_cli::load_settings_sync(&settings_path).unwrap();
+    elfin_cli::apply_settings_to_args(&mut args, &saved).unwrap();
+    let app = bootstrap_app_with_trust(&args, io.clone(), Some(base.join("trust.json")))
+        .await
         .unwrap();
-    let result = child.wait_with_output().unwrap();
-    let out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(result.status.success(), "{out}");
+    let cli = CliService::of(&app.root).unwrap();
+    let code = cli.run_interactive(false).await;
+    app.close().await;
+    let out = format!("{}{}", io.out.lock().unwrap(), io.err.lock().unwrap());
+    assert_eq!(code, 0, "{out}");
     out
 }
 
-#[test]
-fn saving_access_does_not_trust_instructions_or_retarget_relative_grants() {
+#[tokio::test]
+async fn saving_access_does_not_trust_instructions_or_retarget_relative_grants() {
     let base = unique_temp_dir("save");
     let ws = base.join("ws");
     let other = base.join("other");
@@ -825,11 +825,17 @@ fn saving_access_does_not_trust_instructions_or_retarget_relative_grants() {
             &base,
             &base,
             &["--access", mode, "--add-read-dir", "cache"],
-            "/permissions save\n/exit\n",
-        );
+            "/permissions save\n/settings show\n/exit\n",
+        )
+        .await;
         assert!(out.contains("saved project access"), "{out}");
+        assert!(
+            out.contains("provider: openai") && out.contains("http://127.0.0.1:1/v1"),
+            "{out}"
+        );
         assert_eq!(std::fs::read(&trust).unwrap(), before);
         let saved = elfin_cli::load_settings_sync(&base.join("settings.json")).unwrap();
+        assert!(saved.provider.is_none() && saved.api_key.is_none() && saved.base_url.is_none());
         let prefs = saved.project_access(&key).unwrap();
         assert_eq!(prefs.extra_read_dirs.len(), 1);
         let dir = Path::new(&prefs.extra_read_dirs[0]);
@@ -839,7 +845,7 @@ fn saving_access_does_not_trust_instructions_or_retarget_relative_grants() {
             base.join("cache").canonicalize().unwrap()
         );
     }
-    let out = run_offline_cli(&base, &other, &[], "/exit\n");
+    let out = run_offline_cli(&base, &other, &[], "/exit\n").await;
     assert!(
         out.contains("ignored saved") && out.contains("access=standard"),
         "{out}"
@@ -863,7 +869,8 @@ fn saving_access_does_not_trust_instructions_or_retarget_relative_grants() {
         &other,
         &["--full-access"],
         "/permissions save\n/exit\n",
-    );
+    )
+    .await;
     assert!(
         out.contains("ignored legacy relative") && out.contains("perm=auto"),
         "{out}"
@@ -949,7 +956,12 @@ async fn read_only_switches_both_directions_and_new_sessions_restore_defaults() 
             .await
             .unwrap();
         let cli = CliService::of(&app.root).unwrap();
-        assert_eq!(cli.run_interactive(false).await, 0);
+        assert_eq!(
+            cli.run_interactive(false).await,
+            0,
+            "{initial} {lines:?}: {}",
+            io.err.lock().unwrap()
+        );
         let tools = ToolsContractClient::new(&app.root);
         let names: Vec<_> = tools
             .list()
@@ -1015,11 +1027,16 @@ async fn programmatic_session_change_restores_project_access_before_dispatch() {
         // No provider traffic. Even a cancelled run must not inherit another session's access.
         let cancel = CancelToken::new();
         cancel.cancel();
-        let _ = cli
+        let run = cli
             .run_once(RunRequest::user_text(id, "fixture"), Some(cancel))
             .await;
         let req = invocation("read_file", json!({"path":outside}));
-        assert_eq!(tools.execute(req).await.unwrap().is_error, blocked, "{id}");
+        assert_eq!(
+            tools.execute(req).await.unwrap().is_error,
+            blocked,
+            "{id}: {:?}",
+            run.error
+        );
     }
     app.close().await;
     let _ = std::fs::remove_dir_all(&base);

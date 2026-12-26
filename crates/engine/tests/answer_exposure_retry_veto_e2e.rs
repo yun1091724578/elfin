@@ -672,3 +672,54 @@ async fn openai_completions_coalesces_consecutive_resumed_assistant_turns_on_wir
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn thinking_only_eof_retries_but_repeated_silent_stops_fail() {
+    for early_eof in [true, false] {
+        let frame = format!(
+            "data: {}\n\n",
+            json!({
+                "id":"thinking", "choices":[{"index":0,"delta":{"reasoning_content":"thinking..."}, "finish_reason":null}]
+            })
+        );
+        let tape = if early_eof {
+            vec![
+                sse_tape_entry(&[frame]),
+                openai_text_tape("visible answer", "stop", 20, 5),
+            ]
+        } else {
+            let stop = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"id":"thinking","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+            );
+            vec![sse_tape_entry(&[frame, stop]); 3]
+        };
+        let app = App::new();
+        let replay = Arc::new(TapeReplayTransport::new(tape));
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_with_retry(fast_retry(0)),
+        )
+        .await
+        .unwrap();
+        let engine = mount_allow_all_engine(&app).await;
+        let result = engine
+            .run(RunRequest::user_text("silent", "answer me"), None)
+            .await
+            .unwrap();
+        if early_eof {
+            assert_eq!(result.status, RunStatus::Completed, "{:?}", result.error);
+            assert_eq!(result.final_message.unwrap().text(), "visible answer");
+            assert_eq!(replay.captured_requests().len(), 2);
+        } else {
+            assert_eq!(result.status, RunStatus::Failed);
+            assert!(matches!(
+                result.error.unwrap().provider_kind,
+                Some(ProviderErrorKind::EmptyResponse { .. })
+            ));
+            assert_eq!(replay.captured_requests().len(), 3);
+            assert!(replay.captured_requests()[1].2.contains("visible answer"));
+        }
+        app.close().await;
+    }
+}

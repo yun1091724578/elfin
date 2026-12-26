@@ -15,6 +15,7 @@
 
 pub use crate::canonical::{canonical_json_string, to_canonical_json_vec, CanonicalJson};
 pub use crate::sanitize::escape_xml_tags;
+use std::borrow::Cow;
 
 /// Home-directory secret subdirectories that must NEVER be exposed read-only as toolchains or
 /// extra roots across Linux, macOS, and Windows sandboxes.
@@ -243,13 +244,31 @@ fn normalize_lexical_path_once(raw: &str) -> String {
 /// Segment casing is preserved so Unix case-sensitive globs stay accurate; use
 /// [`SensitivePathPolicy`] (or `.to_ascii_lowercase()`) for case-insensitive security matching.
 pub fn normalize_lexical_path(raw: &str) -> String {
+    normalize_lexical_path_cow(raw).into_owned()
+}
+
+// Only accept relative paths whose components are already fixed points.
+// Empty components also reject absolute paths, trailing slashes and doubled separators.
+fn is_clean_lexical_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(char::is_whitespace)
+        && !s.contains(['\0', '\\', ':'])
+        && s.split('/').all(|part| {
+            !part.is_empty() && !part.ends_with('.') && !part.ends_with(char::is_whitespace)
+        })
+}
+
+fn normalize_lexical_path_cow(raw: &str) -> Cow<'_, str> {
+    if is_clean_lexical_path(raw) {
+        return Cow::Borrowed(raw);
+    }
     let mut cur = normalize_lexical_path_once(raw);
     // The first pass converts separators and drive roots. Later changes
     // only remove newly exposed prefixes, whitespace or dot components.
     loop {
         let next = normalize_lexical_path_once(&cur);
         if next == cur {
-            return cur;
+            return Cow::Owned(cur);
         }
         cur = next;
     }
@@ -574,8 +593,13 @@ impl SensitivePathPolicy {
 
     /// Check a single path (lexical or resolved relative) against built-in and `extra_deny_paths`.
     pub fn check_path(&self, raw_path: &str) -> Option<SensitivePathMatch> {
-        let norm = normalize_lexical_path(raw_path);
-        if norm.is_empty() {
+        let norm = normalize_lexical_path_cow(raw_path);
+        if norm.is_empty()
+            || (self.extra_deny_paths.is_empty()
+                && !norm.contains(':')
+                && !norm.starts_with('.')
+                && !norm.contains("/."))
+        {
             return None;
         }
         let lower = norm.to_ascii_lowercase();
@@ -621,7 +645,7 @@ impl SensitivePathPolicy {
                     return Some(SensitivePathMatch {
                         kind: SensitivePathMatchKind::Builtin,
                         matched_pattern: (*pat).to_string(),
-                        normalized_path: norm,
+                        normalized_path: norm.into_owned(),
                     });
                 }
             }
@@ -641,7 +665,7 @@ impl SensitivePathPolicy {
                     return Some(SensitivePathMatch {
                         kind: SensitivePathMatchKind::Builtin,
                         matched_pattern: clean_comp,
-                        normalized_path: norm,
+                        normalized_path: norm.into_owned(),
                     });
                 }
             }
@@ -652,7 +676,7 @@ impl SensitivePathPolicy {
                 return Some(SensitivePathMatch {
                     kind: SensitivePathMatchKind::ExtraDeny,
                     matched_pattern: norm_pat,
-                    normalized_path: norm,
+                    normalized_path: norm.into_owned(),
                 });
             }
         }
@@ -773,6 +797,70 @@ pub fn extract_apply_patch_header_paths(patch_body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_paths_are_borrowed_fixed_points() {
+        for raw in [
+            "",
+            " ",
+            "\tfoo",
+            "foo\u{2003}",
+            "a\0b",
+            r"a\b",
+            "c:x",
+            "a//b",
+            "/a",
+            "a/",
+            ".",
+            "..",
+            "a/./b",
+            "a/../b",
+            "a./b",
+            "a /b",
+            "a\t/b",
+            "a\u{2003}/b",
+        ] {
+            assert!(!is_clean_lexical_path(raw), "{raw:?}");
+        }
+        for a in [
+            "src", ".git", "中 🦀", "./", "a.", "a ", "..", "", r"\\?\C:", "a\0",
+        ] {
+            for b in ["lib.rs", ".env", " x", "y. ", "..", "z:ads", "a//b", ""] {
+                let raw = format!("{a}/{b}");
+                let mut expected = normalize_lexical_path_once(&raw);
+                loop {
+                    let next = normalize_lexical_path_once(&expected);
+                    if next == expected {
+                        break;
+                    }
+                    expected = next;
+                }
+                let norm = normalize_lexical_path_cow(&raw);
+                assert_eq!(norm, expected, "{raw:?}");
+                assert_eq!(
+                    matches!(norm, Cow::Borrowed(_)),
+                    is_clean_lexical_path(&raw)
+                );
+                if is_clean_lexical_path(&raw) {
+                    assert_eq!(raw, expected);
+                }
+            }
+        }
+        assert!(matches!(
+            normalize_lexical_path_cow("src/中.rs"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn builtin_sensitive_patterns_require_a_dot_segment() {
+        for pattern in BUILTIN_SENSITIVE_PATH_PATTERNS {
+            assert!(
+                pattern.starts_with('.') || pattern.contains("/."),
+                "{pattern}"
+            );
+        }
+    }
 
     #[test]
     fn normalize_lexical_path_handles_windows_prefixes_trailing_dots_and_traversal() {

@@ -67,6 +67,16 @@ pub(super) fn fork_session_with_cancel(
         (l1, l2)
     };
 
+    let source_goal = super::goal::read(ctx.data_dir, source_session_id)?;
+    if source_goal
+        .as_ref()
+        .is_some_and(|g| g.state.pending().is_some())
+    {
+        return Err(super::goal::conflict());
+    }
+    if super::goal::read(ctx.data_dir, target_session_id)?.is_some() {
+        return Err(super::goal::conflict());
+    }
     let src_path = ctx
         .data_dir
         .join(encode_session_filename(source_session_id));
@@ -92,6 +102,12 @@ pub(super) fn fork_session_with_cancel(
             parsed_src.dropped_prefix_messages
         )));
     }
+    if source_goal
+        .as_ref()
+        .is_some_and(|g| Some(g.key.instance) != parsed_src.record.instance)
+    {
+        return Err(super::goal::conflict());
+    }
     if parsed_src.record.instance.is_none() {
         let id = SessionRecord::new_instance();
         let tail = (src_fp.len as usize).saturating_sub(parsed_src.valid_prefix_bytes);
@@ -106,6 +122,16 @@ pub(super) fn fork_session_with_cancel(
         ctx.meta_cache.drop_entry(source_session_id);
     }
 
+    if ctx.up_to_message_count.is_some_and(|limit| {
+        limit < parsed_src.record.messages.len()
+            && super::control::unresolved_calls(&parsed_src.record.messages)
+    }) || !super::control::history_tracked(&parsed_src.record)
+        || source_goal
+            .as_ref()
+            .is_some_and(|g| matches!(g.state, elfin_ir::goal::StoredState::Abandoned { .. }))
+    {
+        parsed_src.record.recovery.effects_tracked = Some(false);
+    }
     let target_path = ctx
         .data_dir
         .join(encode_session_filename(target_session_id));
@@ -226,6 +252,8 @@ pub(super) fn fork_session_with_cancel(
     ctx.meta_cache.update_after_write(CacheWriteUpdate {
         session_id: target_session_id,
         path: &target_path,
+        tracked_without_effects: parsed_src.record.recovery.effects_tracked == Some(true)
+            && parsed_src.record.recovery.effects.is_empty(),
         instance: target_instance,
         version: 1,
         valid_prefix_bytes: target_bytes.len(),

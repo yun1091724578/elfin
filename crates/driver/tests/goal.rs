@@ -1024,3 +1024,6 @@ fn snapshot_validation_rejects_corrupt_invariants_and_roundtrips_all_states() {
     bad_settled_rev.key.revision = 1; // < last.settled_revision
     assert_eq!(Goal::from_snapshot(bad_settled_rev), Err(Error::Invalid));
 }
+
+#[path = "goal/recovery.rs"]
+mod recovery;

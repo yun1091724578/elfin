@@ -112,6 +112,7 @@ async fn consume_engine_stream(
 
 #[derive(Debug, Clone)]
 pub struct CliRunSummary {
+    pub rejected_steers: Vec<String>,
     pub unconsumed_steers: Vec<Vec<elfin_ir::UserContent>>,
     pub status: Option<RunStatus>,
     pub exit_code: u8,
@@ -448,6 +449,7 @@ impl CliService {
                 Err(msg) => {
                     renderer.render_error(&msg);
                     return CliRunSummary {
+                        rejected_steers: Vec::new(),
                         unconsumed_steers: Vec::new(),
                         status: None,
                         exit_code: 1,
@@ -504,6 +506,7 @@ impl CliService {
                 let msg = engine_error_message(&err);
                 renderer.render_error(&msg);
                 return CliRunSummary {
+                    rejected_steers: Vec::new(),
                     unconsumed_steers: Vec::new(),
                     status: None,
                     exit_code: 1,
@@ -532,55 +535,61 @@ impl CliService {
 
         let mut turn_renderer = renderer.start_turn();
         turn_renderer.evidence.commit_expected = self.config.commit_expected;
-        let result = if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
-            struct StopFlagGuard(Arc<AtomicBool>);
-            impl Drop for StopFlagGuard {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
+        let (result, rejected_steers) =
+            if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
+                struct StopFlagGuard(Arc<AtomicBool>);
+                impl Drop for StopFlagGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
                 }
-            }
-            let watch_stop = Arc::new(AtomicBool::new(false));
-            let _stop_guard = StopFlagGuard(Arc::clone(&watch_stop));
-            let stop_after = Arc::clone(&watch_stop);
-            let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let (feedback_tx, feedback_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::render::LiveSteerFeedback>();
-            let live_steer = live_steer_for_run.clone();
-            let stream_fut = async {
-                let result = consume_engine_stream(
-                    &mut stream,
-                    &mut turn_renderer,
-                    Some(&stop_after),
-                    live_steer.as_ref(),
-                    Some(feedback_rx),
+                let watch_stop = Arc::new(AtomicBool::new(false));
+                let _stop_guard = StopFlagGuard(Arc::clone(&watch_stop));
+                let stop_after = Arc::clone(&watch_stop);
+                let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let (feedback_tx, feedback_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<crate::render::LiveSteerFeedback>();
+                let live_steer = live_steer_for_run.clone();
+                let stream_fut = async {
+                    let result = consume_engine_stream(
+                        &mut stream,
+                        &mut turn_renderer,
+                        Some(&stop_after),
+                        live_steer.as_ref(),
+                        Some(feedback_rx),
+                    )
+                    .await;
+                    stop_after.store(true, Ordering::Release);
+                    result
+                };
+                let watch_fut = self.io.watch_live_control(
+                    effective_cancel.clone(),
+                    Arc::clone(&watch_stop),
+                    steer_tx,
+                );
+                let steer_fut = async move {
+                    let mut rejected = Vec::new();
+                    while let Some(msg) = steer_rx.recv().await {
+                        let fb = match self.steer_typed(&steer_session_id, &msg).await {
+                            Ok(true) => crate::render::LiveSteerFeedback::Queued(msg),
+                            Ok(false) | Err((Some(EngineErrorKind::SessionNotFound), _)) => {
+                                rejected.push(msg);
+                                crate::render::LiveSteerFeedback::NotActive
+                            }
+                            Err((_, err)) => crate::render::LiveSteerFeedback::Failed(err),
+                        };
+                        let _ = feedback_tx.send(fb);
+                    }
+                    rejected
+                };
+                let (result, _, rejected) = tokio::join!(stream_fut, watch_fut, steer_fut);
+                (result, rejected)
+            } else {
+                (
+                    consume_engine_stream(&mut stream, &mut turn_renderer, None, None, None).await,
+                    Vec::new(),
                 )
-                .await;
-                stop_after.store(true, Ordering::Release);
-                result
             };
-            let watch_fut = self.io.watch_live_control(
-                effective_cancel.clone(),
-                Arc::clone(&watch_stop),
-                steer_tx,
-            );
-            let steer_fut = async move {
-                while let Some(msg) = steer_rx.recv().await {
-                    let fb = match self.steer_typed(&steer_session_id, &msg).await {
-                        Ok(true) => crate::render::LiveSteerFeedback::Queued(msg),
-                        Ok(false) | Err((Some(EngineErrorKind::SessionNotFound), _)) => {
-                            self.io.save_pending_steer_draft(msg);
-                            crate::render::LiveSteerFeedback::NotActive
-                        }
-                        Err((_, err)) => crate::render::LiveSteerFeedback::Failed(err),
-                    };
-                    let _ = feedback_tx.send(fb);
-                }
-            };
-            let (result, _, _) = tokio::join!(stream_fut, watch_fut, steer_fut);
-            result
-        } else {
-            consume_engine_stream(&mut stream, &mut turn_renderer, None, None, None).await
-        };
         let (assistant_text, stats, last_error) = turn_renderer.finish();
 
         match result {
@@ -593,6 +602,7 @@ impl CliService {
                     RunStatus::Failed | RunStatus::BudgetExceeded => 1,
                 };
                 CliRunSummary {
+                    rejected_steers,
                     unconsumed_steers: res.unconsumed_steers,
                     status: Some(res.status),
                     exit_code,
@@ -605,6 +615,7 @@ impl CliService {
                 let msg = engine_error_message(&failure.error);
                 renderer.render_error(&msg);
                 CliRunSummary {
+                    rejected_steers,
                     unconsumed_steers: failure.unconsumed_steers,
                     status: None,
                     exit_code: 1,
@@ -654,7 +665,7 @@ impl CliService {
     pub(crate) async fn inspect_session_resume_state(
         &self,
         session_id: &str,
-    ) -> Result<SessionResumeState, String> {
+    ) -> Result<(SessionResumeState, Vec<Message>), String> {
         let snap = self
             .engine
             .get_session_with(
@@ -684,7 +695,7 @@ impl CliService {
                     .insert(session_id.to_owned());
             }
         }
-        Ok(classify_session_resume_state(&snap.messages))
+        Ok((classify_session_resume_state(&snap.messages), snap.messages))
     }
 
     pub async fn run_scripted_with_cancel(
@@ -693,8 +704,21 @@ impl CliService {
         resume: bool,
         cancel: CancelToken,
     ) -> CliRunSummary {
+        self.run_scripted_with_stdin_flag(prompts, resume, cancel, false)
+            .await
+    }
+
+    /// Set `stdin_only` when the entire first prompt came from stdin.
+    pub async fn run_scripted_with_stdin_flag(
+        &self,
+        prompts: &[String],
+        resume: bool,
+        cancel: CancelToken,
+        stdin_only: bool,
+    ) -> CliRunSummary {
         let renderer = self.build_renderer(true);
         let mut last = CliRunSummary {
+            rejected_steers: Vec::new(),
             unconsumed_steers: Vec::new(),
             status: Some(RunStatus::Completed),
             exit_code: 0,
@@ -728,7 +752,7 @@ impl CliService {
         renderer.render_headless_sandbox_warning();
         if resume {
             let resume_state = match self.inspect_session_resume_state(&session_id).await {
-                Ok(st) => st,
+                Ok((st, _)) => st,
                 Err(err) => {
                     renderer.render_error(&err);
                     last.exit_code = 1;
@@ -779,12 +803,23 @@ impl CliService {
             }
         }
 
-        for prompt in prompts {
+        for (idx, prompt) in prompts.iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
             if renderer.mode() != ResolvedUiMode::Json {
-                self.io.write_out_sanitized(&format!("user> {prompt}\n"));
+                if stdin_only && idx == 0 {
+                    self.io
+                        .write_out_sanitized(&format!("user> [stdin: {} bytes]\n", prompt.len()));
+                } else if let Some((instruction, stdin)) = prompt.split_once("\n\n--- stdin ---\n")
+                {
+                    self.io.write_out_sanitized(&format!(
+                        "user> {instruction}\n[stdin: {} bytes]\n",
+                        stdin.len()
+                    ));
+                } else {
+                    self.io.write_out_sanitized(&format!("user> {prompt}\n"));
+                }
                 self.io.flush();
             }
             let mut req = RunRequest::user_text(&session_id, prompt);

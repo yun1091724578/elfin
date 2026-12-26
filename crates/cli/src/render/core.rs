@@ -30,6 +30,7 @@ pub(crate) enum LiveSteerFeedback {
 }
 
 pub(in crate::render) struct RendererCore {
+    pub(super) workspace_mutated: std::sync::atomic::AtomicBool,
     pub(in crate::render) io: Arc<dyn TerminalIo>,
     pub(in crate::render) mode: ResolvedUiMode,
     pub(in crate::render) color_enabled: bool,
@@ -66,6 +67,7 @@ impl RendererCore {
             last_review: Default::default(),
             access_gate: None,
             telemetry: Default::default(),
+            workspace_mutated: Default::default(),
         }
     }
 
@@ -130,5 +132,19 @@ impl RendererCore {
                 self.io.flush();
             }
         }
+    }
+}
+
+impl RendererCore {
+    pub(in crate::render) fn format_json_envelope(
+        &self,
+        envelope: &elfin_ir::AgentEventEnvelope,
+    ) -> Option<String> {
+        let report = self.sandbox_status.lock().clone();
+        super::format::serialize_json_envelope(
+            envelope,
+            report.as_ref(),
+            self.sandbox_proxy_summary.as_deref(),
+        )
     }
 }

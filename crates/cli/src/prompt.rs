@@ -113,7 +113,7 @@ fn shell_guidance_rule(is_windows: bool) -> &'static str {
         };
     }
     if is_windows {
-        guidance!(" or Set-Location. Chain cmd.exe commands with &&.")
+        guidance!(" or Set-Location. Chain cmd.exe commands with &&. Use bare npm/npx with argv, or shell mode for explicit .cmd/.bat paths.")
     } else {
         guidance!(".")
     }

@@ -1,7 +1,7 @@
 use super::error::Error;
 
 /// The host supplies remaining allowances, never a fresh cumulative host limit.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
     pub turns: Option<u32>,
     pub tools: Option<u32>,
@@ -49,7 +49,7 @@ impl Caps {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub rounds: u32,
     pub active_ms: u64,
@@ -59,7 +59,7 @@ pub struct Limits {
     pub total_cost_microusd: Option<u64>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
     pub turns: u32,
     pub tools: u32,

@@ -329,6 +329,7 @@ async fn project_context_step(
     let sys = state.journal.effective_system_prompt();
     let mut live_wire_profile =
         elfin_ir::ContextWireProfile::from_wire_options(&plan.provider_options);
+    live_wire_profile.single_summary_request = state.journal.controlled.is_some();
     live_wire_profile.omit_prior_turn_reasoning = state.model_omit_prior_turn_reasoning;
     let boundary_compaction = state
         .active_model_key
@@ -425,10 +426,16 @@ async fn project_context_step(
             }
             Some(attempt) => env.policies.context.on_context_overflow(view, attempt),
         };
+    let polled = std::sync::atomic::AtomicBool::new(false);
+    let projection = async {
+        polled.store(true, std::sync::atomic::Ordering::Relaxed);
+        fut.await
+    };
     let res = tokio::select! {
         biased;
         _ = state.budget.cancelled() => {
             cancel.cancel();
+            if polled.load(std::sync::atomic::Ordering::Relaxed) && state.journal.controlled.is_some(){state.budget.mark_unmetered();}
             state
                 .journal
                 .append_turn_aborted_best_effort(
@@ -440,6 +447,7 @@ async fn project_context_step(
         }
         _ = state.budget.wait_wall_deadline() => {
             cancel.cancel();
+            if polled.load(std::sync::atomic::Ordering::Relaxed) && state.journal.controlled.is_some(){state.budget.mark_unmetered();}
             state
                 .journal
                 .append_turn_aborted_best_effort(
@@ -451,12 +459,30 @@ async fn project_context_step(
                 BudgetExceededReason::WallTime,
             )));
         }
-        out = fut => out,
+        out = projection => out,
     };
+    if res.as_ref().is_err_and(|e| {
+        e.remote
+            .as_ref()
+            .is_none_or(|r| r.certainty != "not_executed")
+    }) && state.journal.controlled.is_some()
+    {
+        state.budget.mark_unmetered();
+        if state.budget.missing_metering() {
+            return ContextStep::Stop(Box::new(TurnDirective::Failed {
+                error: EngineError::protocol("context projection did not confirm usage"),
+                partial: None,
+            }));
+        }
+    }
     match (overflow_attempt, res) {
         (None, Ok(Some(mut prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {
-                record_turn_usage(state, usage);
+                if state.journal.controlled.is_some() && usage == &Usage::default() {
+                    state.budget.mark_unmetered();
+                } else {
+                    record_turn_usage(state, usage);
+                }
                 if state.budget.missing_metering() {
                     return ContextStep::Stop(Box::new(TurnDirective::Failed {
                         error: EngineError::protocol(
@@ -496,7 +522,11 @@ async fn project_context_step(
         })),
         (Some(_), Ok(Some(mut prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {
-                record_turn_usage(state, usage);
+                if state.journal.controlled.is_some() && usage == &Usage::default() {
+                    state.budget.mark_unmetered();
+                } else {
+                    record_turn_usage(state, usage);
+                }
                 if state.budget.missing_metering() {
                     return ContextStep::Stop(Box::new(TurnDirective::Failed {
                         error: EngineError::protocol(
@@ -673,6 +703,42 @@ pub(crate) async fn assemble_context(
     }
 }
 
+pub(crate) enum OverflowStop {
+    ProtectedInput,
+    NoRetry,
+}
+
+impl OverflowStop {
+    pub(crate) fn explain(self, mut message: String) -> String {
+        if matches!(self, Self::ProtectedInput) {
+            message.push_str(" The current user input exceeds the available context. It was left intact to avoid losing instructions. Shorten the request or split it into smaller parts.");
+        }
+        message
+    }
+}
+
+fn protected_input_dominates(messages: &[Message], sent_bytes: usize) -> bool {
+    let Some(Message::User { content, .. }) = messages.iter().rev().find(|m| {
+        matches!(
+            m,
+            Message::User {
+                synthetic: false,
+                ..
+            }
+        )
+    }) else {
+        return false;
+    };
+    let bytes = content
+        .iter()
+        .filter_map(|item| match item {
+            elfin_ir::UserContent::Text { text } => Some(text.len()),
+            _ => None,
+        })
+        .sum::<usize>();
+    bytes > 128 && bytes > sent_bytes.saturating_sub(bytes)
+}
+
 pub(crate) async fn retry_context_after_overflow(
     plan: &FrozenRunPlan,
     env: &TurnContextEnv<'_>,
@@ -681,7 +747,7 @@ pub(crate) async fn retry_context_after_overflow(
     mut attempt: u32,
     prev_bytes: usize,
     state: &mut RunState,
-) -> ContextStep<Option<(PreparedContext, u32, u32, usize)>> {
+) -> ContextStep<Result<(PreparedContext, u32, u32, usize), OverflowStop>> {
     while attempt <= crate::run::recovery::MAX_OVERFLOW_RETRIES_HARD_CAP {
         match project_context_step(plan, env, turn, base_compaction_level, Some(attempt), state)
             .await
@@ -695,15 +761,23 @@ pub(crate) async fn retry_context_after_overflow(
                 if let Some((next_level, new_bytes)) =
                     settle_overflow_retry(base_compaction_level, attempt, prev_bytes, &prepared)
                 {
-                    return ContextStep::Ready(Some((prepared, attempt, next_level, new_bytes)));
+                    return ContextStep::Ready(Ok((prepared, attempt, next_level, new_bytes)));
+                }
+                // Only an explicit no-op projection can establish a shrink veto.
+                // RPC errors and policy/hard retry limits carry no such evidence.
+                if prepared.decision.stage == elfin_ir::CompactionStage::None
+                    && prepared.new_checkpoint.is_none()
+                    && protected_input_dominates(&prepared.context.messages, prev_bytes)
+                {
+                    return ContextStep::Ready(Err(OverflowStop::ProtectedInput));
                 }
                 attempt = attempt.saturating_add(1);
             }
-            ContextStep::Ready(None) => return ContextStep::Ready(None),
+            ContextStep::Ready(None) => return ContextStep::Ready(Err(OverflowStop::NoRetry)),
             ContextStep::Stop(d) => return ContextStep::Stop(d),
         }
     }
-    ContextStep::Ready(None)
+    ContextStep::Ready(Err(OverflowStop::NoRetry))
 }
 
 pub(crate) fn record_turn_usage(state: &mut RunState, usage: &Usage) {
@@ -721,7 +795,11 @@ pub(crate) fn add_partial_usage(state: &mut RunState, partial: &Option<Assistant
         let has_usage = p.usage.prompt_tokens() > 0 || p.usage.output > 0 || p.usage.cost.is_some();
         if has_usage {
             record_partial_turn_usage(state, &p.usage);
+            return;
         }
+    }
+    if state.journal.controlled.is_some() {
+        state.budget.mark_unmetered();
     }
 }
 
@@ -807,4 +885,41 @@ pub(super) async fn apply_drained_steers(
         }
         Err(error) => state.settle_journal_error(error, None, clock).await,
     }
+}
+
+pub(super) async fn persist_assistant_if_non_empty(
+    journal: &mut crate::run::journal::SessionJournal,
+    msg: &elfin_ir::AssistantMessage,
+    budget: &crate::budget::BudgetGuard,
+) -> crate::error::EngineResult<()> {
+    if !msg.content.is_empty() {
+        journal
+            .commit_and_persist_assistant(msg.clone(), budget)
+            .await
+    } else {
+        journal.flush_delta(budget).await
+    }
+}
+
+#[test]
+fn overflow_explanation_requires_a_protected_request_and_no_progress() {
+    assert!(protected_input_dominates(
+        &[
+            Message::user_text("x".repeat(4096)),
+            Message::synthetic_user_text("hint", 0)
+        ],
+        4200
+    ));
+    assert!(!protected_input_dominates(&[Message::user_text("hi")], 2));
+    assert!(!protected_input_dominates(
+        &[
+            Message::user_text("x".repeat(5000)),
+            Message::user_text("hi")
+        ],
+        5002
+    ));
+    assert_eq!(OverflowStop::NoRetry.explain("original".into()), "original");
+    assert!(OverflowStop::ProtectedInput
+        .explain("original".into())
+        .contains("left intact"));
 }

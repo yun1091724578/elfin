@@ -1052,17 +1052,97 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
 }
 
 #[tokio::test]
+async fn missing_runtime_key_blocks_requests_without_consuming_shell_attachment() {
+    let io = Arc::new(MockTerminalIo::new(
+        false,
+        &[
+            "!echo batch-one-attachment",
+            "blocked-turn",
+            "/settings api_key local-fixture",
+            "after-repair",
+            "/exit",
+        ],
+    ));
+    let transport = Arc::new(TapeReplayTransport::new(vec![openai_text_tape("ok", 1, 1)]));
+    let app = App::new();
+    let fiber = app
+        .plugin(
+            Arc::new(ProviderPlugin::with_transport(transport.clone())),
+            mock_provider_cfg(),
+        )
+        .await
+        .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({"default_model":"mock-chat"}),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(CliPlugin::with_io(io.clone())
+        .with_runtime_api_key(Some("${ELFIN_BATCH1_UNSET_E6D34F}".into()))
+        .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(fiber)))),
+        json!({"mode":"cli","model":"mock-chat","provider":"deepseek","base_url":"http://mock.local/v1","color":false})).await.unwrap();
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+    let requests = transport.captured_requests();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0].2;
+    assert!(
+        body.contains("batch-one-attachment")
+            && body.contains("after-repair")
+            && !body.contains("blocked-turn"),
+        "{body}"
+    );
+    assert!(io.err.lock().unwrap().contains("ELFIN_BATCH1_UNSET_E6D34F"));
+    app.close().await;
+}
+
+#[tokio::test]
 async fn cli_settings_persist_failure_rolls_back_provider_config() {
-    let dir = std::env::temp_dir().join(format!("elfin_cli_rollback_e2e_{}", std::process::id()));
+    check_settings_rollback(false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cli_settings_replace_failure_rolls_back_provider_config() {
+    check_settings_rollback(true).await;
+}
+
+async fn check_settings_rollback(write_failure: bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "elfin_cli_rollback_e2e_{}_{write_failure}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let blocker_dir = dir.join("settings.json");
-    std::fs::create_dir_all(&blocker_dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // Allow the locked read but deny replacement of the destination on Windows.
+    #[cfg(windows)]
+    let held = if write_failure {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::write(&blocker_dir, "{}").unwrap();
+        Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&blocker_dir)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    if !write_failure {
+        std::fs::create_dir_all(&blocker_dir).unwrap();
+    }
 
     let io = Arc::new(MockTerminalIo::new(
         false,
         &[
             "/model deepseek-reasoner",
             "/settings base_url https://user:secret@proxy.local/v1?token=1",
+            "/reasoning high",
+            "/reasoning",
+            "/settings show",
             "/exit",
         ],
     ));
@@ -1099,6 +1179,7 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_runtime_api_key(Some("runtime-rollback-9988".to_string()))
                 .with_provider_config_updater(Some(elfin_cli::app::provider_settings_updater(
                     provider_fiber,
                 ))),
@@ -1128,8 +1209,21 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
         rolled_back.base_url, "http://mock.local/v1",
         "provider config must roll back on settings persistence failure"
     );
+    let out = io.out.lock().unwrap().clone();
+    assert!(
+        out.contains("****9988") && out.contains("reasoning effort: default"),
+        "{out}"
+    );
+    assert!(!out.contains("origin changed"), "{out}");
     let err = io.err.lock().unwrap().clone();
-    assert!(err.contains("failed to replace settings"), "{err}");
+    let expected = if write_failure {
+        "failed to replace settings"
+    } else {
+        "failed to read settings"
+    };
+    assert!(err.contains(expected), "{err}");
+    #[cfg(windows)]
+    drop(held);
 
     app.close().await;
     let _ = std::fs::remove_dir_all(&dir);

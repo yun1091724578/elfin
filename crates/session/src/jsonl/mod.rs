@@ -5,6 +5,10 @@
 
 mod artifacts;
 mod codec;
+mod control;
+mod goal;
+pub use control::ControlStore;
+use elfin_ir::goal::{ConfirmEffect, ControlledAppend};
 mod index;
 mod meta_cache;
 mod ops_fork;
@@ -42,28 +46,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use vacuum::{try_vacuum_and_commit, VacuumRequest};
 
-// A replacement can preserve both length and timestamps. Check the generation
-// under the session lock before trusting a cache hit. Fall back to the full
-// reader for oversized, missing or malformed headers.
-fn header_matches(path: &Path, id: &str, expected: Option<u64>) -> bool {
-    use std::io::{BufRead, BufReader, Read};
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut line = String::new();
-    if BufReader::new(file.take(4096))
-        .read_line(&mut line)
-        .is_err()
-        || !line.ends_with('\n')
-    {
-        return false;
-    }
-    matches!(serde_json::from_str::<codec::JournalLine>(&line),
-        Ok(codec::JournalLine::Header { instance, session_id, v })
-            if session_id == id && instance == expected && v == JSONL_SCHEMA_VERSION)
-}
-
 struct ExistingJournalState {
+    tracked_without_effects: bool,
     version: u64,
     valid_prefix_bytes: usize,
     message_count: usize,
@@ -140,6 +124,37 @@ impl JsonlSessionStore {
         })
     }
 
+    pub fn control(&self) -> ControlStore<'_> {
+        ControlStore {
+            dir: &self.data_dir,
+            max: self.max_file_bytes,
+            cache: &self.meta_cache,
+        }
+    }
+
+    pub fn controlled_append(
+        &self,
+        mut req: ControlledAppend,
+        c: &CancelToken,
+    ) -> SessionStoreResult<u64> {
+        let ctl = self.control();
+        let _guard = ctl.lock(&req.owner.session_id, c)?;
+        ctl.prepare(&mut req, c)?;
+        self.meta_cache.drop_entry(&req.owner.session_id);
+        self.append_locked(&req.owner.session_id, req.expected_version, req.delta, c)
+    }
+
+    pub fn confirm_effect(&self, req: ConfirmEffect, c: &CancelToken) -> SessionStoreResult<u64> {
+        let ctl = self.control();
+        let id = &req.target.session_id;
+        let _guard = ctl.lock(id, c)?;
+        let Some(delta) = ctl.confirm(&req, c)? else {
+            return Ok(ctl.strict(id, c)?.version);
+        };
+        self.meta_cache.drop_entry(id);
+        self.append_locked(id, req.target.version, delta, c)
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -184,6 +199,7 @@ impl JsonlSessionStore {
         )? {
             Some((mut parsed, mut fp)) => {
                 if parsed.record.instance.is_none() {
+                    goal::ordinary(&self.data_dir, session_id)?;
                     let id = SessionRecord::new_instance();
                     let tail = (fp.len as usize).saturating_sub(parsed.valid_prefix_bytes);
                     fp = upgrade::stamp(&path, id, self.max_file_bytes, self.fsync, cancel)?;
@@ -219,6 +235,7 @@ impl JsonlSessionStore {
         validate_session_id(session_id)?;
         let lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
         let path = self.session_path(session_id);
+        goal::ordinary(&self.data_dir, session_id)?;
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.is_file() && meta.len() == 0 {
                 std::fs::remove_file(&path)
@@ -319,6 +336,25 @@ impl JsonlSessionStore {
     ) -> SessionStoreResult<u64> {
         validate_session_id(session_id)?;
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
+        goal::ordinary(&self.data_dir, session_id)?;
+        let mut delta = delta;
+        self.control().prepare_ordinary(
+            session_id,
+            expected_version,
+            &mut delta,
+            self.salvage_truncated_tail,
+            cancel,
+        )?;
+        self.append_locked(session_id, expected_version, delta, cancel)
+    }
+
+    fn append_locked(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+        cancel: &CancelToken,
+    ) -> SessionStoreResult<u64> {
         let path = self.session_path(session_id);
 
         let stat_meta = match std::fs::metadata(&path) {
@@ -353,10 +389,11 @@ impl JsonlSessionStore {
                 if let Some(cached) = self
                     .meta_cache
                     .get_matching(session_id, &fp)
-                    .filter(|c| header_matches(&path, session_id, c.instance))
+                    .filter(|c| codec::matches_instance(&path, session_id, c.instance))
                 {
                     Some(ExistingJournalState {
                         version: cached.version,
+                        tracked_without_effects: cached.tracked_without_effects,
                         valid_prefix_bytes: cached.valid_prefix_bytes,
                         message_count: cached.message_count,
                         had_salvaged_tail: false,
@@ -384,6 +421,9 @@ impl JsonlSessionStore {
                             let covered_until = valid_covered_until(&parsed.record);
                             Some(ExistingJournalState {
                                 version: parsed.record.version,
+                                tracked_without_effects: parsed.record.recovery.effects_tracked
+                                    == Some(true)
+                                    && parsed.record.recovery.effects.is_empty(),
                                 valid_prefix_bytes: parsed.valid_prefix_bytes,
                                 message_count: parsed.record.messages.len(),
                                 had_salvaged_tail: parsed.had_salvaged_tail,
@@ -411,7 +451,11 @@ impl JsonlSessionStore {
                 )))
             }
             Some(st) => st.instance,
-            None => Some(delta.instance.unwrap_or_else(SessionRecord::new_instance)),
+            None => {
+                let instance = delta.instance.unwrap_or_else(SessionRecord::new_instance);
+                goal::check_generation(&self.data_dir, session_id, instance)?;
+                Some(instance)
+            }
         };
         let current_version = existing_state.as_ref().map_or(0, |st| st.version);
         if current_version != expected_version {
@@ -436,7 +480,15 @@ impl JsonlSessionStore {
             }
         }
 
-        let new_version = expected_version.saturating_add(1);
+        let new_version = expected_version.checked_add(1).ok_or_else(goal::conflict)?;
+        let tracked_without_effects = delta.set_recovery.as_ref().map_or_else(
+            || {
+                existing_state
+                    .as_ref()
+                    .is_some_and(|st| st.tracked_without_effects)
+            },
+            |r| r.effects_tracked == Some(true) && r.effects.is_empty(),
+        );
         let append_line = JournalLineRef::Append {
             v: JSONL_SCHEMA_VERSION,
             version: new_version,
@@ -529,6 +581,7 @@ impl JsonlSessionStore {
                         cancel,
                     })? {
                         self.meta_cache.update_after_write(CacheWriteUpdate {
+                            tracked_without_effects,
                             session_id,
                             path: &path,
                             instance,
@@ -662,6 +715,7 @@ impl JsonlSessionStore {
         };
 
         self.meta_cache.update_after_write(CacheWriteUpdate {
+            tracked_without_effects,
             session_id,
             path: &path,
             instance,
@@ -687,13 +741,16 @@ impl JsonlSessionStore {
     ) -> SessionStoreResult<bool> {
         validate_session_id(session_id)?;
         let lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
+        goal::ordinary(&self.data_dir, session_id)?;
         self.meta_cache.drop_entry(session_id);
         let path = self.session_path(session_id);
+        goal::retire(&self.data_dir, session_id)?;
         let removed = match std::fs::remove_file(&path) {
             Ok(()) => true,
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(e) => return Err(map_io_err("remove session file", &path, e)),
         };
+        goal::remove(&self.data_dir, session_id)?;
         artifacts::remove_session_artifacts(&self.data_dir, session_id);
         lock.release_and_prune_if_unused(&path);
         Ok(removed)
@@ -843,6 +900,9 @@ impl JsonlSessionStore {
                 ));
             }
             let lock = acquire_exclusive_lock(&self.session_lock_path(&sid), cancel)?;
+            if goal::ordinary(&self.data_dir, &sid).is_err() {
+                continue;
+            }
             match std::fs::metadata(&victim_path) {
                 Ok(cur_meta) => {
                     if cur_meta
@@ -861,8 +921,10 @@ impl JsonlSessionStore {
                 Err(e) => return Err(map_io_err("stat idle session candidate", &victim_path, e)),
             }
             self.meta_cache.drop_entry(&sid);
+            goal::retire(&self.data_dir, &sid)?;
             match std::fs::remove_file(&victim_path) {
                 Ok(()) => {
+                    goal::remove(&self.data_dir, &sid)?;
                     artifacts::remove_session_artifacts(&self.data_dir, &sid);
                     lock.release_and_prune_if_unused(&victim_path);
                     return Ok(true);
@@ -908,6 +970,7 @@ impl JsonlSessionStore {
             ));
         }
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
+        goal::ordinary(&self.data_dir, session_id)?;
         artifacts::put_session_artifact(
             &self.data_dir,
             session_id,

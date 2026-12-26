@@ -36,6 +36,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
         vec![
             TOOLS_SERVICE_KEY.to_string(),
             elfin_engine::SESSION_SERVICE_KEY.to_string(),
+            elfin_ir::goal::SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
             elfin_contracts::approval::ApprovalRuleStorage::KEY.to_string(),
             elfin_ir::PERMISSION_SERVICE_KEY.to_string(),
@@ -168,6 +169,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
 
     // Sealed inject check: declared `tools@1` is present; post-mount mutation is hard-rejected.
     assert!(engine_fiber.declares_optional_inject(TOOLS_SERVICE_KEY));
+    assert!(engine_fiber.declares_optional_inject(elfin_ir::goal::SERVICE_KEY));
     assert!(engine_fiber.declares_optional_inject(elfin_ir::HOOKS_SERVICE_KEY));
     assert!(
         engine_fiber.add_optional_inject("secret@1").is_err(),

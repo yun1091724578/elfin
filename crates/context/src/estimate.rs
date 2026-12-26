@@ -122,15 +122,18 @@ pub(crate) fn estimate_text_tokens(text: &str) -> usize {
     }
     let mut ascii_bytes = 0usize;
     let mut ascii_punct = 0usize;
+    let mut non_ascii_chars = 0usize;
     for &b in text.as_bytes() {
         if b < 0x80 {
             ascii_bytes += 1;
             if b.is_ascii_punctuation() {
                 ascii_punct += 1;
             }
+        } else if (b & 0xc0) != 0x80 {
+            // Each UTF-8 scalar has exactly one leading byte.
+            non_ascii_chars += 1;
         }
     }
-    let non_ascii_chars = text.chars().count().saturating_sub(ascii_bytes);
     estimate_token_counts(ascii_bytes, ascii_punct, non_ascii_chars)
 }
 
@@ -454,5 +457,29 @@ pub(crate) fn message_timestamp(msg: &Message) -> u64 {
         Message::User { timestamp, .. } => *timestamp,
         Message::Assistant(a) => a.timestamp,
         Message::ToolResult(tr) => tr.timestamp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_estimate_matches_scalar_counts() {
+        for text in [
+            "",
+            "ASCII!?",
+            "中文，。",
+            "a中?🦀!é",
+            "👩‍💻 + e\u{301}\n，Rust!",
+        ] {
+            let ascii = text.chars().filter(char::is_ascii).count();
+            let punct = text.chars().filter(char::is_ascii_punctuation).count();
+            assert_eq!(
+                estimate_text_tokens(text),
+                estimate_token_counts(ascii, punct, text.chars().count() - ascii),
+                "{text:?}"
+            );
+        }
     }
 }

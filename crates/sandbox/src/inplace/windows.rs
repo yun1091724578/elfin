@@ -24,6 +24,10 @@ use super::windows_acl_plan::{
     check_pending_git_carveout, collect_pending_deny_targets, ensure_extra_dir_acl,
     plan_explicit_extra_dirs, AclRollbackGuard, InitialWorkspaceAclPlan,
 };
+use super::windows_launch::{
+    build_safe_batch_command_line, ensure_node_symlink_env, resolve_windows_executable,
+    windows_launch_plan, WindowsLaunchPlan,
+};
 use crate::error::SandboxError;
 use corin::core::sync::RwLock as SyncRwLock;
 use corin_process::os_job::SuspendedChild;
@@ -31,7 +35,7 @@ use corin_process::{JobLimits, ManagedChild, SandboxCapabilities, SandboxPolicy}
 use elfin_fs::{create_unique_private_dir_with_rng, strip_verbatim_prefix};
 use elfin_ir::{SandboxNetworkMode, SandboxStatusReport};
 use elfin_tools::ShellStdio;
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -64,6 +68,14 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+use windows_sys::Win32::System::{
+    Com::CoTaskMemFree,
+    JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    },
+    Memory::{GetProcessHeap, HeapFree},
 };
 
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
@@ -151,6 +163,7 @@ pub(crate) fn preflight_windows(
 /// Active Windows AppContainer in-place workspace sandbox backend.
 #[derive(Debug)]
 pub struct WindowsInPlaceBackend {
+    pub(super) accounting: Option<Accounting>,
     config: InPlaceSandboxConfig,
     canonical_workspace: PathBuf,
     sid: Arc<OwnedSid>,
@@ -225,6 +238,7 @@ impl WindowsInPlaceBackend {
         drop(coord_lock);
 
         Ok(Self {
+            accounting: None,
             config,
             canonical_workspace,
             sid,
@@ -389,8 +403,19 @@ impl WindowsInPlaceBackend {
         let mut env_pairs = build_filtered_child_env(cmd, &self.private_tmp);
         apply_host_injected_env(&mut env_pairs, &self.config.proxy_env_vars);
         ensure_appcontainer_local_app_data(&mut env_pairs, &self.sid, &self.cached_local_app_data)?;
-        let exe = resolve_windows_executable(cmd.get_program(), &env_pairs)?;
-        let exe = self.runtime().prepare_runtime(exe, cmd, &mut env_pairs);
+        let exe = resolve_windows_executable(cmd.get_program(), &cwd, &env_pairs)?;
+        let (exe, line) = match windows_launch_plan(exe) {
+            WindowsLaunchPlan::DirectPe { exe, prepend_args } => {
+                let exe = self.runtime().prepare_runtime(exe, cmd, &mut env_pairs);
+                ensure_node_symlink_env(&exe, &mut env_pairs);
+                let line = build_windows_command_line(&exe, &prepend_args, cmd)?;
+                (exe, line)
+            }
+            WindowsLaunchPlan::SafeBatch { cmd_exe, batch_exe } => {
+                let line = build_safe_batch_command_line(&cmd_exe, &batch_exe, cmd.get_args())?;
+                (cmd_exe, line)
+            }
+        };
         {
             let writes = self.extra_write_dirs.read();
             elfin_tools::sandbox::bind_workspace_drives(
@@ -402,11 +427,12 @@ impl WindowsInPlaceBackend {
             );
         }
         let suspended = create_appcontainer_process(AppContainerLaunchParams {
+            accounting: self.accounting.as_ref(),
             sid: Arc::clone(&self.sid),
             network_mode: &self.config.network_mode,
             loopback_exempt: self.loopback_exempt,
             exe: &exe,
-            cmd,
+            line,
             cwd: &cwd,
             env_pairs: &env_pairs,
             stdio,
@@ -627,10 +653,6 @@ fn sid_to_string(sid: &OwnedSid) -> io::Result<String> {
 }
 
 fn profile_local_app_data(sid: &OwnedSid) -> io::Result<PathBuf> {
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoTaskMemFree(ptr: *mut c_void);
-    }
     let mut path = null_mut();
     let sid_wide = encode_wide(sid_to_string(sid)?)?;
     // SAFETY: `sid_wide` is NUL-terminated; `path` is freed with `CoTaskMemFree`.
@@ -683,83 +705,6 @@ fn ensure_appcontainer_local_app_data(
     Ok(())
 }
 
-fn resolve_windows_executable(
-    program: &OsStr,
-    env_pairs: &[(OsString, OsString)],
-) -> io::Result<PathBuf> {
-    let raw = Path::new(program);
-    let pathext_val = env_pairs
-        .iter()
-        .find(|(k, _)| {
-            k.to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("PATHEXT"))
-        })
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var_os("PATHEXT"))
-        .unwrap_or_else(|| OsString::from(".EXE;.COM;.BAT;.CMD"));
-    let exts: Vec<String> = pathext_val
-        .to_string_lossy()
-        .split(';')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if raw.is_absolute() || raw.components().count() > 1 {
-        if let Some(found) = try_resolve_candidate(raw, &exts) {
-            return Ok(strip_verbatim_prefix(&found));
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("executable not found: {}", raw.display()),
-        ));
-    }
-
-    let path_val = env_pairs
-        .iter()
-        .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default();
-
-    for dir in std::env::split_paths(&path_val) {
-        if !dir.is_absolute() {
-            continue;
-        }
-        if let Some(found) = try_resolve_candidate(&dir.join(raw), &exts) {
-            return Ok(strip_verbatim_prefix(&found));
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "executable `{}` not found on absolute PATH entries",
-            raw.display()
-        ),
-    ))
-}
-
-fn try_resolve_candidate(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
-    if candidate.is_file() {
-        return Some(
-            candidate
-                .canonicalize()
-                .unwrap_or_else(|_| candidate.to_path_buf()),
-        );
-    }
-    if candidate.extension().is_none() {
-        for ext in exts {
-            let mut os = candidate.as_os_str().to_os_string();
-            os.push(ext);
-            let with_ext = PathBuf::from(os);
-            if with_ext.is_file() {
-                return Some(with_ext.canonicalize().unwrap_or(with_ext));
-            }
-        }
-    }
-    None
-}
-
 fn open_process_token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut raw: HANDLE = null_mut();
     // SAFETY: `process` is a valid handle owned by the caller; `raw` is wrapped in `OwnedHandle`.
@@ -790,11 +735,12 @@ fn get_token_info(handle: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::R
 }
 
 struct AppContainerLaunchParams<'a> {
+    accounting: Option<&'a Accounting>,
     sid: Arc<OwnedSid>,
     network_mode: &'a SandboxNetworkMode,
     loopback_exempt: bool,
     exe: &'a Path,
-    cmd: &'a Command,
+    line: Vec<u16>,
     cwd: &'a Path,
     env_pairs: &'a [(OsString, OsString)],
     stdio: Option<ShellStdio>,
@@ -802,11 +748,12 @@ struct AppContainerLaunchParams<'a> {
 
 fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Result<SuspendedChild> {
     let AppContainerLaunchParams {
+        accounting,
         sid,
         network_mode,
         loopback_exempt,
         exe,
-        cmd,
+        mut line,
         cwd,
         env_pairs,
         stdio,
@@ -851,7 +798,6 @@ fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Resu
     ];
 
     let mut attrs = ProcThreadAttributes::new(2)?;
-    let mut line = build_windows_command_line(exe, cmd)?;
     let env_block = encode_windows_env_block(env_pairs)?;
     let wide_cwd = encode_wide(cwd)?;
     let wide_app = encode_wide(exe)?;
@@ -922,14 +868,16 @@ fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Resu
             ));
         }
 
+        // Both handles are owned and live. Join the observer while the verified
+        // child is still suspended, before Corin attaches its restrictive job.
+        if let Some(job) = accounting {
+            ok_bool(AssignProcessToJobObject(
+                job.0.as_raw_handle(),
+                child.process.as_raw_handle(),
+            ))?;
+        }
         Ok(child)
     }
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetProcessHeap() -> HANDLE;
-    fn HeapFree(h_heap: HANDLE, dw_flags: u32, lp_mem: *const c_void) -> i32;
 }
 
 /// RAII guard for `NetworkIsolationGetAppContainerConfig` allocations: frees each individual
@@ -1065,4 +1013,36 @@ pub fn enable_workspace_loopback_exemption_windows(
         }
     })?;
     Ok(sid_str)
+}
+
+/// Per-sandbox job with no inherited handles, policy or launch capability.
+#[derive(Debug)]
+pub(super) struct Accounting(OwnedHandle);
+impl Accounting {
+    pub(super) fn new() -> io::Result<Self> {
+        // SAFETY: null security attributes and name. Take sole ownership of
+        // the fresh handle only after confirming successful creation.
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(OwnedHandle::from_raw_handle(job)))
+        }
+    }
+    pub(super) fn counts(&self) -> io::Result<(u32, u32)> {
+        // SAFETY: the class, output struct and buffer length agree. The
+        // owned handle remains borrowed until the synchronous query returns.
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+            ok_bool(QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            ))?;
+            Ok((info.TotalProcesses, info.ActiveProcesses))
+        }
+    }
 }

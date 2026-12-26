@@ -28,6 +28,17 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub(crate) fn mark_workspace_mutated(&self) {
+        self.core
+            .workspace_mutated
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn take_workspace_mutated(&self) -> bool {
+        self.core
+            .workspace_mutated
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     pub fn new(
         io: Arc<dyn TerminalIo>,
         mode: ResolvedUiMode,
@@ -284,7 +295,22 @@ impl Renderer {
     }
 
     pub(crate) fn draft_undo(&self) {
-        if self.core.mode != ResolvedUiMode::Tui || !self.core.last_review.lock().has_edits() {
+        let (has_edits, uncertain, n) = {
+            let review = self.core.last_review.lock();
+            (
+                review.has_edits(),
+                review.has_uncertain_writes(),
+                review.turns_ago(),
+            )
+        };
+        if uncertain && !has_edits {
+            self.render_info(tr(
+                "Unconfirmed writes. Inspect files or run git status before undoing anything.",
+                "存在未确认写入，请先人工核对文件或运行 git status，暂不生成撤销草稿。",
+            ));
+            return;
+        }
+        if self.core.mode != ResolvedUiMode::Tui || !has_edits {
             self.render_info(tr(
                 "No confirmed edits to undo in this view.",
                 "当前没有可撤销的已确认修改。",
@@ -297,16 +323,34 @@ impl Renderer {
             "Draft only. Review before sending. Ctrl+C clears it.",
             "仅生成草稿，尚未修改文件。确认后按 Enter，Ctrl+C 清空。",
         ));
-        self.core.io.set_prompt_prefill(Some(tr(
-            "Undo only your edits from the previous task. Check current files first. Preserve other changes. Stop and ask on conflicts or uncertainty. Do not reset the repository.",
-            "只撤销你上个任务所做的文件修改。先核对当前文件，保留其他改动。遇到冲突或不确定时停下询问，禁止重置仓库。"
-        ).into()));
+        let mut draft = undo_request(n);
+        if uncertain {
+            draft.push_str(tr(
+                " Verify unconfirmed writes first.",
+                " 请先核对未确认的写入。",
+            ));
+        }
+        self.core.io.set_prompt_prefill(Some(draft));
     }
     pub fn start_turn(&self) -> TurnRenderer<'_> {
         if self.core.mode == ResolvedUiMode::Tui {
             *self.core.last_metrics.lock() = None;
-            *self.core.last_review.lock() = Default::default();
         }
         TurnRenderer::new(&self.core)
     }
+}
+
+fn undo_request(n: usize) -> String {
+    if n == 0 {
+        return tr("Undo only your confirmed edits from the previous task. Check current files first. Preserve other changes. Stop and ask on conflicts or uncertainty. Do not reset the repository.","只撤销你上个任务所做的已确认文件修改。先核对当前文件，保留其他改动。遇到冲突或不确定时停下询问，禁止重置仓库。").into();
+    }
+    tr(&format!("Undo only your confirmed edits from the most recent editing task ({n} interaction(s) ago). Check current files first and preserve all other changes. If the target edits are unclear, conflicted, or modified by later commands, stop and ask. Do not reset the repository."),
+       &format!("只撤销本会话最近一次含已确认文件修改的任务所做的改动（距今 {n} 次交互前）。先核对当前文件，保留其他改动；若目标改动不明确、存在冲突或后续命令改过文件，请停下询问，禁止重置仓库。")).into()
+}
+
+#[test]
+fn undo_identifies_the_editing_turn_after_followups() {
+    let draft = undo_request(3);
+    assert!(draft.contains("3 interaction(s) ago") && !draft.contains("previous task"));
+    assert!(draft.contains("Do not reset the repository"));
 }

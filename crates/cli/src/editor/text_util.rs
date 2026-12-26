@@ -1,9 +1,10 @@
 //! History filtering/persistence, workspace file discovery, Unicode display width,
 //! sensitive-command masking, and terminal escape sanitization helpers.
 
-use std::collections::VecDeque;
+use corin::core::sync::Mutex;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 pub fn should_record_history(entry: &str) -> bool {
     let trimmed = entry.trim();
@@ -47,56 +48,62 @@ pub fn scan_workspace_files_cancellable(
     max_files: usize,
     cancel: &corin::core::CancelToken,
 ) -> Vec<String> {
-    let mut files = Vec::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(root.to_path_buf());
-    while let Some(dir) = queue.pop_front() {
-        if cancel.is_cancelled() {
-            return files;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<(PathBuf, std::fs::FileType)> = entries
-            .filter_map(|e| {
-                let entry = e.ok()?;
-                let ft = entry.file_type().ok()?;
-                Some((entry.path(), ft))
-            })
-            .collect();
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-        for (path, ft) in children {
-            if ft.is_symlink() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if ft.is_dir() {
-                if matches!(
-                    name,
-                    ".git"
-                        | "target"
-                        | "node_modules"
-                        | "__pycache__"
-                        | ".venv"
-                        | ".pytest_cache"
-                        | "dist"
-                        | "build"
-                ) {
-                    continue;
-                }
-                queue.push_back(path);
-            } else if let Ok(rel) = path.strip_prefix(root) {
-                let norm = rel.to_string_lossy().replace('\\', "/");
-                files.push(norm);
-                if files.len() >= max_files {
-                    return files;
-                }
-            }
-        }
+    scan_workspace_files_with_deny_cancellable(root, max_files, &[], cancel)
+}
+pub(crate) fn scan_workspace_files_with_deny_cancellable(
+    root: &Path,
+    max_files: usize,
+    deny: &[String],
+    cancel: &corin::core::CancelToken,
+) -> Vec<String> {
+    elfin_tools::list_workspace_files_cancellable(
+        root,
+        max_files,
+        &[
+            ".git",
+            "target",
+            "node_modules",
+            "__pycache__",
+            ".venv",
+            ".pytest_cache",
+            "dist",
+            "build",
+        ],
+        deny,
+        cancel,
+    )
+}
+
+#[derive(Default, Debug)]
+struct WorkspaceFileIndexInner {
+    scan_epoch: u64,
+    published_generation: u64,
+    files: Arc<Vec<String>>,
+}
+#[derive(Clone, Default, Debug)]
+pub struct WorkspaceFileIndex(Arc<Mutex<WorkspaceFileIndexInner>>);
+impl WorkspaceFileIndex {
+    pub fn begin_scan(&self) -> u64 {
+        let mut st = self.0.lock();
+        st.scan_epoch = st.scan_epoch.wrapping_add(1);
+        st.scan_epoch
     }
-    files
+    pub fn publish_if_current(&self, epoch: u64, files: Vec<String>) -> bool {
+        let mut st = self.0.lock();
+        if epoch != st.scan_epoch || *st.files == files {
+            return false;
+        }
+        st.files = Arc::new(files);
+        st.published_generation = st.published_generation.wrapping_add(1);
+        true
+    }
+    pub fn snapshot(&self) -> (u64, Arc<Vec<String>>) {
+        let st = self.0.lock();
+        (st.published_generation, st.files.clone())
+    }
+    pub fn generation(&self) -> u64 {
+        self.0.lock().published_generation
+    }
 }
 
 fn is_wide_char(c: char) -> bool {
@@ -210,6 +217,10 @@ pub fn mask_sensitive_input(text: &str, cursor_byte: usize) -> (String, usize) {
 }
 
 pub fn sanitize_terminal_text(input: &str) -> String {
+    sanitize_terminal_text_cow(input).into_owned()
+}
+
+pub(crate) fn sanitize_terminal_text_cow(input: &str) -> std::borrow::Cow<'_, str> {
     let needs_sanitize = input.chars().any(|c| {
         c == '\x1b'
             || c == '\r'
@@ -218,24 +229,30 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             || (c.is_control() && !matches!(c, '\n' | '\t'))
     });
     if !needs_sanitize {
-        return input.to_string();
+        return std::borrow::Cow::Borrowed(input);
     }
 
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
+    visit_sanitized(input, |_, ch| out.push(ch));
+    std::borrow::Cow::Owned(out)
+}
+
+/// Report the original byte index as well as the visible character.
+pub(super) fn visit_sanitized(input: &str, mut emit: impl FnMut(usize, char)) {
+    let mut chars = input.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
         if c == '\r' {
-            if chars.peek() == Some(&'\n') {
+            if chars.peek().map(|(_, c)| c) == Some(&'\n') {
                 chars.next();
-                out.push('\n');
+                emit(idx + 1, '\n');
             }
             continue;
         }
         if c == '\x1b' {
-            match chars.peek().copied() {
+            match chars.peek().map(|&(_, c)| c) {
                 Some('[') => {
                     chars.next();
-                    for esc in chars.by_ref() {
+                    for (_, esc) in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&esc) {
                             break;
                         }
@@ -243,11 +260,11 @@ pub fn sanitize_terminal_text(input: &str) -> String {
                 }
                 Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
                     chars.next();
-                    while let Some(osc) = chars.next() {
+                    while let Some((_, osc)) = chars.next() {
                         if osc == '\x07' || osc == '\u{9c}' {
                             break;
                         }
-                        if osc == '\x1b' && chars.peek() == Some(&'\\') {
+                        if osc == '\x1b' && chars.peek().map(|(_, c)| c) == Some(&'\\') {
                             chars.next();
                             break;
                         }
@@ -261,7 +278,7 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             continue;
         }
         if c == '\u{9b}' {
-            for esc in chars.by_ref() {
+            for (_, esc) in chars.by_ref() {
                 if ('\x40'..='\x7e').contains(&esc) {
                     break;
                 }
@@ -269,11 +286,11 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             continue;
         }
         if matches!(c, '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}') {
-            while let Some(osc) = chars.next() {
+            while let Some((_, osc)) = chars.next() {
                 if osc == '\x07' || osc == '\u{9c}' {
                     break;
                 }
-                if osc == '\x1b' && chars.peek() == Some(&'\\') {
+                if osc == '\x1b' && chars.peek().map(|(_, c)| c) == Some(&'\\') {
                     chars.next();
                     break;
                 }
@@ -286,9 +303,8 @@ pub fn sanitize_terminal_text(input: &str) -> String {
         {
             continue;
         }
-        out.push(c);
+        emit(idx, c);
     }
-    out
 }
 
 /// Clamp a banner text line to at most `max_cols` display cells, appending `…` if truncated.

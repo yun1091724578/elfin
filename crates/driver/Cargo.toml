@@ -6,5 +6,13 @@ rust-version.workspace = true
 license-file.workspace = true
 description = "Goal transitions and settlement policy for the optional Elfin driver"
 
+[dependencies]
+corin.workspace = true
+elfin-contracts.workspace = true
+tokio.workspace = true
+elfin-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true

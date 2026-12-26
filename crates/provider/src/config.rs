@@ -581,7 +581,7 @@ pub(crate) fn is_valid_http_base_url(url: &str) -> bool {
 
 /// Canonical endpoint key `(scheme, lower-host, effective-port, trimmed-path)` with userinfo,
 /// query, and fragment stripped. Used to bind provider API keys to their configured endpoint.
-pub(crate) fn canonical_endpoint(url: &str) -> Option<String> {
+pub fn canonical_endpoint(url: &str) -> Option<String> {
     if !is_valid_http_base_url(url) {
         return None;
     }

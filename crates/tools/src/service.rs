@@ -42,6 +42,18 @@ pub struct ToolsService {
 
 impl ToolsService {
     pub fn new(config: ToolsPluginConfig) -> ToolsResult<Self> {
+        Self::open(config, false)
+    }
+
+    /// Host-owned private verification root. It may not include other write grants.
+    pub fn new_exclusive(config: ToolsPluginConfig) -> ToolsResult<Self> {
+        if config.host_full_access || !config.extra_write_roots.is_empty() {
+            return Err(ToolsError::Config("unexpected private write grants".into()));
+        }
+        Self::open(config, true)
+    }
+
+    fn open(config: ToolsPluginConfig, private: bool) -> ToolsResult<Self> {
         validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let root = config.resolve_workspace_root()?;
         let sandbox = WorkspaceSandbox::with_roots(
@@ -50,7 +62,8 @@ impl ToolsService {
             &config.extra_write_roots,
             config.host_full_access,
         )?
-        .with_extra_deny_paths(config.extra_deny_paths.clone());
+        .with_extra_deny_paths(config.extra_deny_paths.clone())
+        .registered(private)?;
         let read_ledger = Arc::new(ReadLedger::default());
         let bg_procs = Arc::new(BackgroundProcessRegistry::default());
         let shell_sandbox = Arc::new(RwLock::new(None));
@@ -249,11 +262,16 @@ impl ToolsService {
         roots: &WorkspaceSandbox,
         reads: &[String],
         writes: &[String],
-    ) {
+    ) -> ToolsResult<()> {
         let mut cfg = self.config.write();
+        let restored = roots
+            .clone()
+            .with_host_full_access(cfg.host_full_access)
+            .registered(false)?;
         cfg.extra_read_roots = reads.to_vec();
         cfg.extra_write_roots = writes.to_vec();
-        *self.sandbox.write() = Arc::new(roots.clone().with_host_full_access(cfg.host_full_access));
+        *self.sandbox.write() = Arc::new(restored);
+        Ok(())
     }
 
     pub fn clear_session_permits(&self) {
@@ -267,19 +285,21 @@ impl ToolsService {
         host_full_access: bool,
         enable_write: bool,
         enable_shell: bool,
-    ) {
-        {
-            let mut cfg = self.config.write();
-            cfg.host_full_access = host_full_access;
-            cfg.enable_write = enable_write;
-            cfg.enable_shell = enable_shell;
+    ) -> ToolsResult<()> {
+        let mut cfg = self.config.write();
+        let mut sandbox = self.sandbox.write();
+        if cfg.host_full_access != host_full_access {
+            let next = sandbox
+                .as_ref()
+                .clone()
+                .with_host_full_access(host_full_access)
+                .registered(false)?;
+            *sandbox = Arc::new(next);
         }
-        let next = self
-            .sandbox()
-            .as_ref()
-            .clone()
-            .with_host_full_access(host_full_access);
-        *self.sandbox.write() = Arc::new(next);
+        cfg.host_full_access = host_full_access;
+        cfg.enable_write = enable_write;
+        cfg.enable_shell = enable_shell;
+        Ok(())
     }
 
     /// Host-only runtime grant adding an existing non-sensitive directory to `extra_read_roots`
@@ -341,7 +361,8 @@ impl ToolsService {
             &next_cfg.extra_write_roots,
             next_cfg.host_full_access,
         )?
-        .with_extra_deny_paths(next_cfg.extra_deny_paths);
+        .with_extra_deny_paths(next_cfg.extra_deny_paths)
+        .registered(false)?;
         Ok((stripped, rebuilt))
     }
 
@@ -362,7 +383,7 @@ impl ToolsService {
     where
         F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
-        let (next_host_full, rebuild_sandbox) = {
+        {
             let mut guard = self.config.write();
             let mut next = guard.clone();
             update(&mut next)?;
@@ -382,17 +403,16 @@ impl ToolsService {
                 return Err("stop active background processes before reducing access".into());
             }
             let host_changed = next.host_full_access != guard.host_full_access;
-            let host_val = next.host_full_access;
+            if host_changed {
+                let mut sandbox = self.sandbox.write();
+                let updated = sandbox
+                    .as_ref()
+                    .clone()
+                    .with_host_full_access(next.host_full_access)
+                    .registered(false)?;
+                *sandbox = Arc::new(updated);
+            }
             *guard = next;
-            (host_val, host_changed)
-        };
-        if rebuild_sandbox {
-            let next_sb = self
-                .sandbox()
-                .as_ref()
-                .clone()
-                .with_host_full_access(next_host_full);
-            *self.sandbox.write() = Arc::new(next_sb);
         }
         Ok(())
     }
@@ -490,6 +510,10 @@ impl ToolsService {
                     &shell_report,
                     out,
                 );
+            }
+            // Historical slices are never evidence, even if they contain test summaries.
+            if crate::checks::historical_poll(out) {
+                return outcome;
             }
             if let Some(observation) = crate::checks::classify(out) {
                 out.set_check_observation(observation);
@@ -668,6 +692,57 @@ mod tests {
             session_id: None,
             run_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn historical_poll_is_independent_of_sequential_reads_and_checks() {
+        let ws = tempfile::tempdir().unwrap();
+        let svc = ToolsService::new(
+            ToolsPluginConfig::default()
+                .with_workspace_root(ws.path().to_string_lossy())
+                .with_shell(true),
+        )
+        .unwrap();
+        let cmd = if cfg!(windows) {
+            "echo ABCDEFGHIJ & echo STDERR_MARKER >&2"
+        } else {
+            "echo ABCDEFGHIJ; echo STDERR_MARKER >&2"
+        };
+        let start = svc
+            .execute(
+                req("proc_start", json!({"command":cmd})),
+                CancelToken::new(),
+            )
+            .await;
+        let id = &start.metadata.as_ref().unwrap()["proc_id"];
+        let poll = |args| svc.execute(req("proc_poll", args), CancelToken::new());
+        let first = poll(json!({"proc_id":id,"wait_ms":5000,"max_output_bytes":4})).await;
+        assert!(!first.is_error);
+        let history = poll(json!({"proc_id":id,"stdout_offset":1,"max_output_bytes":3})).await;
+        let text = history.all_text_blocks().collect::<String>();
+        assert!(
+            text.contains("[1, 4) / ") && text.contains("BCD") && !text.contains("STDERR_MARKER"),
+            "{text}"
+        );
+        assert!(crate::checks::historical_poll(&history));
+        assert!(
+            history.check_observation().is_none() && crate::checks::classify(&history).is_none()
+        );
+        let next = poll(json!({"proc_id":id,"wait_for_exit":true})).await;
+        assert!(next
+            .all_text_blocks()
+            .collect::<String>()
+            .contains("EFGHIJ"));
+        let replay = poll(json!({"proc_id":id,"stderr_offset":0})).await;
+        assert!(replay
+            .all_text_blocks()
+            .collect::<String>()
+            .contains("STDERR_MARKER"));
+        let last = poll(json!({"proc_id":id})).await;
+        assert!(last
+            .all_text_blocks()
+            .collect::<String>()
+            .contains("no new output"));
     }
 
     #[tokio::test]

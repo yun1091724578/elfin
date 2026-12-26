@@ -135,6 +135,7 @@ fn summary(line: &str) -> Option<TestOutputSignal> {
 /// Emit a concise, backend-aware hint when a non-zero command exit under an active OS sandbox
 /// looks like a kernel-enforced filesystem or network denial (`PermissionError`, `Access is
 /// denied`, `EACCES`, `EROFS`, or network-blocked failure).
+#[cfg(test)]
 pub(crate) fn sandbox_denial_hint(
     exit_code: i32,
     stdout: &str,
@@ -142,6 +143,10 @@ pub(crate) fn sandbox_denial_hint(
     report: &SandboxStatusReport,
 ) -> Option<String> {
     let info = classify_sandbox_denial(exit_code, stdout, stderr, report)?;
+    denial_hint(&info, report)
+}
+
+fn denial_hint(info: &SandboxBlockInfo, report: &SandboxStatusReport) -> Option<String> {
     let backend = report.backend.trim();
     let backend_label = if backend.is_empty() {
         "os-sandbox"
@@ -283,11 +288,17 @@ pub(crate) fn classify_sandbox_denial(
     } else {
         backend
     };
-    let combined = format!("{stdout}\n{stderr}").to_lowercase();
-    let fs_denial = looks_like_sandbox_fs_denial(&combined);
-    // Exit statuses are program-defined. A timeout, DNS failure or refused
-    // connection alone is insufficient evidence for an unconfined replay.
-    if report.network_isolated && looks_like_sandbox_network_denial(&combined) {
+    let mut fs_denial = false;
+    let mut network = false;
+    for raw in stdout.lines().chain(stderr.lines()) {
+        let line = raw.to_ascii_lowercase();
+        if remote_denial(&line) {
+            continue;
+        }
+        network |= report.network_isolated && looks_like_sandbox_network_denial(&line);
+        fs_denial |= looks_like_sandbox_fs_denial(&line);
+    }
+    if network {
         return Some(SandboxBlockInfo {
             kind: SandboxBlockedKind::Network,
             summary: format!("OS sandbox ({backend_label}) blocked outbound network access"),
@@ -395,9 +406,107 @@ pub(crate) fn attach_sandbox_block_metadata(
             return;
         };
         if let Some(info) = classify_sandbox_denial(exit_code, &combined, "", shell_report) {
+            #[cfg(unix)]
+            if matches!(info.kind, SandboxBlockedKind::Filesystem)
+                && missing_execute_bit(arguments, sandbox, &combined)
+            {
+                output.content.push(elfin_ir::UserContent::Text {text:"\n[hint: the workspace script has no execute bit. Check its permissions or invoke the intended interpreter explicitly.]".into()});
+                return;
+            }
+            if let Some(hint) = denial_hint(&info, shell_report) {
+                if let Some(elfin_ir::UserContent::Text { text }) = output.content.last_mut() {
+                    text.push_str(&hint);
+                }
+            }
             output.set_sandbox_blocked(info);
         }
     }
+}
+
+#[cfg(unix)]
+fn missing_execute_bit(
+    args: &serde_json::Value,
+    sandbox: &crate::sandbox::WorkspaceSandbox,
+    output: &str,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = args["command"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| args["argv"].get(0)?.as_str())
+        .unwrap_or("")
+        .trim();
+    let executable = if args["argv"].is_array() {
+        exe
+    } else {
+        exe.split_whitespace().next().unwrap_or("")
+    };
+    if !executable.contains('/') || executable.contains([';', '|', '&', '$', '>', '<']) {
+        return false;
+    }
+    let mut found = false;
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if looks_like_sandbox_network_denial(&lower) {
+            return false;
+        }
+        if !looks_like_sandbox_fs_denial(&lower) {
+            continue;
+        }
+        if !lower.contains("permission denied")
+            || lower.contains("os error")
+            || lower.contains("erofs")
+            || !line
+                .split([' ', ':', '\'', '"'])
+                .any(|part| part == executable)
+        {
+            return false;
+        }
+        found = true;
+    }
+    let path = sandbox
+        .root()
+        .join(args["cwd"].as_str().unwrap_or("."))
+        .join(executable);
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    found
+        && path.starts_with(sandbox.root())
+        && path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 == 0)
+}
+
+fn remote_denial(line: &str) -> bool {
+    (line.contains("permission denied (")
+        && ["publickey", "password", "keyboard-interactive"]
+            .iter()
+            .any(|method| line.contains(method)))
+        || (line.contains("remote: permission to ") && line.contains("denied"))
+        || [
+            "fatal: could not read from remote",
+            "accessdenied",
+            "403 forbidden",
+            "401 unauthorized",
+            "insufficient_scope",
+            "authentication failed",
+            "permission_denied",
+        ]
+        .iter()
+        .any(|needle| line.contains(needle))
+}
+
+fn contains_denial(line: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|&needle| {
+        line.match_indices(needle).any(|(i, _)| {
+            !needle.ends_with(|c: char| c.is_ascii_digit())
+                || !line
+                    .as_bytes()
+                    .get(i + needle.len())
+                    .is_some_and(u8::is_ascii_digit)
+        })
+    })
 }
 
 fn looks_like_sandbox_network_denial(combined_lower: &str) -> bool {
@@ -416,12 +525,32 @@ fn looks_like_sandbox_network_denial(combined_lower: &str) -> bool {
         "wsaeacces",
         "network access is blocked",
     ];
-    NEEDLES.iter().any(|needle| combined_lower.contains(needle))
+    contains_denial(combined_lower, NEEDLES)
 }
 
 fn looks_like_sandbox_fs_denial(combined_lower: &str) -> bool {
+    if combined_lower.contains("permissionerror:")
+        && !combined_lower.contains("access is denied")
+        && !contains_denial(
+            combined_lower,
+            &[
+                "errno 13",
+                "errno 30",
+                "winerror 5",
+                "os error 5",
+                "os error 13",
+                "os error 30",
+                "erofs",
+                "eacces",
+                "eperm",
+            ],
+        )
+    {
+        return false;
+    }
     const NEEDLES: &[&str] = &[
-        "permissionerror",
+        "errno 13",
+        "errno 30",
         "permission denied",
         "access is denied",
         "拒绝访问",
@@ -437,12 +566,38 @@ fn looks_like_sandbox_fs_denial(combined_lower: &str) -> bool {
         "os error 13",
         "os error 30",
     ];
-    NEEDLES.iter().any(|needle| combined_lower.contains(needle))
+    contains_denial(combined_lower, NEEDLES)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn workspace_script_without_execute_bits_needs_local_fix() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let sandbox = crate::sandbox::WorkspaceSandbox::new(root.path()).unwrap();
+        let mut report = SandboxStatusReport::unconfined();
+        report.enforcement = SandboxEnforcementLevel::Full;
+        let mut out = ToolExecutionOutput::err_text("sh: 1: ./run.sh: Permission denied");
+        out.metadata = Some(serde_json::json!({"exit_code":126}));
+        attach_sandbox_block_metadata(
+            "shell",
+            &serde_json::json!({"command":"./run.sh"}),
+            &sandbox,
+            &report,
+            &mut out,
+        );
+        assert!(out.sandbox_blocked().is_none());
+        assert!(out
+            .all_text_blocks()
+            .any(|text| text.contains("execute bit")));
+    }
+
     #[test]
     fn a_vacuous_doc_test_does_not_mask_executed_tests() {
         assert_eq!(
@@ -515,6 +670,34 @@ mod tests {
             gaps: Vec::new(),
         };
         let unconfined = SandboxStatusReport::unconfined();
+        for sample in [
+            "os error 53",
+            "os error 130",
+            "os error 301",
+            "WinError 50",
+            "error 100130",
+            "Permission denied (publickey,password).",
+            "remote: Permission to a/b denied",
+            "fatal: could not read from remote: permission denied",
+            "AccessDeniedException: permission denied",
+            "403 Forbidden: Permission denied",
+            "401 Unauthorized: permission denied",
+            "insufficient_scope: permission denied",
+            "authentication failed: permission denied",
+            "permission_denied",
+            "E PermissionError: permission denied",
+        ] {
+            assert!(
+                sandbox_denial_hint(1, "", sample, &active).is_none(),
+                "{sample}"
+            );
+        }
+        for sample in ["os error 5", "EROFS", "network access is blocked"] {
+            assert!(
+                sandbox_denial_hint(1, "test result: FAILED\nAccessDenied", sample, &active)
+                    .is_some()
+            );
+        }
 
         assert_eq!(
             sandbox_denial_hint(0, "", "PermissionError: [Errno 13]", &active),

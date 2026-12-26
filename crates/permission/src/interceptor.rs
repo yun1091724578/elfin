@@ -33,6 +33,26 @@ pub fn build_core_method_allow_list() -> MethodAllowList {
         .allow_plugin_service("elfin-engine", PROVIDER_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", TOOLS_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", SESSION_SERVICE_KEY)
+        .allow_plugin_methods(
+            "elfin-driver",
+            elfin_ir::goal::ENGINE_CONTROL_KEY,
+            ["check_history", "cancel_attempt", "run_stream"],
+        )
+        .allow_plugin_methods(
+            "elfin-driver",
+            elfin_ir::goal::SERVICE_KEY,
+            ["goal_load", "goal_cas"],
+        )
+        .allow_plugin_methods(
+            "elfin-engine",
+            elfin_ir::goal::SERVICE_KEY,
+            [
+                "ordinary",
+                "controlled_read",
+                "controlled_append",
+                "confirm_effect",
+            ],
+        )
         .allow_plugin_service("elfin-engine", CONTEXT_SERVICE_KEY)
         .allow_plugin_service("elfin-engine", PERMISSION_SERVICE_KEY)
         .allow_plugin_method("elfin-engine", HOOKS_SERVICE_KEY, "run")

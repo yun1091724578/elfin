@@ -5,7 +5,9 @@
 //! main terminal (leaving native scrollback and drag-to-copy intact) via an RAII guard on exit.
 
 use super::guard::{InspectorScreenGuard, SyncOutputGuard};
-use super::text_util::{char_display_width, sanitize_terminal_text};
+use super::text_util::{
+    char_display_width, clamp_banner_line, display_width, sanitize_terminal_text,
+};
 use corin::core::CancelToken;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -24,113 +26,371 @@ pub struct FoldInspectEntry {
     pub detail_lines: Vec<String>,
 }
 
+const MAX_WRAPPED_ROWS_PER_LINE: usize = 32;
+
+#[derive(Clone, Copy)]
+struct InspectorLayout {
+    w: usize,
+    h: usize,
+    header_rows: usize,
+    body_h: usize,
+    body_w: usize,
+}
+impl InspectorLayout {
+    fn new((w, h): (u16, u16)) -> Self {
+        let (w, h) = (usize::from(w).max(1), usize::from(h).max(1));
+        let header_rows = usize::from(h >= 3) + usize::from(h >= 5);
+        let body_h = h - header_rows - usize::from(h >= 2);
+        Self {
+            w,
+            h,
+            header_rows,
+            body_h,
+            body_w: w,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct VisualRow {
     entry_idx: usize,
-    is_header: bool,
+    detail_idx: Option<usize>,
     text: String,
 }
+impl VisualRow {
+    fn anchor(&self) -> (usize, Option<usize>) {
+        (self.entry_idx, self.detail_idx)
+    }
+}
 
-fn build_visual_rows(entries: &[FoldInspectEntry], expanded: &[bool]) -> Vec<VisualRow> {
+fn clean_line(line: &str) -> String {
+    sanitize_terminal_text(line)
+        .replace('\t', "    ")
+        .replace('\n', " ")
+}
+
+fn wrap_detail(text: &str, width: usize, mut emit: impl FnMut(String)) {
+    let w = width.max(1);
+    let mut rest = text;
+    for n in 0..MAX_WRAPPED_ROWS_PER_LINE {
+        let indent = if w < 6 {
+            0
+        } else if n == 0 || w < 12 {
+            4
+        } else {
+            6
+        };
+        let room = w - indent;
+        let prefix = " ".repeat(indent);
+        if n + 1 == MAX_WRAPPED_ROWS_PER_LINE {
+            emit(format!("{prefix}{}", clamp_banner_line(rest, room)));
+            break;
+        }
+        let mut cols = 0;
+        let mut end = 0;
+        for (i, ch) in rest.char_indices() {
+            let cw = char_display_width(ch);
+            if cols + cw > room {
+                break;
+            }
+            cols += cw;
+            end = i + ch.len_utf8();
+        }
+        if end == 0 && !rest.is_empty() {
+            // A two-cell glyph cannot fit even by itself in a one-cell terminal.
+            emit("…".into());
+            rest = &rest[rest.ceil_char_boundary(1)..];
+        } else {
+            emit(format!("{prefix}{}", &rest[..end]));
+            rest = &rest[end..];
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+}
+
+fn build_visual_rows(
+    entries: &[FoldInspectEntry],
+    expanded: &[bool],
+    wrap: bool,
+    width: usize,
+) -> Vec<VisualRow> {
     let mut rows = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let is_open = expanded.get(idx).copied().unwrap_or(false);
-        let arrow = if is_open { "▾" } else { "▸" };
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        let open = expanded.get(entry_idx).copied().unwrap_or(false);
+        let arrow = if open { "▾" } else { "▸" };
         rows.push(VisualRow {
-            entry_idx: idx,
-            is_header: true,
-            text: format!("{arrow} {}", sanitize_terminal_text(&entry.header)),
+            entry_idx,
+            detail_idx: None,
+            text: format!("{arrow} {}", clean_line(&entry.header)),
         });
-        if is_open {
-            for line in &entry.detail_lines {
-                rows.push(VisualRow {
-                    entry_idx: idx,
-                    is_header: false,
-                    text: format!("    {}", sanitize_terminal_text(line)),
-                });
+        if open {
+            for (i, raw) in entry.detail_lines.iter().enumerate() {
+                let text = clean_line(raw);
+                let push = |text| {
+                    rows.push(VisualRow {
+                        entry_idx,
+                        detail_idx: Some(i),
+                        text,
+                    })
+                };
+                if wrap {
+                    wrap_detail(&text, width, push)
+                } else {
+                    rows.push(VisualRow {
+                        entry_idx,
+                        detail_idx: Some(i),
+                        text: format!("    {text}"),
+                    })
+                }
             }
         }
     }
     rows
 }
 
-fn truncate_to_cols(s: &str, max_cols: usize) -> String {
-    let mut out = String::new();
-    let mut cols = 0usize;
-    for ch in s.chars() {
-        let w = char_display_width(ch);
-        if cols + w > max_cols {
-            if max_cols >= 1 && cols < max_cols {
-                out.push('…');
-            }
+fn slice_cols(text: &str, x: usize, w: usize) -> String {
+    if w == 0 {
+        return String::new();
+    }
+    let mut start = 0;
+    let mut col = 0;
+    for (i, c) in text.char_indices() {
+        if col >= x {
             break;
         }
-        out.push(ch);
-        cols += w;
+        col += char_display_width(c);
+        start = i + c.len_utf8();
     }
+    let left = usize::from(start > 0 && w > 1);
+    let mut out = if left > 0 {
+        "…".to_owned()
+    } else {
+        String::new()
+    };
+    let rest = &text[start..];
+    out.push_str(&clamp_banner_line(rest, w - left));
     out
 }
 
-fn draw_inspector(
-    out: &mut impl Write,
-    title: &str,
-    rows: &[VisualRow],
-    selected_entry: usize,
-    scroll_top: usize,
-    term_w: u16,
-    term_h: u16,
-) {
-    let w = (term_w as usize).max(20);
-    let h = (term_h as usize).max(6);
-    let header_rows = 2usize;
-    let footer_rows = 1usize;
-    let body_h = h.saturating_sub(header_rows + footer_rows).max(1);
+struct Inspector {
+    layout: InspectorLayout,
+    rows: Vec<VisualRow>,
+    expanded: Vec<bool>,
+    selected: usize,
+    top: usize,
+    scroll_x: usize,
+    max_scroll_x: usize,
+    wrap: bool,
+}
+impl Inspector {
+    fn new(entries: &[FoldInspectEntry], layout: InspectorLayout) -> Self {
+        let mut state = Self {
+            layout,
+            rows: Vec::new(),
+            expanded: vec![false; entries.len()],
+            selected: entries.len().saturating_sub(1),
+            top: 0,
+            scroll_x: 0,
+            max_scroll_x: 0,
+            wrap: true,
+        };
+        state.rebuild(entries);
+        state.snap();
+        state
+    }
 
+    fn rebuild(&mut self, entries: &[FoldInspectEntry]) {
+        let anchor = self.rows.get(self.top).map(VisualRow::anchor);
+        let w = self.layout.body_w;
+        self.rows = build_visual_rows(entries, &self.expanded, self.wrap, w);
+        if let Some(key) = anchor {
+            if let Some(idx) = self.rows.iter().position(|r| r.anchor() == key) {
+                self.top = idx;
+            }
+        }
+        let longest = if self.wrap {
+            0
+        } else {
+            self.rows
+                .iter()
+                .map(|r| display_width(&r.text))
+                .max()
+                .unwrap_or(0)
+        };
+        self.max_scroll_x = if longest > w {
+            longest - w + usize::from(w > 1)
+        } else {
+            0
+        };
+        self.scroll_x = self.scroll_x.min(self.max_scroll_x);
+        self.clamp_top();
+    }
+    fn clamp_top(&mut self) {
+        self.top = self
+            .top
+            .min(self.rows.len().saturating_sub(self.layout.body_h));
+    }
+    fn snap(&mut self) {
+        if let Some(idx) = self
+            .rows
+            .iter()
+            .position(|r| r.anchor() == (self.selected, None))
+        {
+            self.top = self
+                .top
+                .clamp((idx + 1).saturating_sub(self.layout.body_h), idx);
+        }
+        self.clamp_top();
+    }
+    fn toggle(&mut self, entries: &[FoldInspectEntry]) {
+        if let Some(flag) = self.expanded.get_mut(self.selected) {
+            *flag = !*flag;
+        }
+        self.rebuild(entries);
+        self.snap();
+    }
+    fn handle(&mut self, ev: Event, entries: &[FoldInspectEntry]) -> bool {
+        let page = self.layout.body_h.saturating_sub(1).max(1);
+        match ev {
+            Event::Key(KeyEvent {
+                code,
+                modifiers,
+                kind,
+                ..
+            }) if kind != KeyEventKind::Release => {
+                let shift = modifiers.contains(KeyModifiers::SHIFT);
+                match code {
+                    KeyCode::Esc | KeyCode::Char('q') => return false,
+                    KeyCode::Char('c' | 'o') if modifiers.contains(KeyModifiers::CONTROL) => {
+                        return false
+                    }
+                    KeyCode::Up if shift => self.top = self.top.saturating_sub(1),
+                    KeyCode::Down if shift => self.top = self.top.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.selected = self.selected.saturating_sub(1);
+                        self.snap();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.selected = (self.selected + 1).min(entries.len().saturating_sub(1));
+                        self.snap();
+                    }
+                    KeyCode::PageUp => self.top = self.top.saturating_sub(page),
+                    KeyCode::PageDown => self.top = self.top.saturating_add(page),
+                    KeyCode::Enter | KeyCode::Char(' ') => self.toggle(entries),
+                    KeyCode::Char('a') => {
+                        let open = self.expanded.iter().any(|&v| !v);
+                        self.expanded.fill(open);
+                        self.rebuild(entries);
+                        self.snap();
+                    }
+                    KeyCode::Char('w') => {
+                        self.wrap = !self.wrap;
+                        self.scroll_x = 0;
+                        self.rebuild(entries);
+                    }
+                    KeyCode::Left | KeyCode::Char('h') if !self.wrap => {
+                        self.scroll_x = self.scroll_x.saturating_sub(8)
+                    }
+                    KeyCode::Right | KeyCode::Char('l') if !self.wrap => {
+                        self.scroll_x = (self.scroll_x + 8).min(self.max_scroll_x)
+                    }
+                    KeyCode::Home | KeyCode::Char('0') => self.scroll_x = 0,
+                    _ => {}
+                }
+            }
+            Event::Mouse(MouseEvent { kind, row, .. }) => match kind {
+                MouseEventKind::ScrollUp => self.top = self.top.saturating_sub(3),
+                MouseEventKind::ScrollDown => self.top = self.top.saturating_add(3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(offset) = usize::from(row)
+                        .checked_sub(self.layout.header_rows)
+                        .filter(|&n| n < self.layout.body_h)
+                    {
+                        if let Some(row) = self.rows.get(self.top + offset) {
+                            self.selected = row.entry_idx;
+                            self.toggle(entries);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Resize(w, h) => {
+                let old = self.layout.w;
+                self.layout = InspectorLayout::new((w, h));
+                if old != self.layout.w {
+                    self.rebuild(entries)
+                }
+            }
+            _ => {}
+        }
+        self.clamp_top();
+        true
+    }
+}
+
+fn draw_inspector(out: &mut impl Write, title: &str, state: &Inspector) {
+    let layout = state.layout;
     let mut sync = SyncOutputGuard::begin(out);
     let out = sync.writer();
     let _ = execute!(out, MoveTo(0, 0), Clear(ClearType::All));
-    let clean_title = sanitize_terminal_text(title);
-    let title_line = truncate_to_cols(&format!(" {clean_title} "), w);
-    let _ = write!(out, "\x1b[1;36m{title_line}\x1b[0m\r\n");
-    let hint_line = truncate_to_cols(
-        " Click any item or press Enter/Space to expand/collapse · ↑/↓ scroll · a toggle all · Esc/q/Ctrl+O close",
-        w,
-    );
-    let _ = write!(out, "\x1b[2m{hint_line}\x1b[0m\r\n");
-
-    for offset in 0..body_h {
-        let row_idx = scroll_top + offset;
-        let Some(vrow) = rows.get(row_idx) else {
-            let _ = write!(out, "\r\n");
-            continue;
-        };
-        let clipped = truncate_to_cols(&vrow.text, w.saturating_sub(2));
-        if vrow.is_header && vrow.entry_idx == selected_entry {
-            let _ = write!(out, "\x1b[7;1m {clipped}\x1b[0m\r\n");
-        } else if vrow.is_header {
-            let _ = write!(out, "\x1b[33m {clipped}\x1b[0m\r\n");
-        } else {
-            let _ = write!(out, "\x1b[2m {clipped}\x1b[0m\r\n");
-        }
+    let mut line = |y: usize, style: &str, text: &str| {
+        let _ = execute!(out, MoveTo(0, y as u16));
+        let _ = write!(out, "\x1b[{style}m{text}\x1b[0m");
+    };
+    if layout.header_rows > 0 {
+        line(0, "1;36", &clamp_banner_line(&clean_line(title), layout.w));
     }
-
-    let status = truncate_to_cols(
-        &format!(
-            " item {}/{} · rows {}-{}/{}",
-            selected_entry + 1,
-            rows.iter().filter(|r| r.is_header).count().max(1),
-            (scroll_top + 1).min(rows.len().max(1)),
-            (scroll_top + body_h).min(rows.len()),
-            rows.len()
-        ),
-        w,
-    );
-    let _ = write!(out, "\x1b[2m{status}\x1b[0m");
-    drop(sync);
+    if layout.header_rows > 1 {
+        line(
+            1,
+            "2",
+            &clamp_banner_line(
+                "↑↓ item · Shift+↑↓ line · PgUp/PgDn · Enter toggle · a all · q close",
+                layout.w,
+            ),
+        );
+    }
+    for (i, row) in state
+        .rows
+        .iter()
+        .skip(state.top)
+        .take(layout.body_h)
+        .enumerate()
+    {
+        let style = if row.detail_idx.is_some() {
+            "2"
+        } else if row.entry_idx == state.selected {
+            "7;1"
+        } else {
+            "33"
+        };
+        line(
+            i + layout.header_rows,
+            style,
+            &slice_cols(&row.text, state.scroll_x, layout.body_w),
+        );
+    }
+    if layout.h > 1 {
+        let mode = if state.wrap {
+            "w nowrap"
+        } else {
+            "w wrap · ←→ scroll · Home reset"
+        };
+        let status = format!(
+            "{mode} · item {}/{} · rows {}-{}/{}",
+            state.selected + 1,
+            state.expanded.len(),
+            state.top + 1,
+            (state.top + layout.body_h).min(state.rows.len()),
+            state.rows.len()
+        );
+        line(layout.h - 1, "2", &clamp_banner_line(&status, layout.w));
+    }
 }
 
-/// Open an interactive mouse-clickable + keyboard-navigable accordion inspector for collapsed
-/// thinking and tool-call items.
+/// Open an interactive mouse-clickable + keyboard-navigable accordion inspector.
 pub fn inspect_folds_crossterm(
     title: &str,
     entries: &[FoldInspectEntry],
@@ -141,134 +401,19 @@ pub fn inspect_folds_crossterm(
     }
     let _guard = InspectorScreenGuard::enter()?;
     let mut out = io::stdout();
-    let mut expanded = vec![false; entries.len()];
-    let mut selected_entry = entries.len().saturating_sub(1);
-    let mut scroll_top = 0usize;
-    let mut dirty = true;
-    let mut snap_to_selection = true;
-
-    loop {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let (term_w, term_h) = size().unwrap_or((100, 30));
-        let body_h = (term_h as usize).saturating_sub(3).max(1);
-        let rows = build_visual_rows(entries, &expanded);
-
-        if dirty {
-            if snap_to_selection {
-                if let Some(sel_row) = rows
-                    .iter()
-                    .position(|r| r.is_header && r.entry_idx == selected_entry)
-                {
-                    if sel_row < scroll_top {
-                        scroll_top = sel_row;
-                    } else if sel_row >= scroll_top + body_h {
-                        scroll_top = sel_row + 1 - body_h;
-                    }
-                }
-            }
-            snap_to_selection = false;
-            let max_scroll = rows.len().saturating_sub(body_h);
-            if scroll_top > max_scroll {
-                scroll_top = max_scroll;
-            }
-            draw_inspector(
-                &mut out,
-                title,
-                &rows,
-                selected_entry,
-                scroll_top,
-                term_w,
-                term_h,
-            );
-            dirty = false;
-        }
-
-        let ready = poll(Duration::from_millis(50)).map_err(|e| format!("poll: {e}"))?;
-        if !ready {
+    let mut state = Inspector::new(entries, InspectorLayout::new(size().unwrap_or((100, 30))));
+    draw_inspector(&mut out, title, &state);
+    while !cancel.is_cancelled() {
+        if !poll(Duration::from_millis(50)).map_err(|e| format!("poll: {e}"))? {
             continue;
         }
         let ev = read().map_err(|e| format!("read: {e}"))?;
-        match ev {
-            Event::Key(KeyEvent {
-                code,
-                modifiers,
-                kind,
-                ..
-            }) => {
-                if kind == KeyEventKind::Release {
-                    continue;
-                }
-                let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-                match code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char('c') | KeyCode::Char('o') if ctrl => return Ok(()),
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        selected_entry = selected_entry.saturating_sub(1);
-                        snap_to_selection = true;
-                        dirty = true;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if selected_entry + 1 < entries.len() {
-                            selected_entry += 1;
-                            snap_to_selection = true;
-                            dirty = true;
-                        }
-                    }
-                    KeyCode::PageUp => {
-                        scroll_top = scroll_top.saturating_sub(body_h);
-                        dirty = true;
-                    }
-                    KeyCode::PageDown => {
-                        scroll_top = scroll_top.saturating_add(body_h);
-                        dirty = true;
-                    }
-                    KeyCode::Enter | KeyCode::Char(' ') => {
-                        if let Some(flag) = expanded.get_mut(selected_entry) {
-                            *flag = !*flag;
-                            dirty = true;
-                        }
-                    }
-                    KeyCode::Char('a') => {
-                        let any_closed = expanded.iter().any(|&v| !v);
-                        expanded.fill(any_closed);
-                        dirty = true;
-                    }
-                    _ => {}
-                }
-            }
-            Event::Mouse(MouseEvent { kind, row, .. }) => match kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let body_row = (row as usize).checked_sub(2);
-                    if let Some(offset) = body_row {
-                        if offset < body_h {
-                            if let Some(vrow) = rows.get(scroll_top + offset) {
-                                selected_entry = vrow.entry_idx;
-                                if let Some(flag) = expanded.get_mut(vrow.entry_idx) {
-                                    *flag = !*flag;
-                                }
-                                dirty = true;
-                            }
-                        }
-                    }
-                }
-                MouseEventKind::ScrollUp => {
-                    scroll_top = scroll_top.saturating_sub(3);
-                    dirty = true;
-                }
-                MouseEventKind::ScrollDown => {
-                    scroll_top = scroll_top.saturating_add(3);
-                    dirty = true;
-                }
-                _ => {}
-            },
-            Event::Resize(_, _) => {
-                dirty = true;
-            }
-            _ => {}
+        if !state.handle(ev, entries) {
+            break;
         }
+        draw_inspector(&mut out, title, &state);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -276,21 +421,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn narrow_layout_wrap_cap_and_complete_nowrap_anchor() {
+        let entries = [FoldInspectEntry {
+            header: "step".into(),
+            detail_lines: vec![
+                format!("{}\tEND", "中".repeat(600)),
+                "next".into(),
+                "last".into(),
+            ],
+        }];
+        for w in 1..25 {
+            let mut st = Inspector::new(&entries, InspectorLayout::new((w, 2)));
+            st.toggle(&entries);
+            assert_eq!(
+                st.rows.iter().filter(|r| r.detail_idx == Some(0)).count(),
+                MAX_WRAPPED_ROWS_PER_LINE
+            );
+            assert!(st.rows.iter().any(|r| r.detail_idx == Some(2)));
+            assert!(st.rows[32].text.ends_with('…'));
+            for row in &st.rows {
+                if row.detail_idx.is_some() {
+                    assert!(display_width(&row.text) <= usize::from(w));
+                }
+            }
+            st.top = 10;
+            st.handle(Event::Key(KeyEvent::from(KeyCode::Char('w'))), &entries);
+            assert_eq!(st.rows[st.top].anchor(), (0, Some(0)));
+            assert!(st.rows[1].text.ends_with("    END"));
+            st.scroll_x = st.max_scroll_x;
+            let last = slice_cols(&st.rows[1].text, st.scroll_x, usize::from(w));
+            assert!(
+                display_width(&last) <= usize::from(w) && last.ends_with('D'),
+                "{w} {last:?}"
+            );
+        }
+    }
+    #[test]
+    fn scrolling_does_not_snap_until_selection_or_collapse() {
+        let entries = [FoldInspectEntry {
+            header: "first".into(),
+            detail_lines: vec!["x".repeat(300)],
+        }];
+        let mut st = Inspector::new(&entries, InspectorLayout::new((15, 7)));
+        st.toggle(&entries);
+        st.handle(Event::Key(KeyEvent::from(KeyCode::PageDown)), &entries);
+        assert_eq!(st.top, 3);
+        st.handle(
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+            &entries,
+        );
+        assert_eq!(st.top, 2);
+        st.handle(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                row: 2,
+                column: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &entries,
+        );
+        assert_eq!((st.top, st.rows.len()), (0, 1));
+        for w in 1..10 {
+            for x in 0..12 {
+                assert!(display_width(&slice_cols("中ab中cd中", x, w)) <= w)
+            }
+        }
+    }
+    #[test]
     fn draw_inspector_wraps_in_dec_2026_and_sanitizes_title_escapes_and_bidi() {
         let entries = vec![FoldInspectEntry {
             header: "step \x1b]52;c;YWJj\x07\u{202E}evil".to_string(),
             detail_lines: vec!["detail \x1b[2Jline".to_string()],
         }];
-        let rows = build_visual_rows(&entries, &[true]);
+        let mut state = Inspector::new(&entries, InspectorLayout::new((80, 12)));
+        state.toggle(&entries);
         let mut buf = Vec::new();
         draw_inspector(
             &mut buf,
             "Trace \x1b]52;c;YWJj\x07\x1b[31m\u{202E}spoof\u{E0041}",
-            &rows,
-            0,
-            0,
-            80,
-            12,
+            &state,
         );
         let rendered = String::from_utf8(buf).expect("valid utf8");
         assert!(

@@ -1,10 +1,10 @@
 use super::{
-    budget::{Caps, Limits, Usage},
+    budget::{Caps, Usage},
     error::Error,
 };
 
 /// Coarse lifecycle projection derived from [`GoalState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Ready,
     Paused,
@@ -17,29 +17,25 @@ pub enum Phase {
     Abandoned,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Pause,
     Cancel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Key {
     pub session_id: String,
     pub instance: u64,
+    #[serde(with = "super::identity")]
     pub goal_id: u128,
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Definition {
-    pub objective: String,
-    pub checker: String,
-    pub scope: String,
-    pub limits: Limits,
-}
+use super::definition::validate_definition;
+pub use super::definition::Definition;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pending {
     /// Begin revision within this goal. Never derived from the consumed Round count.
     pub attempt: u64,
@@ -51,7 +47,7 @@ pub struct Pending {
 
 /// Authoritative sum-type state machine making illegal `(phase, pending, stop, abandoned)`
 /// combinations unrepresentable in the type system.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum GoalState {
     Ready,
     Paused,
@@ -116,7 +112,7 @@ impl GoalState {
 ///
 /// Rehydration MUST go through [`Goal::from_snapshot`], which enforces every domain invariant
 /// fail-closed before constructing a live [`Goal`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GoalSnapshot {
     pub key: Key,
     pub definition: Definition,
@@ -155,31 +151,25 @@ pub struct Control {
     pub action: Stop,
 }
 
-fn validate_definition(definition: &Definition) -> Result<(), Error> {
-    let limits = definition.limits;
-    if definition.objective.trim().is_empty()
-        || definition.objective.len() > 16384
-        || [&definition.checker, &definition.scope]
-            .iter()
-            .any(|s| s.trim().is_empty() || s.len() > 1024)
-        || limits.rounds == 0
-        || limits.no_progress == 0
-        || !limits.remaining(Usage::default()).available()
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
-
 fn validate_pending_snapshot(
     pending: &Pending,
     key: &Key,
-    rounds: u32,
+    snap: &GoalSnapshot,
     expected_version: Option<u64>,
 ) -> Result<(), Error> {
     if pending.attempt < 2
         || pending.attempt > key.revision
-        || rounds.checked_add(1) != Some(pending.round)
+        || snap.rounds >= snap.definition.limits.rounds
+        || snap.rounds.checked_add(1) != Some(pending.round)
+        || pending
+            .reserved
+            .intersect(snap.definition.limits.remaining(snap.consumed))
+            != pending.reserved
+        || (pending.reserved.cost_microusd.is_some() && !snap.cost_complete)
+        || snap
+            .last
+            .as_ref()
+            .is_some_and(|s| s.settled_revision >= pending.attempt)
         || !pending.reserved.available()
     {
         return Err(Error::Invalid);
@@ -239,29 +229,19 @@ impl Goal {
         if (snap.no_progress > 0) != snap.failure.is_some() {
             return Err(Error::Invalid);
         }
-        if let Some(ref s) = snap.last {
-            if s.settled_revision == 0
-                || s.settled_revision > snap.key.revision
-                || s.attempt < 2
-                || s.attempt > snap.key.revision
-            {
-                return Err(Error::Invalid);
-            }
-        }
+        validate_recovery(&snap)?;
         match &snap.state {
             GoalState::InFlight { pending, .. } | GoalState::Blocked { pending, .. } => {
-                validate_pending_snapshot(
-                    pending,
-                    &snap.key,
-                    snap.rounds,
-                    Some(snap.expected_version),
-                )?;
+                validate_pending_snapshot(pending, &snap.key, &snap, Some(snap.expected_version))?;
             }
             GoalState::Abandoned { pending, reason } => {
                 if reason.trim().is_empty() || reason.len() > 1024 {
                     return Err(Error::Invalid);
                 }
-                validate_pending_snapshot(pending, &snap.key, snap.rounds, None)?;
+                validate_pending_snapshot(pending, &snap.key, &snap, None)?;
+                if snap.expected_version < pending.version {
+                    return Err(Error::Invalid);
+                }
             }
             GoalState::Ready
             | GoalState::Paused
@@ -382,6 +362,7 @@ impl Goal {
     ) -> Result<Self, Error> {
         let revision = self.next(key)?.key.revision;
         if !quiescent
+            || version < self.version_floor()
             || new_id == key.goal_id
             || !matches!(self.state, GoalState::Completed | GoalState::Cancelled)
         {
@@ -411,6 +392,12 @@ impl Goal {
         Ok(available)
     }
 
+    fn version_floor(&self) -> u64 {
+        self.last.as_ref().map_or(self.expected_version, |s| {
+            self.expected_version.max(s.version)
+        })
+    }
+
     /// Caller revalidates authorization, history and binding before explicit start.
     pub fn start(&self, key: &Key, confirmed_version: u64, caps: Caps) -> Result<Self, Error> {
         let mut next = self.next(key)?;
@@ -422,6 +409,9 @@ impl Goal {
         }
         self.remaining(caps)?;
         next.state = GoalState::Ready;
+        if confirmed_version < self.version_floor() {
+            return Err(Error::Conflict);
+        }
         next.expected_version = confirmed_version;
         Ok(next)
     }
@@ -530,7 +520,10 @@ impl Goal {
         if reason.trim().is_empty() || reason.len() > 1024 {
             return Err(Error::Invalid);
         }
-        if !quiescent || !matches!(self.state, GoalState::Blocked { .. }) {
+        if version < pending.version
+            || !quiescent
+            || !matches!(self.state, GoalState::Blocked { .. })
+        {
             return Err(Error::Illegal);
         }
         next.expected_version = version;
@@ -539,64 +532,11 @@ impl Goal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Input {
-    NotSubmitted,
-    Committed,
-    Unknown,
-}
+pub use super::observation::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Commit {
-    Confirmed { instance: u64, version: u64 },
-    NotRequired,
-    Unconfirmed,
-}
+pub use super::failure::Failure;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Facts {
-    pub input: Input,
-    pub usage: Usage,
-    pub cost_complete: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Run {
-    NotExecuted,
-    Completed,
-    BudgetExceeded,
-    GuardExhausted,
-    NeedsHuman,
-    Failed,
-    Cancelled,
-    UnknownBlocker,
-    /// Broken stream, writers still active, unknown effects or required usage.
-    Uncertain,
-}
-
-/// Sorted stable identifiers, never raw logs or paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure(Vec<(String, String)>);
-
-impl Failure {
-    pub fn new(mut cases: Vec<(String, String)>) -> Result<Self, Error> {
-        if cases.is_empty()
-            || cases.len() > 64
-            || cases.iter().any(|(id, kind)| {
-                id.trim().is_empty() || kind.trim().is_empty() || id.len() > 256 || kind.len() > 64
-            })
-        {
-            return Err(Error::Invalid);
-        }
-        cases.sort_unstable();
-        if cases.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(Error::Invalid);
-        }
-        Ok(Self(cases))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     Before { budget_available: bool },
     Satisfied,
@@ -605,7 +545,7 @@ pub enum Check {
     Stale,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Halt {
     SlowConsumer,
     UnconsumedInput,
@@ -613,7 +553,7 @@ pub enum Halt {
     Workspace,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub attempt: u64,
     pub observed_version: u64,
@@ -626,7 +566,7 @@ pub struct Report {
     pub next_caps: Caps,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     Conflict,
     Stop(Stop),
@@ -642,14 +582,18 @@ pub enum Reason {
     Reconciled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
     pub attempt: u64,
     pub version: u64,
     pub phase: Phase,
     pub stop: Option<Stop>,
     pub reason: Reason,
+    begin_version: u64,
+    rounds_after: u32,
     settled_revision: u64,
+    /// Includes earlier rounds, even when the latest receipt is synthetic.
+    input_committed: bool,
     /// Exact bounded payload for lost replies. No provider text or events.
     receipt: Receipt,
 }
@@ -660,13 +604,13 @@ impl Settlement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 enum Receipt {
     Automatic(Report),
     Manual(Verification),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verification {
     pub attempt: u64,
     pub version: u64,
@@ -676,7 +620,7 @@ pub struct Verification {
     pub facts: Facts,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Hold,
     Check,
@@ -899,6 +843,7 @@ impl Goal {
         receipt: Receipt,
     ) {
         let stop = self.stop();
+        let begin_version = self.expected_version;
         if reason != Reason::Conflict {
             self.expected_version = version;
         }
@@ -910,7 +855,10 @@ impl Goal {
             phase,
             stop,
             reason,
+            begin_version,
+            rounds_after: self.rounds,
             settled_revision: self.key.revision,
+            input_committed: self.initial_input_committed,
             receipt,
         });
     }
@@ -999,7 +947,11 @@ impl Goal {
             }
             _ => return Err(Error::Conflict),
         };
-        if !v.quiescent || !v.history_and_effects_verified {
+        if !v.quiescent
+            || !v.history_and_effects_verified
+            || v.version < p.version
+            || (v.facts.input == Input::Committed && v.version == p.version)
+        {
             return Err(Error::Unverified);
         }
         next.account(p, v.executed, v.facts)?;
@@ -1017,4 +969,111 @@ impl Goal {
         );
         Ok(next)
     }
+}
+
+fn validate_recovery(snap: &GoalSnapshot) -> Result<(), Error> {
+    if let Some(ref s) = snap.last {
+        let (attempt, version, facts) = match &s.receipt {
+            Receipt::Automatic(r) => (
+                r.attempt,
+                r.observed_version,
+                r.facts.ok_or(Error::Invalid)?,
+            ),
+            Receipt::Manual(v) => (v.attempt, v.version, v.facts),
+        };
+        let same_revision = s.settled_revision == snap.key.revision;
+        let executed = match &s.receipt {
+            Receipt::Manual(v) => {
+                if !v.quiescent
+                    || !v.history_and_effects_verified
+                    || v.version < s.begin_version
+                    || (facts.input == Input::Committed && v.version == s.begin_version)
+                    || s.phase
+                        != if s.stop == Some(Stop::Cancel) {
+                            Phase::Cancelled
+                        } else {
+                            Phase::Paused
+                        }
+                    || s.reason != Reason::Reconciled
+                {
+                    return Err(Error::Invalid);
+                }
+                v.executed
+            }
+            Receipt::Automatic(r) => {
+                if matches!(s.phase, Phase::Completed | Phase::Ready)
+                    && (r.run != Run::Completed
+                        || !s.input_committed
+                        || r.halt.is_some()
+                        || s.stop.is_some()
+                        || !matches!(r.commit, Commit::Confirmed { .. })
+                        || !matches!(
+                            (&s.phase, &s.reason, &r.check),
+                            (Phase::Completed, Reason::Satisfied, Check::Satisfied)
+                                | (
+                                    Phase::Ready,
+                                    Reason::Continue,
+                                    Check::Incomplete { has_next: true, .. }
+                                )
+                        ))
+                {
+                    return Err(Error::Invalid);
+                }
+                let submitted = match r.commit {
+                    Commit::Confirmed { instance, version }
+                        if instance == snap.key.instance
+                            && version > s.begin_version
+                            && r.run != Run::NotExecuted =>
+                    {
+                        version
+                    }
+                    Commit::NotRequired if facts.input != Input::Committed => s.begin_version,
+                    _ => return Err(Error::Invalid),
+                };
+                if r.run == Run::Uncertain
+                    || submitted > version
+                    || (submitted < version) != (s.reason == Reason::Conflict)
+                {
+                    return Err(Error::Invalid);
+                }
+                r.run != Run::NotExecuted
+            }
+        };
+        if s.rounds_after != snap.rounds
+            || (executed && snap.rounds == 0)
+            || (!executed && !valid_nonexecution(facts))
+            || facts.input == Input::Unknown
+            || (same_revision
+                && snap.expected_version
+                    != if s.reason == Reason::Conflict {
+                        s.begin_version
+                    } else {
+                        s.version
+                    })
+            || s.attempt != attempt
+            || s.version != version
+            || s.attempt >= s.settled_revision
+            || !snap.consumed.covers(facts.usage)
+            || s.input_committed != snap.initial_input_committed
+            || (facts.input == Input::Committed && !snap.initial_input_committed)
+            || (snap.cost_complete && !facts.cost_complete)
+            || (same_revision && (s.phase != snap.state.phase() || snap.state.pending().is_some()))
+            || (matches!(s.phase, Phase::Completed | Phase::Cancelled) && !same_revision)
+            || s.settled_revision == 0
+            || s.settled_revision > snap.key.revision
+            || s.attempt < 2
+            || s.attempt > snap.key.revision
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    if matches!(snap.state, GoalState::Completed)
+        && !snap
+            .last
+            .as_ref()
+            .is_some_and(|s| s.phase == Phase::Completed)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }

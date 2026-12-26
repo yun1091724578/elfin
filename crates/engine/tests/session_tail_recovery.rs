@@ -107,6 +107,10 @@ async fn partial_batch_keeps_existing_result_and_marks_only_missing_call_unknown
         panic!("missing recovered result")
     };
     assert_eq!(result.tool_call_id, "b");
+    assert_eq!(
+        result.error_kind,
+        Some(elfin_ir::ToolErrorKind::OutcomeUnknown)
+    );
     assert!(result.is_error);
     assert!(
         matches!(&result.content[0], UserContent::Text { text } if text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX))

@@ -5,7 +5,10 @@
 //! sandbox, RBAC, approval, permission, tools, context, and session runtime stack across
 //! `elfin-cli` and `elfin-eval`.
 
+#[cfg(feature = "driver-experiment")]
+pub mod driver_eval;
 pub mod engine_stream;
+pub mod isolated_driver;
 pub mod jsonl_writer;
 pub mod lifecycle;
 pub mod rbac;

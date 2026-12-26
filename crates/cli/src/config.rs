@@ -76,6 +76,8 @@ pub struct CliPluginConfig {
     pub provider: Option<String>,
     pub api: Option<String>,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub connection_overridden_by_cli: bool,
     pub api_key_env: Option<String>,
     pub ca_cert_path: Option<String>,
     pub continue_latest: bool,
@@ -105,6 +107,7 @@ impl Default for CliPluginConfig {
             provider: None,
             api: None,
             base_url: None,
+            connection_overridden_by_cli: false,
             api_key_env: None,
             ca_cert_path: None,
             continue_latest: false,
@@ -207,6 +210,9 @@ impl ProviderPreset {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
+    /// Set by the binary after classifying stdin/stdout. Embedded hosts infer it from their IO.
+    pub interactive_startup: Option<bool>,
+    pub home_chat: bool,
     /// Trusted executable implementing the Unix proxy bridge for embedded hosts.
     /// Supplied only by the host, never parsed from project or user settings.
     pub proxy_bridge_binary: Option<std::path::PathBuf>,
@@ -221,6 +227,10 @@ pub struct CliArgs {
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     pub api_key_explicit: bool,
+    pub api_explicit: bool,
+    pub base_url_explicit: bool,
+    pub api_key_env_explicit: bool,
+    pub workspace_explicit: bool,
     pub ca_cert_path: Option<String>,
     pub settings_path: Option<String>,
     pub model: String,
@@ -254,6 +264,7 @@ pub struct CliArgs {
     pub permission_mode: elfin_ir::PermissionMode,
     pub approval_routing: Option<elfin_permission::ApprovalRouting>,
     pub permission_mode_explicit: bool,
+    pub permission_mode_from_settings: bool,
     pub audit_log_path: Option<String>,
     pub no_audit_log: bool,
     pub session_dir: Option<String>,
@@ -307,6 +318,8 @@ pub enum CliParseOutcome {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
+            interactive_startup: None,
+            home_chat: false,
             proxy_bridge_binary: None,
             mode: UiMode::Auto,
             json_output: false,
@@ -319,6 +332,10 @@ impl Default for CliArgs {
             api_key: None,
             api_key_env: None,
             api_key_explicit: false,
+            api_explicit: false,
+            base_url_explicit: false,
+            api_key_env_explicit: false,
+            workspace_explicit: false,
             ca_cert_path: None,
             settings_path: None,
             model: ProviderPreset::DeepSeek.default_model().to_string(),
@@ -352,6 +369,7 @@ impl Default for CliArgs {
             permission_mode: elfin_ir::PermissionMode::Auto,
             approval_routing: None,
             permission_mode_explicit: false,
+            permission_mode_from_settings: false,
             audit_log_path: None,
             no_audit_log: false,
             session_dir: None,
@@ -493,7 +511,6 @@ impl CliArgs {
             return crate::sandbox_command::parse(it.collect())
                 .map(CliParseOutcome::SandboxCommand);
         }
-        let mut workspace_explicit = false;
         let mut sandbox_mode_explicit = false;
         let mut requested_access = None;
         let mut policy_seen = false;
@@ -533,17 +550,23 @@ impl CliArgs {
                     let raw = next_flag_value(&mut it, "--api")?;
                     validate_api_name(&raw)?;
                     args.api = Some(raw);
+                    args.api_explicit = true;
                 }
-                "--base-url" => args.base_url = Some(next_flag_value(&mut it, "--base-url")?),
+                "--base-url" => {
+                    args.base_url_explicit = true;
+                    args.base_url = Some(next_non_empty_flag(&mut it, "--base-url")?);
+                }
                 "--api-key" => {
                     args.api_key = Some(next_non_empty_flag(&mut it, "--api-key")?);
                     args.api_key_env = None;
                     args.api_key_explicit = true;
+                    args.api_key_env_explicit = false;
                 }
                 "--api-key-env" => {
                     args.api_key_env = Some(next_non_empty_flag(&mut it, "--api-key-env")?);
                     args.api_key = None;
                     args.api_key_explicit = false;
+                    args.api_key_env_explicit = true;
                 }
                 "--ca-cert" => args.ca_cert_path = Some(next_non_empty_flag(&mut it, "--ca-cert")?),
                 "--model" => {
@@ -561,7 +584,7 @@ impl CliArgs {
                     system_explicit = true;
                 }
                 "--workspace" => {
-                    workspace_explicit = true;
+                    args.workspace_explicit = true;
                     args.workspace = Some(next_flag_value(&mut it, "--workspace")?);
                 }
                 "--sandbox" => {
@@ -874,7 +897,7 @@ impl CliArgs {
             || sandbox_allow_network_explicit
             || has_any_proxy_flags;
         if let Some(root) = args.sandbox_root.as_ref() {
-            if workspace_explicit
+            if args.workspace_explicit
                 || args.workspace.is_none()
                 || !args.extra_read_dirs.is_empty()
                 || !args.extra_write_dirs.is_empty()
@@ -1002,6 +1025,12 @@ impl CliArgs {
             provider: Some(self.provider.name().to_string()),
             api: self.api.clone(),
             base_url: self.base_url.clone(),
+            connection_overridden_by_cli: self.provider_explicit
+                || self.model_explicit
+                || self.api_explicit
+                || self.base_url_explicit
+                || self.api_key_explicit
+                || self.api_key_env_explicit,
             api_key_env: self.api_key_env.clone(),
             ca_cert_path: self.ca_cert_path.clone(),
             continue_latest: self.continue_latest,
@@ -1010,43 +1039,42 @@ impl CliArgs {
     }
 }
 
+pub(crate) fn default_env(preset: ProviderPreset, url: &str) -> Option<&'static str> {
+    crate::catalog::lookup_provider_preset(preset.name())
+        .filter(|spec| {
+            crate::catalog::matches_official_host(spec, url)
+                && !spec.default_api_key_env.trim().is_empty()
+        })
+        .map(|spec| spec.default_api_key_env.as_str())
+}
+
 pub fn required_api_key_env(args: &CliArgs) -> Option<String> {
-    if args
-        .api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
-        return None;
+    use crate::credentials::{resolve_credential, Credential};
+    match resolve_credential(args.api_key.as_deref(), args.api_key_env.as_deref()).ok()? {
+        Credential::ExplicitMissingEnv(var) => Some(var),
+        Credential::Resolved(_) if args.api_key.is_none() => {
+            args.api_key_env.as_deref().map(|raw| {
+                let name = raw.trim();
+                name.strip_prefix("${")
+                    .and_then(|v| v.strip_suffix('}'))
+                    .unwrap_or(name)
+                    .to_owned()
+            })
+        }
+        Credential::Resolved(_) => None,
+        Credential::Unconfigured => default_env(
+            args.provider,
+            args.base_url
+                .as_deref()
+                .unwrap_or_else(|| args.provider.default_base_url()),
+        )
+        .map(str::to_owned),
     }
-    if let Some(var) = &args.api_key_env {
-        return Some(var.clone());
-    }
-    if args.base_url.is_none() {
-        return Some(args.provider.default_api_key_env().to_string());
-    }
-    None
 }
 
 pub fn has_configured_api_key(args: &CliArgs) -> bool {
-    if let Some(raw) = args
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-            return std::env::var(var)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-        }
-        return true;
-    }
-    match required_api_key_env(args) {
-        Some(env_var) => std::env::var(&env_var)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false),
-        None => true,
-    }
+    required_api_key_env(args)
+        .is_none_or(|var| std::env::var(var).is_ok_and(|v| !v.trim().is_empty()))
 }
 
 pub use elfin_provider::transport::tls::{

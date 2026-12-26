@@ -15,8 +15,9 @@ use crate::hard_compact::{
 };
 use crate::prune::{
     build_working_and_scan, effective_prune_preview_bytes, estimate_prunable_token_savings,
-    find_newest_completed_turn_start, find_safe_compaction_cut_with_budget, prune_old_tool_results,
-    shrink_extreme_messages, FoldedArtifact, PruneOptions, WorkingScanOptions,
+    find_newest_completed_turn_start, find_safe_compaction_cut_with_budget, latest_real_user,
+    prune_old_tool_results, shrink_extreme_messages, FoldedArtifact, PruneOptions,
+    WorkingScanOptions,
 };
 
 /// Minimum token savings required before a turn-boundary compaction pass rewrites a prefix
@@ -43,32 +44,7 @@ use elfin_ir::{
 };
 use std::sync::Arc;
 
-pub use elfin_contracts::context::ContextView;
-pub use elfin_ir::ContextPrepareResponse as PreparedContext;
-
-/// Decision trait controlling how authoritative session history is projected into the per-turn
-/// [`Context`] and how `ContextLengthExceeded` overflows are recovered.
-pub trait ContextPolicy: Send + Sync {
-    fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<ContextResult<PreparedContext>>;
-
-    fn on_context_overflow(
-        &self,
-        view: ContextView<'_>,
-        attempt: u32,
-    ) -> BoxFuture<ContextResult<Option<PreparedContext>>> {
-        let _ = (view, attempt);
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Explicit compaction (e.g. `/compact`): forces checkpoint compaction and preserves the
-    /// generated checkpoint rather than discarding it into destructive ephemeral `OverflowShrink`.
-    fn compact_context(
-        &self,
-        view: ContextView<'_>,
-    ) -> BoxFuture<ContextResult<Option<PreparedContext>>> {
-        self.on_context_overflow(view, 1)
-    }
-}
+pub use crate::projection::{ContextPolicy, ContextView, PreparedContext};
 
 /// Production two-stage KV-cache-friendly context policy.
 #[derive(Clone, Default)]
@@ -365,7 +341,9 @@ impl DefaultContextPolicy {
         let fut = self.prepare_owned_with_mode(req, escalated, false, plugin_ctx, cancel);
         Box::pin(async move {
             let prepared = fut.await?;
-            if prepared.decision.stage == CompactionStage::None && prepared.new_checkpoint.is_none()
+            if prepared.decision.stage == CompactionStage::None
+                && prepared.new_checkpoint.is_none()
+                && !protected_input_blocked_shrink(&prepared)
             {
                 return Ok(None);
             }
@@ -403,7 +381,9 @@ impl ContextPolicy for DefaultContextPolicy {
         let fut = self.run_projection(view, escalated, false);
         Box::pin(async move {
             let prepared = fut.await?;
-            if prepared.decision.stage == CompactionStage::None && prepared.new_checkpoint.is_none()
+            if prepared.decision.stage == CompactionStage::None
+                && prepared.new_checkpoint.is_none()
+                && !protected_input_blocked_shrink(&prepared)
             {
                 return Ok(None);
             }
@@ -419,6 +399,16 @@ impl ContextPolicy for DefaultContextPolicy {
         let fut = self.run_projection(view, level, true);
         Box::pin(async move { fut.await.map(Some) })
     }
+}
+
+// A no-op projection with the protected text intact distinguishes a real
+// shrink veto from None (policy exhausted or no reducible content at all).
+fn protected_input_blocked_shrink(prepared: &PreparedContext) -> bool {
+    let messages = &prepared.context.messages;
+    latest_real_user(messages).is_some_and(|i| {
+        matches!(&messages[i],Message::User{content,..}
+        if content.iter().any(|b|matches!(b,elfin_ir::UserContent::Text{text} if text.len()>128)))
+    })
 }
 
 struct ProjectionEnvelope {
@@ -494,8 +484,12 @@ fn sync_project_stage0_and_1(
 
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
     //    history stays frozen byte-for-byte without recomputing summaries on every turn.
+    let protected = (compaction_level > 0 && !preserve_checkpoint)
+        .then(|| latest_real_user(authoritative_messages))
+        .flatten();
     let valid_summary_cp = checkpoint.filter(|cp| {
         cp.covered_until > 0
+            && protected.is_none_or(|index| cp.covered_until <= index)
             && cp.covered_until <= authoritative_messages.len()
             && !matches!(
                 authoritative_messages.get(cp.covered_until),
@@ -921,7 +915,26 @@ fn sync_project_stage0_and_1(
             estimate_opts,
         )
     };
-    if let Some(cut_idx) = stage2_candidate {
+    // Never advance a durable prefix across the current request. A user
+    // boundary is also an atomic exchange boundary.
+    let protected = protected.map(|index| index - base_offset + usize::from(has_cp_prefix));
+    let stage2_candidate = stage2_candidate
+        .map(|cut| protected.map_or(cut, |i| i.min(cut)))
+        .filter(|&cut| cut >= min_cut);
+    // On the first turn there may be no earlier history, only a large
+    // completed tool exchange. Summarize that exchange separately for this
+    // retry. No prefix checkpoint can represent this non-prefix rewrite.
+    let exchange_only = protected == Some(0)
+        && stage2_candidate.is_none()
+        && working.len() >= 3
+        && matches!(working[1], Message::Assistant(_))
+        && matches!(working.last(), Some(Message::ToolResult(_)))
+        && working[1..]
+            .iter()
+            .all(|m| !matches!(m, Message::User { .. }))
+        && elfin_ir::messages_content_byte_size(&authoritative_messages[1..]) > 1024
+        && compaction_level == 1;
+    if let Some(cut_idx) = stage2_candidate.or_else(|| exchange_only.then_some(working.len())) {
         let new_covered_until = if has_cp_prefix {
             base_offset.saturating_add(cut_idx - 1)
         } else {
@@ -949,7 +962,9 @@ fn sync_project_stage0_and_1(
         // Reconstruct the exact unmutated Stage-0 prefix when Stage 1 folded `working` in-place
         // before escalating to Stage 2 so Cache-Safe Fork sends byte-identical prefix messages
         // (including any active `CheckpointOverlay` on `messages[0]`) to the preceding live turn.
-        let live_prefix = if did_prune {
+        let live_prefix = if exchange_only {
+            authoritative_messages[1..].to_vec()
+        } else if did_prune {
             build_working_and_scan(
                 &authoritative_messages[..new_covered_until],
                 valid_summary_cp,
@@ -968,7 +983,11 @@ fn sync_project_stage0_and_1(
         } else {
             working[..cut_idx].to_vec()
         };
-        let auth_tail = authoritative_messages[new_covered_until..].to_vec();
+        let auth_tail = if exchange_only {
+            vec![working[0].clone()]
+        } else {
+            authoritative_messages[new_covered_until..].to_vec()
+        };
         let prior_summary = valid_summary_cp.map(|cp| cp.summary.as_str());
         let compacted_prefix = &authoritative_messages[..new_covered_until];
         let file_ops = collect_file_ops_with_prior(prior_summary, compacted_prefix);
@@ -979,6 +998,7 @@ fn sync_project_stage0_and_1(
         };
         return SyncProjectionOutcome::NeedsHardCompact(Box::new(HardCompactPlan {
             live_prefix,
+            exchange_only,
             auth_tail,
             new_covered_until,
             existing_pruned_until,

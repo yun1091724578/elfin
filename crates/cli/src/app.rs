@@ -6,7 +6,7 @@ use crate::prompt::{
     build_dynamic_workspace_system_prompt_with_trust, build_root_project_guidance_block,
     workspace_has_project_guidance_file,
 };
-use crate::provider_config::build_provider_config;
+use crate::provider_config::build_provider_config_with_options;
 use crate::service::{ProviderConfigUpdater, WebToggleFn};
 use crate::settings::{default_mcp_pins_path, validate_host_state_path_outside_workspace};
 use crate::trust::{default_trust_path, is_workspace_trusted_sync, trust_workspace_sync};
@@ -186,8 +186,10 @@ async fn resolve_workspace_trust(
     // In headless, scripted, `--json`, non-TTY, or explicit `--system` modes, skip interactive
     // trust prompts cleanly without blocking on stdin while preserving `has_guidance` so startup
     // access resolution never performs a second racy filesystem scan.
-    let interactive_tty =
-        io.is_tty() && !args.json_output && args.prompts.is_empty() && !args.system_explicit;
+    let interactive_tty = args
+        .interactive_startup
+        .unwrap_or_else(|| io.is_tty() && !args.json_output && args.prompts.is_empty())
+        && !args.system_explicit;
     if !interactive_tty || (!has_guidance && saved_access.is_none()) {
         return Ok(WorkspaceTrustDecision {
             trusted: false,
@@ -377,7 +379,14 @@ async fn bootstrap_app_inner(
         app.set_trace_sink(sink);
     }
 
-    let provider_cfg = build_provider_config(args);
+    let interactive_startup = args
+        .interactive_startup
+        .unwrap_or_else(|| io.is_tty() && !args.json_output && args.prompts.is_empty());
+    let maintenance_only = (args.repair_session || args.import_legacy_session.is_some())
+        && args.prompts.is_empty()
+        && !args.resume;
+    let provider_cfg =
+        build_provider_config_with_options(args, interactive_startup || maintenance_only)?;
     let provider_fiber = app
         .plugin(
             Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
@@ -435,8 +444,7 @@ async fn bootstrap_app_inner(
     // Apply per-project saved access posture AFTER workspace trust verification (never auto-elevate
     // an untrusted repository, never re-scan guidance files after an explicit decline, and never
     // override explicit CLI access/sandbox flags).
-    let interactive = io.is_tty() && !args.json_output && args.prompts.is_empty();
-    let interactive_default = interactive
+    let interactive_default = interactive_startup
         && (trust.trusted
             || (canonical_workspace_str.is_some() && !trust.has_guidance && !trust.user_declined));
     let startup_args = args.clone();
@@ -547,8 +555,12 @@ async fn bootstrap_app_inner(
         None
     };
 
-    let skills_config = match offline::skills_config(args, tools_config.is_some()) {
+    let skills_config = match offline::skills_config(args, tools_config.is_some() || args.home_chat)
+    {
         Some(mut candidate) => {
+            if args.home_chat {
+                candidate.workspace_root = None;
+            }
             if candidate.workspace_root.is_none() {
                 candidate.workspace_root = canonical_workspace_str.clone();
             }

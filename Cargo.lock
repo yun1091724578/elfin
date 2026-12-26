@@ -238,6 +238,14 @@ dependencies = [
 [[package]]
 name = "elfin-driver"
 version = "0.1.0"
+dependencies = [
+ "corin",
+ "elfin-contracts",
+ "elfin-ir",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "elfin-engine"
@@ -303,21 +311,28 @@ dependencies = [
 name = "elfin-host"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "corin",
  "corin-process",
  "elfin-context",
  "elfin-contracts",
+ "elfin-driver",
+ "elfin-engine",
  "elfin-fs",
  "elfin-hooks",
  "elfin-ir",
  "elfin-permission",
+ "elfin-provider",
  "elfin-sandbox",
  "elfin-session",
  "elfin-skills",
  "elfin-tools",
  "elfin-web",
+ "futures-util",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
@@ -331,6 +346,7 @@ dependencies = [
  "corin",
  "elfin-context",
  "elfin-contracts",
+ "elfin-driver",
  "elfin-engine",
  "elfin-hooks",
  "elfin-host",
@@ -450,6 +466,7 @@ dependencies = [
  "elfin-fs",
  "elfin-ir",
  "elfin-provider",
+ "futures-util",
  "memchr",
  "serde",
  "serde_json",

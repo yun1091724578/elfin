@@ -575,3 +575,53 @@ fn doom_loop_tolerates_bounded_readonly_pending_polls_without_disabling_cap() {
         "runaway Pending polling must remain bounded and trigger doom-loop at 9 polls (got {after_9})"
     );
 }
+
+#[test]
+fn informed_edits_require_new_arguments_and_a_fresh_read_of_every_target() {
+    let patch = |n| json!({"input":format!("*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+{n}\n*** Update File: b.rs\n@@\n-x\n+y\n*** End Patch")});
+    let score = |history: &[Message], n| {
+        count_consecutive_identical_calls_with_meta(history, "next", "change", &patch(n), |name| {
+            name == "inspect"
+        })
+    };
+    let mut history = vec![];
+    for n in 0..6 {
+        let id = format!("e{n}");
+        history.push(tool_asst(&[(&id, "change", patch(n))]));
+        history.push(tool_err(&id, "change", "context mismatch"));
+        assert_eq!(score(&history, 9), n + 1);
+        let read = format!("r{n}");
+        history.push(tool_asst(&[(
+            &read,
+            "inspect",
+            json!({"path":"a.rs","query":"search"}),
+        )]));
+        history.push(tool_ok(&read, "inspect", "a.rs"));
+        history.push(tool_asst(&[(
+            &format!("s{n}"),
+            "inspect",
+            json!({"path":"a.rs"}),
+        )]));
+        let mut result = tool_ok(&format!("s{n}"), "inspect", "contents");
+        if let Message::ToolResult(tr) = &mut result {
+            tr.file_reads.push(elfin_ir::FileReadReceipt::Stamp(
+                elfin_ir::FileReadFingerprint {
+                    path: "./b.rs".into(),
+                    len: 1,
+                    content_hash: 1,
+                    lf_normalized_hash: 1,
+                },
+            ));
+        }
+        history.push(result);
+        assert_eq!(score(&history, 9), n + 1);
+        history.push(tool_asst(&[(
+            &format!("t{n}"),
+            "inspect",
+            json!({"path":"./a.rs"}),
+        )]));
+        history.push(tool_ok(&format!("t{n}"), "inspect", "contents"));
+        assert_eq!(score(&history, 9), if n < 5 { n.div_ceil(2) } else { 6 });
+        assert_eq!(score(&history, 0), n + 1);
+    }
+}

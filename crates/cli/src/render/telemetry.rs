@@ -22,6 +22,47 @@ pub(super) struct SessionTelemetry {
 }
 
 impl SessionTelemetry {
+    pub(super) fn speed(
+        &self,
+        now: std::time::Instant,
+        waiting: Option<std::time::Instant>,
+        streaming: bool,
+        ttft: Option<std::time::Duration>,
+        first: Option<std::time::Instant>,
+        bytes: usize,
+    ) -> SpeedSnapshot {
+        if let Some(wait_start) = waiting {
+            if !streaming {
+                return SpeedSnapshot {
+                    waiting_ms: Some(now.saturating_duration_since(wait_start).as_millis() as u64),
+                    ttft_ms: self.last_ttft_ms,
+                    tps: self.last_tps,
+                    estimated: false,
+                };
+            }
+        }
+        if streaming {
+            let ttft_ms = ttft.map(|d| d.as_millis() as u64);
+            let tps = first.and_then(|start| {
+                let secs = now.saturating_duration_since(start).as_secs_f64();
+                (secs >= 0.2 && bytes > 0).then(|| (bytes as f64 / 4.0) / secs)
+            });
+            return SpeedSnapshot {
+                waiting_ms: None,
+                ttft_ms,
+                tps,
+                estimated: true,
+            };
+        }
+
+        SpeedSnapshot {
+            waiting_ms: None,
+            ttft_ms: ttft.map(|d| d.as_millis() as u64).or(self.last_ttft_ms),
+            tps: self.last_tps,
+            estimated: false,
+        }
+    }
+
     pub(super) fn reset_session(&mut self) {
         self.last_prompt_tokens = 0;
         self.total_in = 0;
@@ -81,6 +122,8 @@ impl SessionTelemetry {
 /// Helper inputs for building a single TUI `LiveFrame` without inflating `render.rs`.
 pub(super) struct LiveFrameDraft<'a> {
     pub(super) term_w_u16: u16,
+    pub(super) term_h_u16: u16,
+    pub(super) truncation: crate::editor::SteerTruncationState,
     pub(super) max_cols: usize,
     pub(super) phase_lines: Vec<crate::editor::FrameLine>,
     pub(super) pending_line: &'a str,
@@ -104,23 +147,127 @@ fn style_code(color_enabled: bool, code: &str, text: &str) -> String {
     }
 }
 
-pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::editor::LiveFrame> {
+fn wrap_pending_preview_lines(label: &str, max_cols: usize, max_rows: usize) -> Vec<String> {
+    use crate::editor::{char_display_width, display_width};
+    use std::collections::VecDeque;
+    if max_rows == 0 || max_cols == 0 {
+        return Vec::new();
+    }
+    let mut rows = VecDeque::with_capacity(max_rows);
+    let mut overflowed = false;
+    let mut width = 0;
+    let mut row = String::new();
+    for ch in label.chars() {
+        let w = char_display_width(ch);
+        if w > max_cols {
+            continue;
+        }
+        if width + w > max_cols {
+            rows.push_back(std::mem::take(&mut row));
+            if rows.len() == max_rows {
+                row = rows.pop_front().unwrap_or_default();
+                row.clear();
+                overflowed = true;
+            }
+            width = 0;
+        }
+        row.push(ch);
+        width += w;
+    }
+    if !row.is_empty() {
+        rows.push_back(row);
+    }
+    if overflowed && max_cols >= 2 {
+        if let Some(first) = rows.front_mut() {
+            let mut used = display_width(first);
+            let mut start = 0;
+            for ch in first.chars() {
+                if used < max_cols {
+                    break;
+                }
+                start += ch.len_utf8();
+                used = used.saturating_sub(char_display_width(ch));
+            }
+            first.replace_range(..start, "…");
+        }
+    }
+    rows.into()
+}
+
+fn composer_rule(state: crate::editor::SteerTruncationState, width: usize) -> String {
+    use crate::editor::{display_width, format_section_rule, SteerTruncationState::*};
+    use crate::ui_text::tr;
+    let label = match state {
+        Normal => return format_section_rule(None, width),
+        Truncated { dropped_bytes } => {
+            let size = crate::tool_display::format_bytes_human(dropped_bytes).replace(' ', "");
+            if width >= 56 {
+                tr(
+                    &format!("truncated -{size} · Enter confirm · Esc clear"),
+                    &format!("已截断 -{size} · 回车确认 · Esc 清空"),
+                )
+                .to_owned()
+            } else if width >= 30 {
+                tr(
+                    &format!("truncated -{size} · Enter×2"),
+                    &format!("已截断 -{size} · 回车两次"),
+                )
+                .to_owned()
+            } else {
+                tr("truncated!", "已截断！").into()
+            }
+        }
+        Confirming { dropped_bytes } => {
+            let size = crate::tool_display::format_bytes_human(dropped_bytes).replace(' ', "");
+            if width >= 56 {
+                tr(
+                    &format!("incomplete (-{size}) · press Enter again to send"),
+                    &format!("内容不完整 (-{size}) · 再按回车发送"),
+                )
+                .to_owned()
+            } else if width >= 30 {
+                tr("incomplete · Enter to send", "内容不完整 · 回车发送").into()
+            } else {
+                tr("Enter to send", "回车发送").into()
+            }
+        }
+    };
+    if display_width(&label) + 6 <= width {
+        format_section_rule(Some(&label), width)
+    } else {
+        crate::editor::clamp_banner_line(&label, width)
+    }
+}
+
+pub(super) fn build_turn_live_frame(mut d: LiveFrameDraft<'_>) -> Option<crate::editor::LiveFrame> {
+    use crate::editor::{clamp_banner_line, FrameLine};
+    if d.term_w_u16 < 4 || d.term_h_u16 < 2 {
+        return None;
+    }
+    d.max_cols = usize::from(d.term_w_u16) - 1;
+    let max_frame_rows = usize::from(d.term_h_u16) - 1;
+    let active_steer = d.steer.as_ref().filter(|s| s.active);
+    let composer_cap = if active_steer.is_some() {
+        5.min(max_frame_rows - 1)
+    } else {
+        0
+    };
+    let rem = max_frame_rows - 1 - composer_cap;
     let mut lines = Vec::new();
     if !d.pending_line.is_empty() {
-        let clean =
-            crate::markdown::sanitize_terminal_text(d.pending_line).replace(['\r', '\n'], " ");
-        let label = if d.printed_text {
-            clean
-        } else {
-            format!("Elfin › {clean}")
-        };
-        let clipped = crate::tool_display::clamp_banner_line(&label, d.max_cols);
-        lines.push(crate::editor::FrameLine::new(
-            style_code(d.color_enabled, "2", &clipped),
-            1,
-        ));
+        if rem > 0 {
+            let clean = crate::markdown::sanitize_terminal_text(d.pending_line)
+                .replace(['\r', '\n', '\t'], " ");
+            let label = if d.printed_text {
+                clean
+            } else {
+                format!("Elfin › {clean}")
+            };
+            for row in wrap_pending_preview_lines(&label, d.max_cols, rem.min(3)) {
+                lines.push(FrameLine::new(style_code(d.color_enabled, "2", &row), 1));
+            }
+        }
     } else if !d.printed_text {
-        lines.extend(d.phase_lines);
         if d.current_thinking_chars > 0 && !d.show_thinking {
             let chars = if d.current_thinking_chars >= 10_000 {
                 format!("{:.1}k chars", d.current_thinking_chars as f64 / 1_000.0)
@@ -141,8 +288,10 @@ pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::edit
                 1,
             ));
         } else if let Some(progress_line) = d.progress_line {
-            let text =
-                crate::tool_display::clamp_banner_line(&format!("  … {progress_line}"), d.max_cols);
+            let text = crate::tool_display::clamp_banner_line(
+                &format!("  … {progress_line}").replace(['\t', '\r', '\n'], " "),
+                d.max_cols,
+            );
             lines.push(crate::editor::FrameLine::new(
                 style_code(d.color_enabled, "2;33", &text),
                 1,
@@ -150,7 +299,14 @@ pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::edit
             if let Some(tail) = d.tail_lines {
                 for row in tail {
                     lines.push(crate::editor::FrameLine::new(
-                        style_code(d.color_enabled, "2", &format!("    │ {row}")),
+                        style_code(
+                            d.color_enabled,
+                            "2",
+                            &clamp_banner_line(
+                                &format!("    │ {row}").replace(['\t', '\r', '\n'], " "),
+                                d.max_cols,
+                            ),
+                        ),
                         1,
                     ));
                 }
@@ -158,96 +314,100 @@ pub(super) fn build_turn_live_frame(d: LiveFrameDraft<'_>) -> Option<crate::edit
         }
     }
 
-    let active_steer = d.steer.as_ref().filter(|s| s.active);
-    if lines.is_empty() && active_steer.is_none() && !d.always_show_status {
+    lines.truncate(rem);
+    if d.pending_line.is_empty() && !d.printed_text {
+        let phase_cap = rem.saturating_sub(lines.len());
+        let phase = d
+            .phase_lines
+            .into_iter()
+            .filter(|line| line.rows == 1)
+            .take(phase_cap)
+            .map(|line| {
+                if line.text.contains(['\r', '\n', '\t']) {
+                    FrameLine::new(
+                        clamp_banner_line(
+                            &crate::tool_display::sanitize_line(&line.text),
+                            d.max_cols,
+                        ),
+                        1,
+                    )
+                } else {
+                    line
+                }
+            });
+        lines.splice(..0, phase);
+    }
+    if lines.is_empty()
+        && active_steer.is_none()
+        && !d.always_show_status
+        && d.pending_line.is_empty()
+    {
         return None;
     }
-
-    let mut cursor_row_from_top = 0u16;
-    let mut cursor_col = 0u16;
+    let mut cursor_row_from_top = 0;
+    let mut cursor_col = 0;
     let mut hide_cursor = true;
-
-    if let Some(steer) = active_steer {
-        let term_w = usize::from(d.term_w_u16).max(20);
-        let rule = "─".repeat(d.max_cols.min(term_w));
-        lines.push(crate::editor::FrameLine::new(
-            style_code(d.color_enabled, "2", &rule),
-            1,
-        ));
-
-        let composer_start_row: u16 = lines
-            .iter()
-            .fold(0u16, |acc, line| acc.saturating_add(line.rows));
-        let prefix_plain = if steer.queued_steers > 0 {
-            format!("steer[{}] › ", steer.queued_steers)
-        } else {
-            "steer › ".to_string()
-        };
-        let prefix_cols = crate::editor::display_width(&prefix_plain);
-        let styled_prefix = style_code(d.color_enabled, "1;36", &prefix_plain);
-
-        if steer.text.is_empty() {
-            let avail = d.max_cols.saturating_sub(prefix_cols);
-            let placeholder = if avail >= 38 {
-                "Type to steer · Enter send · Esc stop"
-            } else if avail >= 18 {
-                "Type to steer..."
+    if let Some(steer) = active_steer.filter(|_| composer_cap > 0) {
+        let rule = composer_rule(d.truncation, d.max_cols);
+        lines.push(FrameLine::new(style_code(d.color_enabled, "2", &rule), 1));
+        if composer_cap > 1 {
+            let prefix = if steer.queued_steers > 0 {
+                format!("steer[{}] › ", steer.queued_steers)
             } else {
-                ""
+                "steer › ".into()
             };
-            let rendered = if placeholder.is_empty() {
-                styled_prefix
+            let prefix = clamp_banner_line(&prefix, d.max_cols.saturating_sub(2));
+            let prefix_cols = crate::editor::display_width(&prefix);
+            let styled = style_code(d.color_enabled, "1;36", &prefix);
+            let avail = d.max_cols - prefix_cols;
+            cursor_row_from_top = lines.len() as u16;
+            hide_cursor = false;
+            if steer.text.is_empty() {
+                let hint = if avail >= 38 {
+                    "Type to steer · Enter send · Esc stop"
+                } else if avail >= 18 {
+                    "Type to steer..."
+                } else {
+                    ""
+                };
+                lines.push(FrameLine::new(
+                    format!("{styled}{}", style_code(d.color_enabled, "2", hint)),
+                    1,
+                ));
+                cursor_col = prefix_cols as u16;
             } else {
-                format!(
-                    "{styled_prefix}{}",
-                    style_code(
-                        d.color_enabled,
-                        "2",
-                        &crate::tool_display::clamp_banner_line(placeholder, avail)
-                    )
-                )
-            };
-            lines.push(crate::editor::FrameLine::new(rendered, 1));
-            cursor_row_from_top = composer_start_row;
-            cursor_col = prefix_cols.min(term_w.saturating_sub(1)) as u16;
-            hide_cursor = false;
-        } else {
-            let clean_text = crate::markdown::sanitize_terminal_text(&steer.text)
-                .replace(['\r', '\n', '\t'], " ");
-            let clamped_cursor = floor_char_boundary(&steer.text, steer.cursor_byte);
-            let clean_before =
-                crate::markdown::sanitize_terminal_text(&steer.text[..clamped_cursor])
-                    .replace(['\r', '\n', '\t'], " ");
-            // Cap visual height of the docked composer to at most 4 wrapped rows so an accidental
-            // large paste can never overflow the terminal viewport and corrupt LiveRegion clears.
-            let max_composer_cols = term_w.saturating_mul(4).saturating_sub(prefix_cols + 4);
-            let (visible_text, visible_before) =
-                window_composer_text(&clean_text, clean_before.len(), max_composer_cols.max(16));
-            let (total_rows, _) =
-                crate::editor::measure_wrapped_line(prefix_cols, &visible_text, term_w);
-            let (cur_rows, cur_c) =
-                crate::editor::measure_wrapped_line(prefix_cols, &visible_before, term_w);
-            lines.push(crate::editor::FrameLine::new(
-                format!("{styled_prefix}{visible_text}"),
-                total_rows,
-            ));
-            cursor_row_from_top = composer_start_row.saturating_add(cur_rows.saturating_sub(1));
-            cursor_col = cur_c;
-            hide_cursor = false;
+                // One spare column per row absorbs wide characters straddling a wrap.
+                let width = usize::from(d.term_w_u16);
+                let cap = d.max_cols * (composer_cap - 1) - prefix_cols;
+                let (visible, before) = window_composer_text(&steer.text, steer.cursor_byte, cap);
+                let visible = crate::tool_display::sanitize_line(&visible);
+                let before = crate::tool_display::sanitize_line(&before);
+                let (rows, _) = crate::editor::measure_wrapped_line(prefix_cols, &visible, width);
+                let (cur_rows, col) =
+                    crate::editor::measure_wrapped_line(prefix_cols, &before, width);
+                lines.push(FrameLine::new(format!("{styled}{visible}"), rows));
+                cursor_row_from_top += cur_rows - 1;
+                cursor_col = col;
+            }
         }
     }
-
-    lines.push(crate::editor::FrameLine::new(
-        style_code(d.color_enabled, "2;36", &d.status_text),
+    let status = clamp_banner_line(
+        &crate::tool_display::sanitize_line(&d.status_text),
+        d.max_cols,
+    );
+    lines.push(FrameLine::new(
+        style_code(d.color_enabled, "2;36", &status),
         1,
     ));
-    Some(crate::editor::LiveFrame {
+    let frame = crate::editor::LiveFrame {
         lines,
         cursor_row_from_top,
         cursor_col,
         hide_cursor,
         term_w: d.term_w_u16,
-    })
+    };
+    debug_assert!(usize::from(frame.total_rows()) <= max_frame_rows);
+    (usize::from(frame.total_rows()) <= max_frame_rows).then_some(frame)
 }
 
 /// Compose the collapsed preview string and failure flag for a finished tool call.
@@ -256,11 +416,12 @@ pub(super) fn compose_tool_preview(
     metadata: Option<&serde_json::Value>,
     raw_args_preview: String,
     max_cols: usize,
-) -> (String, Option<String>, bool) {
-    let outcome_summary = crate::tool_display::summarize_tool_metadata(metadata);
+) -> (String, Option<String>, Option<String>, bool) {
+    let outcome_summary = crate::tool_display::summarize_tool_metadata(metadata)
+        .map(|s| elfin_ir::redact_secrets_in_text(&crate::tool_display::sanitize_line(&s)));
     let is_failed = result.is_error || crate::tool_display::is_nonzero_bg_outcome(metadata);
     let path_budget = max_cols.saturating_sub(32).clamp(40, 120);
-    let mut args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref()) {
+    let args_preview = match (result.tool_name.as_str(), outcome_summary.as_deref()) {
         ("proc_start", Some(state)) if !raw_args_preview.is_empty() && !state.contains("(`") => {
             format!("{state} · {raw_args_preview}")
         }
@@ -287,17 +448,10 @@ pub(super) fn compose_tool_preview(
         (_, Some(state)) if !state.is_empty() => compact_summary_path(state, path_budget),
         _ => raw_args_preview,
     };
-    if result.is_error {
-        let err_preview = crate::tool_display::format_error_preview_line(result);
-        if !err_preview.is_empty() {
-            if args_preview.is_empty() {
-                args_preview = err_preview;
-            } else {
-                args_preview = format!("{args_preview}: {err_preview}");
-            }
-        }
-    }
-    (args_preview, outcome_summary, is_failed)
+    let error_preview = is_failed
+        .then(|| crate::tool_display::format_error_preview_line(result))
+        .filter(|s| !s.is_empty());
+    (args_preview, outcome_summary, error_preview, is_failed)
 }
 
 /// Shorten long leading paths inside structured tool summaries (`path/to/file.ts (L1-80/200)`)
@@ -345,56 +499,47 @@ fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
 /// Keep the docked live steer composer strictly within `max_cols` display cells by returning a
 /// cursor-centered UTF-8 window (with `…` markers) whenever the draft exceeds the height budget.
 fn window_composer_text(text: &str, cursor_byte: usize, max_cols: usize) -> (String, String) {
-    let safe_cursor = floor_char_boundary(text, cursor_byte);
-    if crate::editor::display_width(text) <= max_cols {
-        return (text.to_string(), text[..safe_cursor].to_string());
-    }
-    let chars: Vec<(usize, char, usize)> = text
-        .char_indices()
-        .map(|(idx, ch)| (idx, ch, crate::editor::char_display_width(ch).max(1)))
-        .collect();
-    let cur_idx = chars
-        .iter()
-        .position(|(idx, _, _)| *idx >= safe_cursor)
-        .unwrap_or(chars.len());
-    let inner_budget = max_cols.saturating_sub(2).max(8);
-    let mut start = cur_idx;
-    let mut end = cur_idx;
-    let mut used = 0usize;
+    let cur = floor_char_boundary(text, cursor_byte);
+    let (mut start, mut end) = (cur, cur);
+    let mut used = 0;
+    let budget = if text.len() <= max_cols.saturating_mul(4)
+        && crate::editor::display_width(text) <= max_cols
+    {
+        return (text.into(), text[..cur].into());
+    } else {
+        max_cols.saturating_sub(2)
+    };
     loop {
-        let mut grew = false;
-        if start > 0 && used + chars[start - 1].2 <= inner_budget {
-            start -= 1;
-            used += chars[start].2;
-            grew = true;
+        let old = (start, end);
+        if let Some(c) = text[..start].chars().next_back() {
+            let w = crate::editor::char_display_width(c).max(1);
+            if used + w <= budget {
+                start -= c.len_utf8();
+                used += w;
+            }
         }
-        if end < chars.len() && used + chars[end].2 <= inner_budget {
-            used += chars[end].2;
-            end += 1;
-            grew = true;
+        if let Some(c) = text[end..].chars().next() {
+            let w = crate::editor::char_display_width(c).max(1);
+            if used + w <= budget {
+                end += c.len_utf8();
+                used += w;
+            }
         }
-        if !grew {
+        if old == (start, end) {
             break;
         }
     }
-    let start_byte = chars.get(start).map_or(text.len(), |c| c.0);
-    let end_byte = chars.get(end).map_or(text.len(), |c| c.0);
-    let cur_byte = chars
-        .get(cur_idx)
-        .map_or(text.len(), |c| c.0)
-        .clamp(start_byte, end_byte);
-    let mut vis = String::new();
-    let mut before = String::new();
-    if start > 0 {
-        vis.push('…');
-        before.push('…');
+    let mut visible = String::new();
+    if start > 0 && max_cols > 0 {
+        visible.push('…');
     }
-    vis.push_str(&text[start_byte..end_byte]);
-    before.push_str(&text[start_byte..cur_byte]);
-    if end < chars.len() {
-        vis.push('…');
+    visible.push_str(&text[start..cur]);
+    let before = visible.clone();
+    visible.push_str(&text[cur..end]);
+    if end < text.len() && used + usize::from(start > 0) < max_cols {
+        visible.push('…');
     }
-    (vis, before)
+    (visible, before)
 }
 
 /// Extract a concise target hint (e.g. `observability/…/feature-history.test.ts`) for the
@@ -421,5 +566,106 @@ pub(super) fn burst_target_label(args_preview: &str) -> String {
         crate::tool_display::middle_truncate_path(primary, 48)
     } else {
         crate::tool_display::clamp_banner_line(primary, 48)
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::editor::{display_width, LiveSteerSnapshot, SteerTruncationState::*};
+    #[test]
+    fn tail_wrap_and_local_composer_window() {
+        assert!(wrap_pending_preview_lines("abc", 4, 0).is_empty());
+        assert_eq!(wrap_pending_preview_lines("中a", 1, 2), ["a"]);
+        let rows = wrap_pending_preview_lines(&("中文".repeat(1000) + "末尾"), 11, 3);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with('…') && rows[2].ends_with("末尾"));
+        assert!(rows.iter().all(|r| display_width(r) <= 11));
+        let text = "中".repeat(21000);
+        for i in [0, 1, 30001, text.len()] {
+            let (visible, before) = window_composer_text(&text, i, 51);
+            assert!(display_width(&visible) <= 51 && visible.starts_with(&before));
+        }
+    }
+    #[test]
+    fn composer_warnings_fit_and_distinguish_confirmation() {
+        for width in [14usize, 20, 30, 40, 56, 80, 120] {
+            let clipped = composer_rule(
+                Truncated {
+                    dropped_bytes: 1024,
+                },
+                width,
+            );
+            let confirm = composer_rule(
+                Confirming {
+                    dropped_bytes: 1024,
+                },
+                width,
+            );
+            assert_ne!(clipped, confirm);
+            assert!(display_width(&clipped) <= width && display_width(&confirm) <= width);
+            assert!(confirm.contains("Enter") || confirm.contains("回车"));
+        }
+    }
+    #[test]
+    fn actual_term_dimensions_bound_docked_rows() {
+        for w in [3u16, 4, 12, 40, 80, 120] {
+            for h in [1u16, 2, 3, 5, 6, 7, 8, 12, 24] {
+                for pending in ["中文段落\t\r\n".repeat(100), String::new()] {
+                    for truncation in [
+                        Normal,
+                        Truncated {
+                            dropped_bytes: 1234,
+                        },
+                        Confirming {
+                            dropped_bytes: 1234,
+                        },
+                    ] {
+                        let frame = build_turn_live_frame(LiveFrameDraft {
+                            term_w_u16: w,
+                            term_h_u16: h,
+                            max_cols: usize::from(w),
+                            truncation,
+                            phase_lines: vec![],
+                            pending_line: &pending,
+                            printed_text: false,
+                            current_thinking_chars: 0,
+                            thinking_elapsed_ms: None,
+                            show_thinking: false,
+                            progress_line: Some("load".repeat(40)),
+                            tail_lines: Some(vec!["任务".repeat(60); 5]),
+                            steer: Some(LiveSteerSnapshot {
+                                text: "中a".repeat(500),
+                                cursor_byte: 505,
+                                queued_steers: 3,
+                                active: true,
+                            }),
+                            always_show_status: true,
+                            status_text: "状态".repeat(40),
+                            color_enabled: false,
+                        });
+                        if w < 4 || h < 2 {
+                            assert!(frame.is_none());
+                            continue;
+                        }
+                        let frame = frame.unwrap();
+                        assert!(
+                            frame.total_rows() < h
+                                && frame.cursor_row_from_top < frame.total_rows()
+                        );
+                        for line in &frame.lines {
+                            assert!(!line.text.contains(['\r', '\n', '\t']));
+                            if line.rows == 1 {
+                                assert!(
+                                    display_width(&line.text) < usize::from(w),
+                                    "{:?}",
+                                    line.text
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

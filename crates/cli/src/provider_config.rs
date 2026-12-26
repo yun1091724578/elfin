@@ -3,7 +3,33 @@
 use crate::config::{resolve_ca_cert_path, CliArgs, ProviderPreset};
 use serde_json::{json, Map, Value};
 
+pub(crate) use crate::config::default_env;
+use crate::credentials::credential_expression;
+pub(crate) use crate::credentials::{resolve_credential, Credential};
+
 pub fn build_provider_config(args: &CliArgs) -> Value {
+    // Legacy infallible entry point keeps invalid expressions intact for strict provider validation.
+    startup_config(
+        args,
+        credential_expression(args.api_key.as_deref(), args.api_key_env.as_deref())
+            .map_or(Credential::Unconfigured, Credential::Resolved),
+    )
+}
+
+pub fn build_provider_config_with_options(
+    args: &CliArgs,
+    defer_missing_env_key: bool,
+) -> Result<Value, String> {
+    let credential = resolve_credential(args.api_key.as_deref(), args.api_key_env.as_deref())?;
+    if let Credential::ExplicitMissingEnv(var) = &credential {
+        if !defer_missing_env_key {
+            return Err(format!("Missing environment variable ${{{var}}}"));
+        }
+    }
+    Ok(startup_config(args, credential))
+}
+
+fn startup_config(args: &CliArgs, credential: Credential) -> Value {
     let api = args
         .api
         .as_deref()
@@ -12,21 +38,8 @@ pub fn build_provider_config(args: &CliArgs) -> Value {
         .base_url
         .as_deref()
         .unwrap_or_else(|| args.provider.default_base_url());
-    let api_key = args
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| args.api_key_env.as_deref().map(|v| format!("${{{v}}}")));
-    let mut cfg = build_provider_config_value(
-        args.provider,
-        api,
-        base_url,
-        api_key.as_deref(),
-        &args.model,
-        &[],
-    );
+    let mut cfg =
+        provider_config_for_credential(args.provider, api, base_url, credential, &args.model, &[]);
     if let Some(ca_cert) = resolve_ca_cert_path(args.ca_cert_path.as_deref()) {
         if let Some(obj) = cfg.as_object_mut() {
             obj.insert("ca_cert_path".to_string(), json!(ca_cert));
@@ -43,19 +56,38 @@ pub fn build_provider_config_value(
     model: &str,
     extra_aliases: &[String],
 ) -> Value {
+    let credential = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(Credential::Unconfigured, |k| {
+            Credential::Resolved(k.to_owned())
+        });
+    provider_config_for_credential(preset, api, base_url, credential, model, extra_aliases)
+}
+
+pub(crate) fn provider_config_for_credential(
+    preset: ProviderPreset,
+    api: &str,
+    base_url: &str,
+    credential: Credential,
+    model: &str,
+    extra_aliases: &[String],
+) -> Value {
     let provider_name = preset.name();
     let preset_spec = crate::catalog::lookup_provider_preset(provider_name);
 
     let mut provider_entry = Map::new();
     provider_entry.insert("api".to_string(), json!(api));
     provider_entry.insert("base_url".to_string(), json!(base_url));
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        provider_entry.insert("api_key".to_string(), json!(key));
-    } else if let Some(spec) = preset_spec {
-        if crate::catalog::matches_official_host(spec, base_url)
-            && !spec.default_api_key_env.trim().is_empty()
-        {
-            provider_entry.insert("api_key_env".to_string(), json!(spec.default_api_key_env));
+    match credential {
+        Credential::Resolved(key) => {
+            provider_entry.insert("api_key".into(), json!(key));
+        }
+        Credential::ExplicitMissingEnv(_) => {}
+        Credential::Unconfigured => {
+            if let Some(var) = default_env(preset, base_url) {
+                provider_entry.insert("api_key_env".into(), json!(var));
+            }
         }
     }
     if let Some(compat) = preset_spec.and_then(|p| p.compat_by_api.get(api)) {

@@ -16,6 +16,9 @@ pub(super) struct Review {
     edits: VecDeque<Edit>,
     omitted: usize,
     uncertain: usize,
+    turns_ago: usize,
+    in_flight_writes: HashSet<String>,
+    turn_incomplete: bool,
     read: usize,
     ran: usize,
     failed: usize,
@@ -51,6 +54,54 @@ pub(super) struct EditPreview {
     pub(super) lines: Vec<String>,
 }
 
+fn is_write(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file" | "write_file" | "delete_file" | "apply_patch"
+    )
+}
+
+fn definitely_not_executed(result: &ToolResultMessage, metadata: Option<&Value>) -> bool {
+    if result.error_kind == Some(elfin_ir::ToolErrorKind::OutcomeUnknown) {
+        return false;
+    }
+    if result.is_invalid_arguments_error()
+        || matches!(
+            D::from_metadata(metadata),
+            Some(D::BudgetRejected | D::ContextRequired | D::InvalidArguments)
+        )
+    {
+        return true;
+    }
+    if matches!(
+        metadata.and_then(|m| m.get("kind")).and_then(Value::as_str),
+        Some(
+            "approval_denied"
+                | "policy_denied"
+                | "invalid_input"
+                | "budget_rejected"
+                | "context_required"
+        )
+    ) {
+        return true;
+    }
+    result.all_text_blocks().any(|text| {
+        if text.starts_with("[TOOL_DENIED]") {
+            return true;
+        }
+        let lower = text.to_ascii_lowercase();
+        [
+            "zero files modified",
+            "not executed",
+            "denied by approval@1",
+            "approval denied",
+            "policy denied",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    })
+}
+
 impl Review {
     fn draft(&mut self, id: &str, name: &str, args: &Value) {
         if self.drafts.len() >= KEEP_EDITS || self.drafts.contains_key(id) || id.len() > 512 {
@@ -69,6 +120,11 @@ impl Review {
 
     pub(super) fn observe(&mut self, event: &AgentEvent) {
         match event {
+            AgentEvent::ToolCallStarted {
+                tool_call_id, name, ..
+            } if is_write(name) => {
+                self.in_flight_writes.insert(tool_call_id.clone());
+            }
             AgentEvent::TurnStarted { .. } | AgentEvent::TurnWithdrawn { .. } => {
                 self.drafts.clear()
             }
@@ -103,6 +159,7 @@ impl Review {
     }
 
     pub(super) fn record(&mut self, result: &ToolResultMessage, metadata: Option<&Value>) -> bool {
+        self.in_flight_writes.remove(&result.tool_call_id);
         let name = result.tool_name.as_str();
         let proposed = self.drafts.remove(&result.tool_call_id).unwrap_or_default();
         self.failed += usize::from(result.is_error);
@@ -110,14 +167,13 @@ impl Review {
             matches!(name, "read_file" | "search_files" | "list_dir") && !result.is_error,
         );
         self.ran += usize::from(matches!(name, "shell" | "proc_start"));
-        if !matches!(
-            name,
-            "edit_file" | "write_file" | "delete_file" | "apply_patch"
-        ) {
+        if !is_write(name) {
             return false;
         }
         if result.is_error {
-            self.uncertain += 1;
+            if !definitely_not_executed(result, metadata) {
+                self.uncertain += 1
+            }
             return false;
         }
         let add = tr("Created", "新建");
@@ -266,7 +322,22 @@ impl Review {
         !self.edits.is_empty()
     }
 
-    pub(super) fn finish(&mut self, evidence: Option<String>) -> Option<String> {
+    pub(super) fn should_replace_last_review(&self) -> bool {
+        self.has_edits() || self.has_uncertain_writes()
+    }
+    pub(super) fn has_uncertain_writes(&self) -> bool {
+        self.uncertain > 0
+    }
+    pub(super) fn turns_ago(&self) -> usize {
+        self.turns_ago
+    }
+    pub(super) fn bump_turns_ago(&mut self) {
+        self.turns_ago = self.turns_ago.saturating_add(1)
+    }
+    pub(super) fn finish(&mut self, evidence: Option<String>, incomplete: bool) -> Option<String> {
+        self.turn_incomplete = incomplete;
+        self.uncertain += self.in_flight_writes.len();
+        self.in_flight_writes.clear();
         self.drafts.clear();
         self.checks = evidence;
         (self.has_edits() || self.uncertain > 0 || self.failed > 0 || self.read + self.ran >= 5)
@@ -345,11 +416,28 @@ impl Review {
     ) -> Result<String, &'static str> {
         let mut out = format!(
             "\n  {}  ·  {} {}  ·  {}\n",
-            tr("Last task", "上次任务"),
+            if self.has_edits() {
+                tr(
+                    "Most recent confirmed edits",
+                    "最近一次含已确认文件修改的任务",
+                )
+            } else {
+                tr("File changes", "文件修改")
+            },
             self.files(),
             tr("files listed", "个文件"),
             tr("tool previews", "工具预览")
         );
+        let n = self.turns_ago();
+        if n > 0 {
+            out.push_str(tr(
+                &format!("  From {n} turn(s) ago\n"),
+                &format!("  来自 {n} 轮前的修改\n"),
+            ));
+        }
+        if self.turn_incomplete {
+            out.push_str(tr("  ! Task incomplete\n", "  ! 任务未完成\n"));
+        }
         if let Some(i) = index {
             let Some(edit) = i
                 .checked_sub(self.omitted + 1)
@@ -491,6 +579,37 @@ mod tests {
     }
     fn plain(_: &str, s: &str) -> String {
         s.into()
+    }
+    #[test]
+    fn denied_writes_preserve_review_but_lost_finishes_block_undo() {
+        let mut r = Review::default();
+        let start = AgentEvent::ToolCallStarted {
+            turn: 1,
+            tool_call_id: "t".into(),
+            name: "edit_file".into(),
+        };
+        let mut m = msg("edit_file");
+        m.is_error = true;
+        for data in [D::BudgetRejected, D::ContextRequired, D::InvalidArguments] {
+            r.observe(&start);
+            r.record(&m, Some(&data.to_value()));
+            r.finish(None, false);
+            assert!(!r.should_replace_last_review());
+        }
+        m.content = vec![elfin_ir::UserContent::text("[TOOL_DENIED] blocked")];
+        r.record(&m, None);
+        assert!(!r.should_replace_last_review());
+        m.content = vec![elfin_ir::UserContent::text("zero files modified")];
+        r.record(&m, None);
+        assert!(!r.should_replace_last_review());
+        m.error_kind = Some(elfin_ir::ToolErrorKind::OutcomeUnknown);
+        r.record(&m, None);
+        assert!(r.should_replace_last_review());
+        r.observe(&start);
+        r.finish(None, true);
+        assert_eq!(r.uncertain, 2);
+        assert!(r.in_flight_writes.is_empty());
+        assert!(r.display(None, &plain).unwrap().contains("incomplete"));
     }
     #[test]
     fn proposals_errors_and_mismatched_metadata_cannot_create_edits() {

@@ -9,9 +9,18 @@ use elfin_ir::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) fn historical_poll(out: &ToolExecutionOutput) -> bool {
+    out.metadata
+        .as_ref()
+        .is_some_and(|m| m["historical_poll"] == true)
+}
+
 /// Normalize tool-owned facts once, before streaming and non-streaming paths
 /// diverge. Successful transport alone never constitutes verification.
 pub(crate) fn classify(out: &ToolExecutionOutput) -> Option<elfin_ir::CheckObservation> {
+    if historical_poll(out) {
+        return None;
+    }
     let metadata = out.metadata.as_ref()?;
     if metadata.get("baseline_commit").is_some() {
         return Some(C::Baseline);
@@ -76,10 +85,82 @@ pub(crate) fn classify(out: &ToolExecutionOutput) -> Option<elfin_ir::CheckObser
 pub(crate) fn scope_key(args: &Value) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut key = std::collections::hash_map::DefaultHasher::new();
-    for field in ["command", "argv", "cwd", "env", "stdin"] {
-        args.get(field).hash(&mut key);
+    if let Some(tokens) = simple_command(args) {
+        ("simple", tokens).hash(&mut key);
+    } else {
+        ("raw", args.get("command"), args.get("argv")).hash(&mut key);
     }
+    args.get("cwd")
+        .filter(|v| !matches!(v.as_str(), Some("" | "." | "./")) && !v.is_null())
+        .hash(&mut key);
+    args.get("env")
+        .filter(|v| !v.is_null() && !v.as_object().is_some_and(|m| m.is_empty()))
+        .hash(&mut key);
+    args.get("stdin").filter(|v| !v.is_null()).hash(&mut key);
     key.finish()
+}
+
+fn simple_command(args: &Value) -> Option<Vec<String>> {
+    let (command, argv) = crate::shell::command::normalize_shell_command_and_argv(
+        "shell",
+        serde_json::from_value(args["command"].clone()).ok()?,
+        serde_json::from_value(args["argv"].clone()).ok()?,
+    )
+    .ok()?;
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-./:+,@".contains(&b))
+    };
+    let tokens = if let Some(argv) = argv {
+        std::iter::once(command).chain(argv).collect::<Vec<_>>()
+    } else {
+        command
+            .split([' ', '\t'])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    (!tokens.is_empty() && tokens.iter().all(|s| safe(s))).then_some(tokens)
+}
+
+#[test]
+fn check_scope_normalizes_only_simple_invocations() {
+    for command in [
+        "cargo test",
+        "cargo test -- --nocapture",
+        "python -m pytest",
+    ] {
+        let tokens: Vec<_> = command.split_whitespace().collect();
+        let key = scope_key(&json!({"command":command}));
+        assert_eq!(
+            key,
+            scope_key(&json!({"command":tokens[0],"argv":tokens[1..],"cwd":"./","env":{}}))
+        );
+        assert_eq!(key, scope_key(&json!({"argv":tokens,"cwd":"."})));
+    }
+    for command in [
+        "cargo test a",
+        "Cargo test b",
+        "cargo test | b",
+        "cargo test 'b'",
+        "cargo test \"b\"",
+    ] {
+        assert_ne!(
+            scope_key(&json!({"command":command})),
+            scope_key(&json!({"command":"cargo test b"}))
+        );
+    }
+    for arg in ["|", "'b'", "$b", "b*", "--x=b"] {
+        assert_ne!(
+            scope_key(&json!({"command":format!("cargo test {arg}")})),
+            scope_key(&json!({"command":"cargo","argv":["test",arg]}))
+        );
+    }
+    assert_ne!(
+        scope_key(&json!({"command":"cargo test"})),
+        scope_key(&json!({"command":"cargo test","stdin":""}))
+    );
 }
 
 const MAX_RUNS: usize = 1024;
@@ -239,6 +320,9 @@ impl CheckHistory {
         scope: u64,
         out: &mut ToolExecutionOutput,
     ) {
+        if historical_poll(out) {
+            return;
+        }
         let Some(metadata) = out.metadata.as_ref() else {
             return;
         };
@@ -845,6 +929,35 @@ mod tests {
         //    `truncated=true`): must classify as Incomplete AND clear `proc_1` from `pending`.
         let mut start_1 = mk_bg("proc_1", true, false, None, false, false, None);
         state.observe(owner.clone(), "r1".into(), scope_a, &mut start_1);
+        // A historical replay must never settle the live process or turn
+        // earlier failed evidence into a reported success.
+        let key = (owner.clone(), "r1".to_string());
+        state
+            .0
+            .lock()
+            .get_mut(&key)
+            .unwrap()
+            .unresolved
+            .insert(scope_a);
+        let mut history = mk_bg(
+            "proc_1",
+            false,
+            false,
+            Some(0),
+            false,
+            false,
+            Some(TestOutputSignal::TestsReported),
+        );
+        history.metadata.as_mut().unwrap()["historical_poll"] = json!(true);
+        assert_eq!(classify(&history), None);
+        state.observe(owner.clone(), "r1".into(), poll_scope, &mut history);
+        {
+            let seen = state.0.lock();
+            let obs = &seen[&key];
+            assert!(obs.pending.contains("proc_1") && obs.pending_procs.contains_key("proc_1"));
+            assert!(obs.unresolved.contains(&scope_a) && !obs.fresh);
+            assert!(history.metadata.as_ref().unwrap().get("evidence").is_none());
+        }
         let mut trunc_exit_1 = mk_bg(
             "proc_1",
             false,

@@ -10,10 +10,74 @@ use elfin_cli::{
     restore_terminal_state, validate_host_state_path_outside_workspace, CliArgs, CliParseOutcome,
     CliService, StdTerminalIo, TerminalIo,
 };
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupRunMode {
+    Tui,
+    Line,
+    Scripted,
+}
+
+impl StartupRunMode {
+    fn resolve(args: &CliArgs, stdin_tty: bool, stdout_tty: bool) -> Self {
+        if !stdin_tty
+            || args.json_output
+            || !args.prompts.is_empty()
+            || args.repair_session
+            || args.import_legacy_session.is_some()
+        {
+            Self::Scripted
+        } else if !stdout_tty || args.mode == elfin_cli::UiMode::Cli {
+            Self::Line
+        } else {
+            Self::Tui
+        }
+    }
+}
+
+const STDIN_LIMIT: usize = 512 * 1024;
+
+fn read_piped_stdin_bounded(reader: impl Read, limit: usize) -> Result<Option<String>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "stdin exceeds {} KiB limit; input was not sent",
+            limit / 1024
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "stdin must be UTF-8".to_owned())?;
+    Ok((!text.trim().is_empty()).then_some(text))
+}
+
+fn merge_piped_stdin_into_prompts(prompts: &mut Vec<String>, piped: String) {
+    if let Some(first) = prompts.first_mut() {
+        first.push_str("\n\n--- stdin ---\n");
+        first.push_str(&piped);
+    } else {
+        prompts.push(piped);
+    }
+}
+
+fn implicit_home_workspace(args: &CliArgs, cwd: &Path, home: &Path) -> bool {
+    if args.workspace_explicit || args.workspace.as_deref() != Some(".") || !home.is_absolute() {
+        return false;
+    }
+    let normalize = |path: &Path| {
+        let path = elfin_fs::strip_verbatim_prefix(path);
+        #[cfg(windows)]
+        let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+        path
+    };
+    normalize(cwd) == normalize(home)
+}
 
 /// Derive a safe absolute base directory for default sessions and audit logs without ever falling
 /// back to a relative CWD `.elfin/` directory inside an untrusted workspace.
@@ -161,11 +225,53 @@ fn main() -> ExitCode {
         }
     };
     let code = rt.block_on(async_main());
+    if code == ExitCode::from(130) {
+        // A blocked OS pipe read cannot be interrupted by dropping its async waiter.
+        rt.shutdown_timeout(std::time::Duration::from_millis(100));
+    }
     restore_terminal_state();
     code
 }
 
 async fn async_main() -> ExitCode {
+    #[cfg(feature = "driver-experiment")]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--experimental-driver")])
+    {
+        let cancel = CancelToken::new();
+        let mut signals = CtrlCListener::arm();
+        let run = elfin_host::driver_eval::cli_fixture(cancel.clone());
+        tokio::pin!(run);
+        let result = tokio::select! {
+            r=&mut run=>r,
+            got=signals.recv()=>{
+                if got {cancel.cancel();}
+                run.await
+            }
+        };
+        let status = match result {
+            Ok(report) => {
+                println!("{report}");
+                if report["sample"]["delivered"] == true
+                    && report["sample"]["outcome"]["state"] == "Completed"
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("driver fixture failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+        return if cancel.is_cancelled() {
+            ExitCode::from(130)
+        } else {
+            status
+        };
+    }
     if let Some(bridge_res) =
         elfin_cli::sandbox::try_parse_internal_proxy_bridge_os(std::env::args_os().skip(1))
     {
@@ -335,6 +441,19 @@ async fn async_main() -> ExitCode {
         }
     };
 
+    if let (Ok(cwd), Some(home)) = (std::env::current_dir(), elfin_fs::user_home_dir()) {
+        if implicit_home_workspace(&args, &cwd, &home) {
+            args.workspace = None;
+            args.home_chat = true;
+            args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
+            if !args.system_explicit {
+                args.system_prompt = "You are elfin, a concise, helpful AI assistant.".into();
+            }
+            if !args.json_output {
+                eprintln!("Home directory chat mode (no workspace). Enter a project directory or pass --workspace <dir> to enable workspace tools.");
+            }
+        }
+    }
     let explicit_settings = args.settings_path.is_some();
     let mut settings_path = args
         .settings_path
@@ -387,10 +506,57 @@ async fn async_main() -> ExitCode {
     }
 
     let io: Arc<dyn TerminalIo> = Arc::new(StdTerminalIo::default());
-    let is_scripted = !args.prompts.is_empty()
-        || args.json_output
-        || !io.is_tty()
-        || (args.resume && !io.is_tty());
+    let stdin_tty = std::io::stdin().is_terminal();
+    let stdout_tty = std::io::stdout().is_terminal();
+    let mode = StartupRunMode::resolve(&args, stdin_tty, stdout_tty);
+    let is_scripted = mode == StartupRunMode::Scripted;
+    args.interactive_startup = Some(!is_scripted);
+    if !stdout_tty {
+        args.color = false;
+    }
+    if mode != StartupRunMode::Tui && !args.json_output {
+        args.mode = elfin_cli::UiMode::Cli;
+    }
+    if is_scripted && args.resume && !args.session_id_explicit && !args.continue_latest {
+        eprintln!(
+            "error: --resume requires --session-id, --resume=<id> or --continue in scripted mode"
+        );
+        return ExitCode::from(2);
+    }
+    let mut fatal_signals = FatalSignalListener::arm();
+    let mut ctrl_c = CtrlCListener::arm();
+    let mut stdin_only = false;
+    if !stdin_tty {
+        let cancel = CancelToken::new();
+        let input = tokio::select! {
+            res = run_blocking_io(cancel.clone(), |_| read_piped_stdin_bounded(std::io::stdin().lock(), STDIN_LIMIT)) =>
+                res.map_err(|e| format!("read stdin: {e}")).and_then(|v| v),
+            _ = fatal_signals.recv() => { cancel.cancel(); return ExitCode::from(130); }
+            _ = ctrl_c.recv() => { cancel.cancel(); return ExitCode::from(130); }
+        };
+        match input {
+            Ok(Some(text)) => {
+                stdin_only = args.prompts.is_empty();
+                merge_piped_stdin_into_prompts(&mut args.prompts, text);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("error: {}", sanitize_terminal_text(&e));
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let maintenance_only = (args.import_legacy_session.is_some() || args.repair_session)
+        && args.prompts.is_empty()
+        && !args.resume;
+    if is_scripted
+        && !maintenance_only
+        && !args.resume
+        && args.prompts.iter().all(|p| p.trim().is_empty())
+    {
+        eprintln!("error: no input; supply -p <prompt> or pipe text into stdin");
+        return ExitCode::from(2);
+    }
     // Like Claude Code / Codex / pi, bare `elfin` starts a fresh session by default instead of
     // silently piling onto a static `default` session. `-c` continues the latest session,
     // `-r`/`--resume` opens the session picker (or resumes `--resume=<id>`), and `--session-id`
@@ -425,12 +591,18 @@ async fn async_main() -> ExitCode {
             args.audit_log_path = Some(default_audit_path.to_string_lossy().to_string());
         }
     }
-    if is_scripted && !has_configured_api_key(&args) {
+    if is_scripted && !maintenance_only && !has_configured_api_key(&args) {
         if let Some(env_var) = required_api_key_env(&args) {
             let settings_label = settings_path
                 .as_deref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<ephemeral: no HOME/USERPROFILE>".to_string());
+                .unwrap_or_else(|| {
+                    if home_elfin_dir.is_some() {
+                        "<settings unavailable for this workspace>".into()
+                    } else {
+                        "<ephemeral: no HOME/USERPROFILE>".into()
+                    }
+                });
             io.write_err_sanitized(&format!(
                 "Missing {env_var} environment variable or saved api_key in `{settings_label}`.\n\
                  Set $env:{env_var} = \"sk-...\" or run interactive `elfin` and use `/settings setup`.\n"
@@ -439,11 +611,6 @@ async fn async_main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-
-    // Arm fatal termination signals (`SIGTERM`/`SIGHUP`) and `Ctrl+C` BEFORE `bootstrap_app`
-    // so raw-mode startup prompts (`[trust?]`) restore terminal state cleanly if interrupted.
-    let mut fatal_signals = FatalSignalListener::arm();
-    let mut ctrl_c = CtrlCListener::arm();
 
     let boot_cancel = CancelToken::new();
     let boot_fut = bootstrap_app_with_cancel(&args, Arc::clone(&io), boot_cancel.clone());
@@ -481,11 +648,12 @@ async fn async_main() -> ExitCode {
         }
     };
 
-    let exit_code = if !args.prompts.is_empty() || (args.resume && !io.is_tty()) {
+    let exit_code = if is_scripted {
         let prompts = args.prompts.clone();
         let resume = args.resume;
         let cancel = CancelToken::new();
-        let run_fut = cli.run_scripted_with_cancel(&prompts, resume, cancel.clone());
+        let run_fut =
+            cli.run_scripted_with_stdin_flag(&prompts, resume, cancel.clone(), stdin_only);
         tokio::pin!(run_fut);
         tokio::select! {
             summary = &mut run_fut => summary.exit_code,
@@ -536,6 +704,75 @@ async fn async_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_mode_matrix_and_exact_home_match() {
+        use StartupRunMode::*;
+        let args = CliArgs::default();
+        assert_eq!(StartupRunMode::resolve(&args, true, true), Tui);
+        assert_eq!(StartupRunMode::resolve(&args, true, false), Line);
+        for stdout in [false, true] {
+            assert_eq!(StartupRunMode::resolve(&args, false, stdout), Scripted);
+            assert_eq!(
+                StartupRunMode::resolve(
+                    &CliArgs {
+                        json_output: true,
+                        ..args.clone()
+                    },
+                    true,
+                    stdout
+                ),
+                Scripted
+            );
+            assert_eq!(
+                StartupRunMode::resolve(
+                    &CliArgs {
+                        prompts: vec!["p".into()],
+                        ..args.clone()
+                    },
+                    true,
+                    stdout
+                ),
+                Scripted
+            );
+        }
+        let home = std::env::temp_dir();
+        assert!(implicit_home_workspace(&args, &home, &home));
+        assert!(!implicit_home_workspace(
+            &args,
+            &home.join("project"),
+            &home
+        ));
+        assert!(!implicit_home_workspace(
+            &CliArgs {
+                workspace_explicit: true,
+                ..args
+            },
+            &home,
+            &home
+        ));
+    }
+
+    #[test]
+    fn bounded_pipe_preserves_utf8_whitespace_and_exact_byte_limit() {
+        let text = "   a\n  中\r\n";
+        let piped = read_piped_stdin_bounded(text.as_bytes(), text.len())
+            .unwrap()
+            .unwrap();
+        assert_eq!(piped, text);
+        let mut prompts = vec!["review".into(), "next".into()];
+        merge_piped_stdin_into_prompts(&mut prompts, piped);
+        assert_eq!(
+            prompts,
+            [format!("review\n\n--- stdin ---\n{text}"), "next".into()]
+        );
+        assert!(read_piped_stdin_bounded(text.as_bytes(), text.len() - 1).is_err());
+        assert!(read_piped_stdin_bounded(&[0xff][..], STDIN_LIMIT).is_err());
+        assert_eq!(
+            read_piped_stdin_bounded(&b" \t\r\n"[..], STDIN_LIMIT).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn resolve_default_state_base_dir_never_falls_back_to_relative_cwd() {

@@ -2,17 +2,52 @@
 
 use crate::markdown::sanitize_terminal_text;
 
-pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Option<String> {
-    fn preview_line(prefix: &str, line: &str) -> String {
-        let clean = sanitize_terminal_text(line);
-        if clean.chars().count() <= 120 {
-            format!("    {prefix} {clean}")
-        } else {
-            let head: String = clean.chars().take(117).collect();
-            format!("    {prefix} {head}...")
-        }
-    }
+use crate::editor::clamp_banner_line;
+use serde_json::Value;
 
+#[derive(Default)]
+pub(super) struct ApprovalPreviewMeta {
+    raw_stdin_bytes: Option<usize>,
+    raw_stdin_lines: Option<usize>,
+}
+impl ApprovalPreviewMeta {
+    pub(super) fn from_raw(tool: &str, args: &Value) -> Self {
+        if tool == "shell" {
+            if let Some(stdin) = args.get("stdin").and_then(Value::as_str) {
+                return Self {
+                    raw_stdin_bytes: Some(stdin.len()),
+                    raw_stdin_lines: Some(stdin.lines().count().max(1)),
+                };
+            }
+        }
+        Self::default()
+    }
+}
+fn bounded(s: &str, width: usize) -> String {
+    let clean = crate::tool_display::sanitize_line(&elfin_ir::redact_secrets_in_text(s));
+    clamp_banner_line(&elfin_ir::redact_secrets_in_text(&clean), width)
+}
+fn preview_line(prefix: &str, line: &str) -> String {
+    format!("    {prefix} {}", bounded(line, 100))
+}
+fn preview_lines(out: &mut Vec<String>, text: &str, first: &str, limit: usize) {
+    let text = elfin_ir::redact_secrets_in_text(text);
+    for (i, line) in text.lines().take(limit).enumerate() {
+        out.push(preview_line(if i == 0 { first } else { "|" }, line));
+    }
+    let more = text.lines().count().saturating_sub(limit);
+    if more > 0 {
+        out.push(format!("    ... (+{more} more lines)"));
+    }
+}
+pub fn format_approval_preview(tool_name: &str, args: &Value) -> Option<String> {
+    format_approval_preview_with_meta(tool_name, args, ApprovalPreviewMeta::default())
+}
+pub(super) fn format_approval_preview_with_meta(
+    tool_name: &str,
+    args: &Value,
+    meta: ApprovalPreviewMeta,
+) -> Option<String> {
     let mut out = Vec::new();
     match tool_name {
         "edit_file" => {
@@ -90,22 +125,63 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
                 }
             }
         }
-        "shell" => {
-            if let Some(hash) = args.get("compare_commit") {
+        "shell" | "proc_start" => {
+            let shell = tool_name == "shell";
+            if let Some(hash) = args.get("compare_commit").filter(|v| shell && !v.is_null()) {
                 out.push(format!(
                     "  [runs twice] disposable Git checkout {} then live workspace",
-                    sanitize_terminal_text(&hash.to_string())
+                    bounded(&hash.to_string(), 100)
                 ));
             }
-            if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                if let Some(argv) = args.get("argv") {
-                    out.push(format!(
-                        "  [direct] {} {}",
-                        sanitize_terminal_text(&serde_json::json!(cmd).to_string()),
-                        sanitize_terminal_text(&argv.to_string())
-                    ));
-                } else {
-                    out.push(preview_line("$", cmd));
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            if let Some(argv) = args.get("argv").filter(|v| !v.is_null()) {
+                let argv = argv.as_array()?;
+                if !argv.iter().all(Value::is_string) {
+                    return None;
+                }
+                let (exe, params) = match command {
+                    Some(cmd) => (cmd, argv.as_slice()),
+                    None => (
+                        argv.first()?.as_str().filter(|s| !s.trim().is_empty())?,
+                        &argv[1..],
+                    ),
+                };
+                let exe = serde_json::to_string(exe).ok()?;
+                let params = serde_json::to_string(params).ok()?;
+                out.push(format!(
+                    "  [direct] {} {}",
+                    bounded(&exe, 240),
+                    bounded(&params, 240)
+                ));
+            } else {
+                preview_lines(&mut out, command?, "$", 8);
+            }
+            if let Some(env) = args.get("env").and_then(Value::as_object) {
+                let mut fields: Vec<_> = env.iter().collect();
+                fields.sort_by_key(|(k, _)| *k);
+                for (k, v) in fields.into_iter().take(6) {
+                    let value = if super::review::sensitive_key(k) {
+                        "[redacted]".to_owned()
+                    } else {
+                        bounded(v.as_str().unwrap_or_default(), 48)
+                    };
+                    out.push(format!("  [env] {}={value}", bounded(k, 100)));
+                }
+                if env.len() > 6 {
+                    out.push(format!("    (+{} more)", env.len() - 6));
+                }
+            }
+            if shell {
+                if let Some(stdin) = args.get("stdin").and_then(Value::as_str) {
+                    let bytes = meta.raw_stdin_bytes.unwrap_or(stdin.len());
+                    let lines = meta
+                        .raw_stdin_lines
+                        .unwrap_or_else(|| stdin.lines().count().max(1));
+                    out.push(format!("  [stdin] ({bytes}B, {lines} line(s))"));
+                    preview_lines(&mut out, stdin, "|", 10);
                 }
             }
         }
@@ -167,5 +243,42 @@ mod tests {
             patch_preview.contains("patch *** Update File: src/main.rs"),
             "{patch_preview}"
         );
+    }
+
+    #[test]
+    fn direct_and_shell_protocols_preserve_executable_and_raw_counts() {
+        let args = json!({"argv":["node","中 文"],"command":" ","cwd":"here","env":{"z":"ok","API-KEY":"hidden"},"compare_commit":"abc","stdin":"short"});
+        let meta = super::ApprovalPreviewMeta::from_raw("shell", &json!({"stdin":"中文\nabc"}));
+        let preview = super::format_approval_preview_with_meta("shell", &args, meta).unwrap();
+        assert!(
+            preview.contains(r#"[direct] "node" ["中 文"]"#)
+                && preview.contains("10B, 2 line(s)")
+                && preview.contains("API-KEY=[redacted]")
+        );
+        assert!(!preview.contains("hidden") && !preview.contains("[cwd]"));
+        let proc = format_approval_preview("proc_start", &args).unwrap();
+        assert!(!proc.contains("stdin") && !proc.contains("runs twice"));
+        assert!(format_approval_preview("shell", &json!({"env":{"A":"B"},"stdin":"x"})).is_none());
+        let lines=format_approval_preview("shell",&json!({"command":"中".repeat(80)+"\n1\n2\n3\n4\n5\n6\n7\n8","stdin":"line\n".repeat(12)})).unwrap();
+        assert!(lines.contains("+1 more lines") && lines.contains("+2 more lines"));
+        assert!(crate::editor::display_width(lines.lines().next().unwrap()) <= 106);
+    }
+
+    #[test]
+    fn env_and_stdin_redaction_use_raw_lengths_and_bounded_output() {
+        let raw = json!({"command":"run","stdin":"Authorization: Bearer abcdefghijklmnopqrstuvwxyz\n中文","env":{"COOKIE":"do-not-print","A":"1","C":"3","B":"2","D":"4","E":"5","F":"6"}});
+        let meta = super::ApprovalPreviewMeta::from_raw("shell", &raw);
+        let args = crate::io::redact_args_for_display(&raw);
+        let preview = super::format_approval_preview_with_meta("shell", &args, meta).unwrap();
+        assert!(preview.contains(&format!(
+            "{}B, 2 line(s)",
+            raw["stdin"].as_str().unwrap().len()
+        )));
+        assert!(
+            !preview.contains("abcdefghijklmnopqrstuvwxyz") && !preview.contains("do-not-print"),
+            "{preview}"
+        );
+        assert!(preview.contains("(+1 more)") && preview.find("A=1") < preview.find("B=2"));
+        assert_eq!(preview.matches("[env]").count(), 6);
     }
 }

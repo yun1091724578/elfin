@@ -16,6 +16,7 @@ pub(crate) mod patch_commit;
 mod read;
 mod regex_engine;
 mod search;
+pub use search::list_workspace_files_cancellable;
 mod targets;
 #[cfg(test)]
 mod tests;

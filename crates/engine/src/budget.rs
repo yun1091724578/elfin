@@ -45,6 +45,8 @@ pub(crate) struct BudgetGuard {
     tool_calls_executed: u32,
     spent_cost_usd: f64,
     missing_metering: bool,
+    pub(crate) cost_incomplete: bool,
+    pub(crate) tokens_missing: bool,
     soft_budget: SoftBudgetConfig,
     warned_soft: bool,
     warned_final: bool,
@@ -87,6 +89,8 @@ impl BudgetGuard {
             tool_calls_executed: 0,
             spent_cost_usd: 0.0,
             missing_metering: false,
+            cost_incomplete: false,
+            tokens_missing: false,
             soft_budget,
             warned_soft: false,
             warned_final: false,
@@ -174,6 +178,11 @@ impl BudgetGuard {
 
     fn record_usage_cost_inner(&mut self, usage: &Usage, allow_pre_output: bool) {
         let missing_tokens = usage.prompt_tokens() == 0 || (!allow_pre_output && usage.output == 0);
+        self.tokens_missing |= missing_tokens;
+        self.cost_incomplete |= missing_tokens
+            || !usage
+                .cost
+                .is_some_and(|cost| cost.total.is_finite() && cost.total > 0.0);
         if self.limits.max_cost_usd.is_some()
             && (missing_tokens
                 || !usage
@@ -189,6 +198,13 @@ impl BudgetGuard {
             let next = self.spent_cost_usd + cost.total;
             self.spent_cost_usd = if next.is_finite() { next } else { f64::MAX };
         }
+    }
+
+    /// An opened request ended without any accounting. Missing cost alone is
+    /// allowed without a cost limit, but never represents a free request.
+    pub(crate) fn mark_unmetered(&mut self) {
+        self.cost_incomplete = true;
+        self.missing_metering |= self.limits.max_cost_usd.is_some();
     }
 
     pub(crate) fn missing_metering(&self) -> bool {
@@ -500,6 +516,45 @@ mod tests {
             .expect("final notice at 90%");
         assert!(final_notice.contains("level=\"final\""), "{final_notice}");
         assert!(guard.next_soft_budget_notice().is_none());
+    }
+
+    #[test]
+    fn unmetered_dispatch_stays_incomplete_after_later_costs() {
+        for cap in [None, Some(1.0)] {
+            let mut guard = BudgetGuard::new(
+                TurnBudget {
+                    max_cost_usd: cap,
+                    ..Default::default()
+                },
+                CancelToken::new(),
+                None,
+                SoftBudgetConfig {
+                    enabled: false,
+                    warn_pct: 75,
+                    final_pct: 90,
+                },
+            );
+            assert!(!guard.cost_incomplete);
+            for total in [Some(0.03), None, Some(0.02)] {
+                if let Some(total) = total {
+                    guard.record_usage_cost(&Usage {
+                        input: 1,
+                        output: 1,
+                        cost: Some(elfin_ir::UsageCost {
+                            total,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                } else {
+                    guard.mark_unmetered();
+                }
+            }
+            assert!((guard.spent_cost_usd - 0.05).abs() < 1e-10);
+            assert!(guard.cost_incomplete);
+            assert_eq!(guard.missing_metering(), cap.is_some());
+            assert_eq!(guard.has_remaining_cost_budget(), cap.is_none());
+        }
     }
 
     #[test]

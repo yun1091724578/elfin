@@ -11,7 +11,26 @@ use tokio::sync::Notify;
 
 /// Maximum UTF-8 bytes accepted in the docked live steer composer so accidental multi-kilobyte
 /// pastes can never bloat memory or overflow the terminal viewport.
-pub const MAX_LIVE_STEER_BYTES: usize = 4096;
+pub const MAX_LIVE_STEER_BYTES: usize = 64 * 1024;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SteerTruncationState {
+    #[default]
+    Normal,
+    Truncated {
+        dropped_bytes: usize,
+    },
+    Confirming {
+        dropped_bytes: usize,
+    },
+}
+impl SteerTruncationState {
+    fn dropped(self) -> usize {
+        match self {
+            Self::Normal => 0,
+            Self::Truncated { dropped_bytes } | Self::Confirming { dropped_bytes } => dropped_bytes,
+        }
+    }
+}
 
 /// Sanitize and flatten arbitrary user text into a safe single-line steer buffer (no ANSI/CSI/OSC,
 /// no Bidi overrides, no literal newlines or tabs that would break `LiveRegion` row measurement).
@@ -47,12 +66,31 @@ pub struct LiveSteerSnapshot {
 
 #[derive(Debug, Default)]
 struct LiveSteerInner {
+    truncation: SteerTruncationState,
+    pending_warning: usize,
     text: String,
     cursor_byte: usize,
     queued_steers: usize,
     active: bool,
 }
 
+impl LiveSteerInner {
+    fn edited(&mut self, dropped: usize) {
+        let dropped_bytes = self.truncation.dropped().saturating_add(dropped);
+        self.truncation = if self.text.is_empty() || dropped_bytes == 0 {
+            SteerTruncationState::Normal
+        } else {
+            SteerTruncationState::Truncated { dropped_bytes }
+        };
+    }
+    fn apply_bounded_insert(&mut self, text: &str) {
+        let clipped =
+            truncate_to_utf8_bytes(text, MAX_LIVE_STEER_BYTES.saturating_sub(self.text.len()));
+        self.text.insert_str(self.cursor_byte, clipped);
+        self.cursor_byte += clipped.len();
+        self.edited(text.len() - clipped.len());
+    }
+}
 /// Thread-safe live steer composer state shared between the raw-mode keyboard watcher and
 /// `TurnRenderer`.
 #[derive(Debug, Default)]
@@ -79,6 +117,30 @@ impl LiveSteerState {
         self.notify.notify_one();
     }
 
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().active
+    }
+
+    // Bound each paint's copy, keeping enough UTF-8 on both sides for four rows and markers.
+    pub(crate) fn render_snapshot(&self, cols: usize) -> (LiveSteerSnapshot, SteerTruncationState) {
+        let st = self.inner.lock();
+        let radius = cols.saturating_mul(16).saturating_add(8);
+        let start = st
+            .text
+            .floor_char_boundary(st.cursor_byte.saturating_sub(radius));
+        let end = st
+            .text
+            .floor_char_boundary(st.cursor_byte.saturating_add(radius));
+        (
+            LiveSteerSnapshot {
+                text: st.text[start..end].into(),
+                cursor_byte: st.cursor_byte - start,
+                active: st.active,
+                queued_steers: st.queued_steers,
+            },
+            st.truncation,
+        )
+    }
     pub fn snapshot(&self) -> LiveSteerSnapshot {
         let st = self.inner.lock();
         LiveSteerSnapshot {
@@ -112,24 +174,19 @@ impl LiveSteerState {
         if single_line.is_empty() {
             return;
         }
-        let changed = {
-            let mut st = self.inner.lock();
-            let remain = MAX_LIVE_STEER_BYTES.saturating_sub(st.text.len());
-            let clipped = truncate_to_utf8_bytes(&single_line, remain);
-            if clipped.is_empty() {
-                false
-            } else {
-                let pos = st.cursor_byte.min(st.text.len());
-                st.text.insert_str(pos, clipped);
-                st.cursor_byte = pos + clipped.len();
-                true
-            }
-        };
-        if changed {
-            self.notify.notify_one();
-        }
+        self.inner.lock().apply_bounded_insert(&single_line);
+        self.notify.notify_one();
     }
-
+    pub fn truncation_state(&self) -> SteerTruncationState {
+        self.inner.lock().truncation
+    }
+    pub(super) fn record_draft_warning(&self, dropped: usize) {
+        let mut st = self.inner.lock();
+        st.pending_warning = st.pending_warning.saturating_add(dropped);
+    }
+    pub(crate) fn take_draft_warning(&self) -> usize {
+        std::mem::take(&mut self.inner.lock().pending_warning)
+    }
     pub fn backspace(&self) -> bool {
         let changed = {
             let mut st = self.inner.lock();
@@ -138,6 +195,7 @@ impl LiveSteerState {
                 false
             } else if let Some((prev_idx, _)) = st.text[..pos].char_indices().next_back() {
                 st.text.drain(prev_idx..pos);
+                st.edited(0);
                 st.cursor_byte = prev_idx;
                 true
             } else {
@@ -158,6 +216,7 @@ impl LiveSteerState {
                 false
             } else if let Some(ch) = st.text[pos..].chars().next() {
                 st.text.drain(pos..pos + ch.len_utf8());
+                st.edited(0);
                 true
             } else {
                 false
@@ -197,6 +256,7 @@ impl LiveSteerState {
                 }
                 if start < pos {
                     st.text.drain(start..pos);
+                    st.edited(0);
                     st.cursor_byte = start;
                     true
                 } else {
@@ -218,6 +278,7 @@ impl LiveSteerState {
                 false
             } else {
                 st.text.drain(..pos);
+                st.edited(0);
                 st.cursor_byte = 0;
                 true
             }
@@ -236,6 +297,7 @@ impl LiveSteerState {
                 false
             } else {
                 st.text.truncate(pos);
+                st.edited(0);
                 true
             }
         };
@@ -320,6 +382,7 @@ impl LiveSteerState {
                 false
             } else {
                 st.text.clear();
+                st.edited(0);
                 st.cursor_byte = 0;
                 true
             }
@@ -332,52 +395,47 @@ impl LiveSteerState {
 
     /// Take and clear the current draft if non-blank for steer submission on `Enter`.
     pub fn take_submit(&self) -> Option<String> {
-        let submitted = {
-            let mut st = self.inner.lock();
-            let trimmed = st.text.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                st.text.clear();
-                st.cursor_byte = 0;
-                Some(trimmed)
-            }
-        };
-        if submitted.is_some() {
-            self.notify.notify_one();
+        self.take_submit_with_kind(false)
+    }
+    pub fn take_submit_with_kind(&self, is_repeat: bool) -> Option<String> {
+        use SteerTruncationState::*;
+        let mut st = self.inner.lock();
+        if st.text.trim().is_empty() || (is_repeat && st.truncation != Normal) {
+            return None;
         }
+        let submitted = if let Truncated { dropped_bytes } = st.truncation {
+            st.truncation = Confirming { dropped_bytes };
+            None
+        } else {
+            let text = st.text.trim().to_owned();
+            st.text.clear();
+            st.cursor_byte = 0;
+            st.truncation = Normal;
+            Some(text)
+        };
+        drop(st);
+        self.notify.notify_one();
         submitted
     }
-
-    /// Take any unfinished non-blank draft when a run completes so the idle prompt can pre-fill it.
     pub fn take_draft(&self) -> Option<String> {
+        self.take_draft_with_truncation().map(|(text, _)| text)
+    }
+    pub fn take_draft_with_truncation(&self) -> Option<(String, usize)> {
         let mut st = self.inner.lock();
         let raw = std::mem::take(&mut st.text);
+        let dropped = std::mem::take(&mut st.truncation).dropped();
         st.cursor_byte = 0;
-        (!raw.trim().is_empty()).then_some(raw)
+        (!raw.trim().is_empty()).then_some((raw, dropped))
     }
-
     pub fn load_draft(&self, draft: &str) {
-        let single_line = normalize_single_line_steer(draft);
-        let clipped = truncate_to_utf8_bytes(&single_line, MAX_LIVE_STEER_BYTES);
-        if clipped.trim().is_empty() {
-            return;
-        }
-        let changed = {
-            let mut st = self.inner.lock();
-            if st.text.is_empty() {
-                st.cursor_byte = clipped.len();
-                st.text = clipped.to_string();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
+        let text = normalize_single_line_steer(draft);
+        let mut st = self.inner.lock();
+        if st.text.is_empty() && !text.trim().is_empty() {
+            st.apply_bounded_insert(&text);
+            drop(st);
             self.notify.notify_one();
         }
     }
-
     pub fn inc_queued(&self) {
         {
             let mut st = self.inner.lock();
@@ -417,9 +475,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncation_survives_edits_repeats_and_handoff() {
+        use SteerTruncationState::*;
+        let st = LiveSteerState::new();
+        st.load_draft(&("a".repeat(MAX_LIVE_STEER_BYTES) + "中"));
+        st.insert_str("X");
+        assert_eq!(st.take_submit_with_kind(true), None);
+        assert_eq!(st.truncation_state(), Truncated { dropped_bytes: 4 });
+        assert_eq!(st.take_submit(), None);
+        st.move_left();
+        assert_eq!(st.take_submit_with_kind(true), None);
+        assert_eq!(st.truncation_state(), Confirming { dropped_bytes: 4 });
+        st.delete();
+        assert_eq!(st.truncation_state(), Truncated { dropped_bytes: 4 });
+        assert!(st.take_submit().is_none());
+        st.insert_char('z');
+        assert!(st.take_submit().is_none());
+        assert_eq!(st.take_submit().unwrap().len(), MAX_LIVE_STEER_BYTES);
+        assert_eq!(st.truncation_state(), Normal);
+        st.insert_str(&"中".repeat(22000));
+        st.backspace();
+        st.set_active(false);
+        assert_eq!(
+            st.take_draft_with_truncation().unwrap().1,
+            66000 - MAX_LIVE_STEER_BYTES / 3 * 3
+        );
+        st.load_draft(&"x".repeat(70000));
+        st.clear();
+        assert_eq!(st.truncation_state(), Normal);
+    }
+    #[test]
     fn live_steer_state_supports_cjk_editing_layered_esc_submit_and_draft_preservation() {
         let st = LiveSteerState::new();
+        assert!(!st.is_active());
         st.set_active(true);
+        assert!(st.is_active());
         assert!(st.is_empty());
 
         st.insert_str("先修 tests");
@@ -446,6 +536,8 @@ mod tests {
         assert!(st.is_empty());
 
         st.insert_str("unfinished thought");
+        st.set_active(false);
+        assert!(!st.is_active());
         assert_eq!(st.take_draft().as_deref(), Some("unfinished thought"));
         assert!(st.is_empty());
 

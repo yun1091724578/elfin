@@ -250,7 +250,7 @@ fn exec_edit_file_inner(
             )));
         };
         let current_hash = fnv1a64(&raw_bytes);
-        if !stamp.matches_bytes(&raw_bytes) {
+        if !stamp.matches_bytes_with_hash(&raw_bytes, current_hash) {
             return Ok(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` was modified externally since it was last read ({} -> {} bytes, content conflict); call read_file again before editing",
                 stamp.len,
@@ -391,12 +391,15 @@ fn exec_edit_file_inner(
         }
         let mut norm_old = normalize_lf(&hunk.old_text);
         let mut norm_new = normalize_lf(&hunk.new_text);
-        let mut matches = working.matches(&norm_old).count();
-        let mut explicit_span: Option<(usize, usize)> = None;
+        let mut positions = working.match_indices(&norm_old);
+        let (mut first_pos, mut matches) = match positions.next() {
+            Some((pos, _)) => (pos, 1 + positions.count()),
+            None => (0, 0),
+        };
         if matches == 0 && !hunk.replace_all {
             match find_unique_fuzzy_text_span(&working, &norm_old) {
                 Ok((s, e, indent_adj)) => {
-                    explicit_span = Some((s, e));
+                    first_pos = s;
                     norm_old = working[s..e].to_string();
                     norm_new = indent_adj.apply_to_text(&norm_new);
                     matches = 1;
@@ -437,9 +440,8 @@ fn exec_edit_file_inner(
                 cfg.max_file_bytes
             )));
         }
-        if let Some(range) = matched_line_range(&working, &norm_old, &norm_new, explicit_span) {
-            hunk_ranges.push(range);
-        }
+        hunk_ranges.push(matched_line_range(&working, first_pos, &norm_new));
+        let span = first_pos..first_pos + norm_old.len();
         if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
             splice_mixed_eol(
                 orig,
@@ -447,16 +449,14 @@ fn exec_edit_file_inner(
                 &norm_new,
                 hunk.replace_all,
                 majority_crlf,
-                explicit_span,
+                (!hunk.replace_all).then_some((span.start, span.end)),
             );
         }
         diff_collector.push_hunk(&norm_old, &norm_new);
-        if let Some((s, e)) = explicit_span {
-            working.replace_range(s..e, &norm_new);
-        } else if hunk.replace_all {
+        if hunk.replace_all {
             working = working.replace(&norm_old, &norm_new);
         } else {
-            working = working.replacen(&norm_old, &norm_new, 1);
+            working.replace_range(span, &norm_new);
         }
         total_replaced += replaced_count;
     }
@@ -631,19 +631,11 @@ fn within_max_file_bytes(
         .is_some_and(|len| len <= max_file_bytes)
 }
 
-fn matched_line_range(
-    haystack: &str,
-    needle: &str,
-    replacement: &str,
-    explicit_span: Option<(usize, usize)>,
-) -> Option<(usize, usize)> {
-    let idx = explicit_span
-        .map(|(s, _)| s)
-        .or_else(|| haystack.find(needle))?;
+fn matched_line_range(haystack: &str, idx: usize, replacement: &str) -> (usize, usize) {
     let start_line = haystack[..idx].bytes().filter(|&b| b == b'\n').count() + 1;
     let rep_lines = replacement.split('\n').count().max(1);
     let end_line = start_line + rep_lines - 1;
-    Some((start_line, end_line))
+    (start_line, end_line)
 }
 
 fn format_ambiguous_match(rel: &str, norm_body: &str, norm_old: &str, matches: usize) -> String {
@@ -906,6 +898,59 @@ fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_edits_reuse_normalized_offsets_with_mixed_endings_and_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = WorkspaceSandbox::new(dir.path()).unwrap();
+        let path = sandbox.root().join("mixed.txt");
+        let raw = "\u{feff}首行\r\nalpha\nbeta\r\ntail tail\n";
+        std::fs::write(&path, raw).unwrap();
+        let ledger = crate::fs_tools::common::ReadLedger::default();
+        let scoped = ledger.for_session(None);
+        let stamp = scoped.record(
+            path.clone(),
+            &std::fs::metadata(&path).unwrap(),
+            raw.as_bytes(),
+        );
+        for (bytes, expected) in [
+            (raw.as_bytes(), true),
+            (normalize_lf(raw).as_bytes(), true),
+            (b"changed".as_slice(), false),
+        ] {
+            assert_eq!(
+                stamp.matches_bytes_with_hash(bytes, fnv1a64(bytes)),
+                expected
+            );
+        }
+        let cfg = ToolsPluginConfig {
+            enable_write: true,
+            require_read_before_edit: true,
+            ..Default::default()
+        };
+        let out = exec_edit_file_inner(
+            &sandbox,
+            &cfg,
+            scoped,
+            json!({
+                "path": "mixed.txt",
+                "edits": [
+                    {"old_text": "alpha\r\nbeta", "new_text": "新\nline\nadded"},
+                    {"old_text": "tail", "new_text": "end", "replace_all": true}
+                ]
+            }),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(!out.is_error);
+        assert!(
+            matches!(&out.content[0], elfin_ir::UserContent::Text { text } if text.contains("(L2-4, L5-5)"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "\u{feff}首行\r\n新\nline\nadded\r\nend end\n"
+        );
+    }
 
     #[test]
     fn edit_file_schema_exposes_only_canonical_path_and_edits_while_coercion_handles_quirks() {

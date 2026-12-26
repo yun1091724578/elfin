@@ -8,6 +8,7 @@ pub mod app;
 pub mod catalog;
 pub mod commands;
 pub mod config;
+mod credentials;
 pub mod editor;
 mod evidence;
 pub mod fold;
@@ -45,15 +46,19 @@ pub use prompt::{
     build_dynamic_workspace_system_prompt_with_trust, build_root_project_guidance_block,
     escape_project_instruction_tags, workspace_has_project_guidance_file,
 };
-pub use provider_config::{build_provider_config, build_provider_config_value};
+pub use provider_config::{
+    build_provider_config, build_provider_config_value, build_provider_config_with_options,
+};
 pub use render::{HeaderState, TurnStats};
 pub use service::{
     CliRunSummary, CliService, PermissionMode, ProviderConfigUpdater, ShellToggleFn, WebToggleFn,
     CLI_SERVICE_KEY,
 };
 pub use settings::{
-    apply_settings_to_args, build_live_provider_config, default_home_elfin_dir,
-    default_mcp_pins_path, default_settings_path, load_settings_sync, redact_api_key,
-    save_settings_sync, settings_match_target_scope, switch_settings_provider,
+    apply_settings_to_args, base_url_origin_changed, build_live_provider_config,
+    build_live_provider_config_with_options, default_home_elfin_dir, default_mcp_pins_path,
+    default_settings_path, load_settings_sync, redact_api_key, save_settings_sync,
+    settings_match_target_scope, switch_settings_provider, update_settings_sync,
     validate_host_state_path_outside_workspace, CliSettings, ModelProfile, ProjectAccessSettings,
+    SettingsPatch,
 };

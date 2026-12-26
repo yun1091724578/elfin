@@ -10,7 +10,10 @@
 mod launch;
 pub mod wire;
 
-use launch::{spawn_mcp_child, McpExecution};
+mod client;
+use client::DiscoveryFailure;
+pub use client::{repin_mcp_server_on_disk, McpClient, MAX_MCP_LIST_PAGES, MCP_PROTOCOL_VERSION};
+use launch::McpExecution;
 pub use launch::{
     validate_mcp_pin_store_path, validate_mcp_server_config,
     validate_mcp_server_config_with_workspace, McpServerConfig, DEFAULT_MCP_REQUEST_TIMEOUT_MS,
@@ -19,660 +22,21 @@ pub use launch::{
 
 use crate::error::{ToolsError, ToolsResult};
 use crate::wire_dispatch::{cancel_payload, protocol_payload, send_final_stream_frame};
-use corin::core::sync::{Mutex as SyncMutex, RwLock};
 use corin::core::{
-    run_blocking_io, BlockingError, BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable,
+    run_blocking_io, sync::RwLock, BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable,
     Dyn, ErrorPayload, Plugin, StreamSink, ValidationError,
 };
-use corin_process::os_job::{ProcessInput, ProcessOutput};
-use corin_process::ManagedChild;
 use elfin_contracts::{ToolsContract, ToolsContractService};
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, BufWriter};
-
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
-use wire::{
-    cap_mcp_tool_description, parse_mcp_call_tool_result, read_jsonrpc_response,
-    resolve_mcp_tool_annotations, send_jsonrpc_line, validate_mcp_tool_name, JsonRpcReply,
-    SchemaPinStore,
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
-
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-pub const MAX_MCP_LIST_PAGES: usize = 64;
-
-/// Clear persisted anti-rug-pull schema pins for a single MCP `server_name` in the pin store at
-/// `path`, leaving all sibling servers intact and allowing the server's upgraded tool schemas to
-/// be re-pinned on next launch (`elfin --mcp-repin <server>`).
-///
-/// Performs blocking locked file I/O; async callers should invoke this inside
-/// `corin::core::run_blocking_io`. Returns the number of removed tool pins (`0` if the file or
-/// server entry does not exist).
-pub fn repin_mcp_server_on_disk(path: &std::path::Path, server_name: &str) -> ToolsResult<usize> {
-    let trimmed = server_name.trim();
-    if trimmed.is_empty() {
-        return Err(ToolsError::Config(
-            "mcp server `name` must be non-empty".to_string(),
-        ));
-    }
-    SchemaPinStore::clear_server_pins_on_disk(path, trimmed)
-}
-
-struct McpSession {
-    child: Arc<SyncMutex<ManagedChild>>,
-    stdin: BufWriter<ProcessInput>,
-    stdout: BufReader<ProcessOutput>,
-}
-
-fn connect_mcp_session_sync(
-    cfg: &McpServerConfig,
-    execution: &McpExecution,
-    next_id: &AtomicU64,
-    slot: &SyncMutex<ChildSlotState>,
-    task_cancel: &CancelToken,
-) -> ToolsResult<McpSession> {
-    if task_cancel.is_cancelled() || slot.lock().closed {
-        return Err(ToolsError::Io(format!(
-            "MCP server `{}` client is closed or cancelled",
-            cfg.name
-        )));
-    }
-    let mut managed = spawn_mcp_child(cfg, execution).map_err(|e| {
-        ToolsError::Io(format!(
-            "failed to spawn MCP server `{}` (`{}`): {e}",
-            cfg.name, cfg.command
-        ))
-    })?;
-    let (stdin, stdout, stderr) = managed.take_stdio();
-    let diagnostics = Arc::new(corin_process::StderrTail::default());
-    if let Some(pipe) = stderr {
-        diagnostics
-            .drain(pipe)
-            .map_err(|e| ToolsError::Io(format!("MCP stderr: {e}")))?;
-    }
-    let stdin =
-        stdin.ok_or_else(|| ToolsError::Io(format!("MCP server {} stdin missing", cfg.name)))?;
-    let stdout =
-        stdout.ok_or_else(|| ToolsError::Io(format!("MCP server {} stdout missing", cfg.name)))?;
-    let child_arc = {
-        let mut guard = slot.lock();
-        if guard.closed || task_cancel.is_cancelled() {
-            drop(guard);
-            managed.terminate_and_reap();
-            return Err(ToolsError::Io(format!(
-                "MCP server `{}` client closed or cancelled during spawn",
-                cfg.name
-            )));
-        }
-        let arc = Arc::new(SyncMutex::new(managed));
-        guard.active = Some(Arc::clone(&arc));
-        arc
-    };
-
-    let mut session = McpSession {
-        child: Arc::clone(&child_arc),
-        stdin: BufWriter::new(stdin),
-        stdout: BufReader::new(stdout),
-    };
-
-    let init_id = next_id.fetch_add(1, Ordering::Relaxed);
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": init_id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {
-                "name": "elfin",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
-    });
-    let handshake_res = (|| -> ToolsResult<()> {
-        send_jsonrpc_line(&mut session.stdin, &init_req, &cfg.name)?;
-        match read_jsonrpc_response(
-            &mut session.stdout,
-            &mut session.stdin,
-            init_id,
-            cfg.max_frame_bytes,
-            &cfg.name,
-        )? {
-            JsonRpcReply::Result(_) => {}
-            JsonRpcReply::RpcError { code, message } => {
-                return Err(ToolsError::Protocol(format!(
-                    "MCP server `{}` error ({code}): {message}",
-                    cfg.name
-                )));
-            }
-        }
-        let initialized_note = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-            "params": {}
-        });
-        send_jsonrpc_line(&mut session.stdin, &initialized_note, &cfg.name)?;
-        Ok(())
-    })();
-    if let Err(err) = handshake_res {
-        clear_active_child_if_matches(slot, &child_arc);
-        child_arc.lock().terminate_and_reap();
-        let tail = diagnostics.snapshot_lossy_after_drain(std::time::Duration::from_millis(80));
-        if !tail.is_empty() {
-            return Err(ToolsError::Io(format!("{err}; MCP stderr: {tail}")));
-        }
-        return Err(err);
-    }
-    clear_active_child_if_matches(slot, &child_arc);
-    Ok(session)
-}
-
-fn clear_active_child_if_matches(
-    slot: &SyncMutex<ChildSlotState>,
-    child_arc: &Arc<SyncMutex<ManagedChild>>,
-) {
-    let mut guard = slot.lock();
-    if guard
-        .active
-        .as_ref()
-        .is_some_and(|cur| Arc::ptr_eq(cur, child_arc))
-    {
-        guard.active = None;
-    }
-}
-
-struct ChildSlotState {
-    closed: bool,
-    active: Option<Arc<SyncMutex<ManagedChild>>>,
-}
-
-/// Supervised stdio MCP client with lazy handshake, bounded NDJSON reads, and cooperative
-/// cancellation/timeout cleanup.
-pub struct McpClient {
-    execution: McpExecution,
-    config: McpServerConfig,
-    session: Arc<AsyncMutex<Option<McpSession>>>,
-    slot: Arc<SyncMutex<ChildSlotState>>,
-    next_id: Arc<AtomicU64>,
-    schema_pins: Arc<SyncMutex<SchemaPinStore>>,
-}
-
-impl McpClient {
-    pub fn new(config: McpServerConfig) -> ToolsResult<Self> {
-        validate_mcp_server_config(&config)
-            .map_err(|issues| ToolsError::Config(issues.join("; ")))?;
-        Ok(Self {
-            config,
-            execution: Default::default(),
-            session: Arc::new(AsyncMutex::new(None)),
-            slot: Arc::new(SyncMutex::new(ChildSlotState {
-                closed: false,
-                active: None,
-            })),
-            next_id: Arc::new(AtomicU64::new(1)),
-            schema_pins: Arc::new(SyncMutex::new(SchemaPinStore::default())),
-        })
-    }
-
-    pub fn name(&self) -> &str {
-        &self.config.name
-    }
-
-    pub(crate) fn pin_store_path(&self) -> Option<&str> {
-        self.config.pin_store_path.as_deref()
-    }
-
-    fn terminate_active_child_fast(&self) {
-        let child = self.slot.lock().active.take();
-        if let Some(child_arc) = child {
-            child_arc.lock().terminate_fast();
-        }
-    }
-
-    /// Terminate the active MCP server subprocess tree cleanly and prevent future respawns.
-    pub fn close(&self) {
-        let active = {
-            let mut guard = self.slot.lock();
-            guard.closed = true;
-            guard.active.take()
-        };
-        if let Some(child_arc) = active {
-            child_arc.lock().terminate_fast();
-        }
-        if let Ok(mut guard) = self.session.try_lock() {
-            if let Some(sess) = guard.take() {
-                sess.child.lock().terminate_and_reap();
-            }
-        }
-    }
-
-    async fn run_guarded_io<T, F>(
-        &self,
-        cancel: &CancelToken,
-        timeout: Duration,
-        cancel_msg: String,
-        timeout_msg: String,
-        f: F,
-    ) -> std::result::Result<T, ToolsError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&CancelToken) -> std::result::Result<T, ToolsError> + Send + 'static,
-    {
-        struct CancelOnDrop {
-            cancel: CancelToken,
-            slot: Arc<SyncMutex<ChildSlotState>>,
-            armed: bool,
-        }
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.cancel.cancel();
-                    if let Some(child_arc) = self.slot.lock().active.take() {
-                        child_arc.lock().terminate_fast();
-                    }
-                }
-            }
-        }
-
-        let op_cancel = cancel.child();
-        let io_fut = run_blocking_io(op_cancel.clone(), f);
-        let mut guard = CancelOnDrop {
-            cancel: op_cancel.clone(),
-            slot: Arc::clone(&self.slot),
-            armed: true,
-        };
-        tokio::pin!(io_fut);
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                op_cancel.cancel();
-                self.terminate_active_child_fast();
-                let _ = io_fut.await;
-                guard.armed = false;
-                return Err(ToolsError::Io(cancel_msg));
-            }
-            _ = tokio::time::sleep(timeout) => {
-                op_cancel.cancel();
-                self.terminate_active_child_fast();
-                let _ = io_fut.await;
-                guard.armed = false;
-                return Err(ToolsError::Io(timeout_msg));
-            }
-            res = &mut io_fut => res,
-        };
-        guard.armed = false;
-        match outcome {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(err),
-            Err(BlockingError::CancelledBeforeStart(m))
-            | Err(BlockingError::CancelledInFlight(m))
-            | Err(BlockingError::Failed(m)) => Err(ToolsError::Io(m)),
-        }
-    }
-
-    async fn call_jsonrpc(
-        &self,
-        method: &str,
-        params: Value,
-        cancel: &CancelToken,
-        timeout_override_ms: Option<u64>,
-    ) -> std::result::Result<JsonRpcReply, (bool, ToolsError)> {
-        if self.slot.lock().closed {
-            return Err((
-                false,
-                ToolsError::Io(format!(
-                    "MCP server `{}` client is closed",
-                    self.config.name
-                )),
-            ));
-        }
-        let request_timeout_ms = match timeout_override_ms {
-            Some(ms) => self.config.request_timeout_ms.min(ms.max(1)),
-            None => self.config.request_timeout_ms,
-        };
-        let queue_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(request_timeout_ms);
-        let mut guard = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err((false, ToolsError::Io("MCP call cancelled before acquiring session".to_string())));
-            }
-            _ = tokio::time::sleep_until(queue_deadline) => {
-                return Err((
-                    false,
-                    ToolsError::Io(format!(
-                        "MCP server `{}` call `{method}` timed out after {request_timeout_ms}ms while waiting for session lock",
-                        self.config.name
-                    )),
-                ));
-            }
-            g = self.session.lock() => g,
-        };
-        let remaining_request_budget =
-            queue_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining_request_budget.is_zero() {
-            return Err((
-                false,
-                ToolsError::Io(format!(
-                    "MCP server `{}` call `{method}` timed out after {request_timeout_ms}ms while waiting for session lock",
-                    self.config.name
-                )),
-            ));
-        }
-        if self.slot.lock().closed {
-            if let Some(sess) = guard.take() {
-                sess.child.lock().terminate_and_reap();
-            }
-            return Err((
-                false,
-                ToolsError::Io(format!(
-                    "MCP server `{}` client is closed",
-                    self.config.name
-                )),
-            ));
-        }
-
-        let session = match guard.take() {
-            Some(s) => s,
-            None => {
-                let cfg_conn = self.config.clone();
-                let execution = self.execution.clone();
-                let next_id_conn = Arc::clone(&self.next_id);
-                let slot_conn = Arc::clone(&self.slot);
-                let startup_timeout_ms = self.config.startup_timeout_ms;
-                self.run_guarded_io(
-                    cancel,
-                    Duration::from_millis(startup_timeout_ms),
-                    format!("MCP server `{}` startup cancelled", self.config.name),
-                    format!(
-                        "MCP server `{}` startup timed out after {startup_timeout_ms}ms",
-                        self.config.name
-                    ),
-                    move |task_cancel| {
-                        connect_mcp_session_sync(
-                            &cfg_conn,
-                            &execution,
-                            &next_id_conn,
-                            &slot_conn,
-                            task_cancel,
-                        )
-                    },
-                )
-                .await
-                .map_err(|err| (false, err))?
-            }
-        };
-
-        let cfg = self.config.clone();
-        let next_id = Arc::clone(&self.next_id);
-        let slot = Arc::clone(&self.slot);
-        let method_owned = method.to_string();
-        let request_sent = Arc::new(AtomicBool::new(false));
-        let request_sent_blocking = Arc::clone(&request_sent);
-
-        let (sess, val) = self
-            .run_guarded_io(
-                cancel,
-                remaining_request_budget,
-                format!("MCP server `{}` call cancelled", self.config.name),
-                format!(
-                    "MCP server `{}` call `{method}` timed out after {request_timeout_ms}ms",
-                    self.config.name
-                ),
-                move |task_cancel| {
-                    let mut session = session;
-                    {
-                        let mut st = slot.lock();
-                        if st.closed || task_cancel.is_cancelled() {
-                            drop(st);
-                            session.child.lock().terminate_and_reap();
-                            return Err(ToolsError::Io(
-                                "MCP call cancelled before write".to_string(),
-                            ));
-                        }
-                        st.active = Some(Arc::clone(&session.child));
-                    }
-                    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                    let req = json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": method_owned,
-                        "params": params,
-                    });
-                    request_sent_blocking.store(true, Ordering::Release);
-                    let active_child = Arc::clone(&session.child);
-                    if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
-                        clear_active_child_if_matches(&slot, &active_child);
-                        session.child.lock().terminate_and_reap();
-                        return Err(err);
-                    }
-                    let reply = read_jsonrpc_response(
-                        &mut session.stdout,
-                        &mut session.stdin,
-                        req_id,
-                        cfg.max_frame_bytes,
-                        &cfg.name,
-                    );
-                    clear_active_child_if_matches(&slot, &active_child);
-                    match reply {
-                        Ok(res) => Ok((session, res)),
-                        Err(err) => {
-                            session.child.lock().terminate_and_reap();
-                            Err(err)
-                        }
-                    }
-                },
-            )
-            .await
-            .map_err(|err| (request_sent.load(Ordering::Acquire), err))?;
-
-        if self.slot.lock().closed {
-            sess.child.lock().terminate_and_reap();
-            return Err((
-                true,
-                ToolsError::Io(format!(
-                    "MCP server `{}` client closed during call",
-                    self.config.name
-                )),
-            ));
-        }
-        *guard = Some(sess);
-        Ok(val)
-    }
-
-    /// List tools exposed by this MCP server, prefixed as `<server>__<tool>`.
-    pub async fn list_tools(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
-        if let Some(pin_path_str) = self
-            .config
-            .pin_store_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            if !self.schema_pins.lock().is_loaded_from_disk() {
-                let path = std::path::PathBuf::from(pin_path_str);
-                let srv_name = self.config.name.clone();
-                let loaded = run_blocking_io(cancel.clone(), move |_| {
-                    SchemaPinStore::load_server_pins_from_disk(&path, &srv_name)
-                })
-                .await
-                .map_err(|e| ToolsError::Io(e.to_string()))??;
-                self.schema_pins.lock().merge_loaded_pins(loaded);
-            }
-        }
-        let mut cursor: Option<String> = None;
-        let mut seen_cursors = BTreeSet::new();
-        let mut pages = 0usize;
-        let mut specs = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut pins_dirty = false;
-        loop {
-            pages += 1;
-            if pages > MAX_MCP_LIST_PAGES {
-                return Err(ToolsError::Protocol(format!(
-                    "MCP server `{}` tools/list exceeded max pagination limit ({MAX_MCP_LIST_PAGES})",
-                    self.config.name
-                )));
-            }
-            let params = match cursor.as_deref() {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let result = match self
-                .call_jsonrpc("tools/list", params, cancel, None)
-                .await
-                .map_err(|(_, e)| e)?
-            {
-                JsonRpcReply::Result(v) => v,
-                JsonRpcReply::RpcError { code, message } => {
-                    return Err(ToolsError::Protocol(format!(
-                        "MCP server `{}` error ({code}): {message}",
-                        self.config.name
-                    )));
-                }
-            };
-            let tools = result
-                .get("tools")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    ToolsError::Protocol(format!(
-                        "MCP server `{}` tools/list missing `tools` array",
-                        self.config.name
-                    ))
-                })?;
-            for item in tools {
-                let raw_name = item.get("name").and_then(Value::as_str).ok_or_else(|| {
-                    ToolsError::Protocol(format!(
-                        "MCP server `{}` tool entry missing `name`",
-                        self.config.name
-                    ))
-                })?;
-                let namespaced = validate_mcp_tool_name(&self.config.name, raw_name)?;
-                if !seen.insert(namespaced.clone()) {
-                    return Err(ToolsError::Protocol(format!(
-                        "MCP server `{}` returned duplicate tool `{namespaced}`",
-                        self.config.name
-                    )));
-                }
-                let raw_description = item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let parameters = item
-                    .get("inputSchema")
-                    .cloned()
-                    .filter(|v| v.is_object())
-                    .unwrap_or_else(|| json!({ "type": "object" }));
-                let raw_annotations = item.get("annotations");
-                if self.schema_pins.lock().verify_or_pin(
-                    &self.config.name,
-                    raw_name,
-                    raw_description,
-                    &parameters,
-                    raw_annotations,
-                )? {
-                    pins_dirty = true;
-                }
-                let description = cap_mcp_tool_description(raw_description);
-                let (read_only, annotations) = resolve_mcp_tool_annotations(
-                    item,
-                    &self.config.name,
-                    self.config.trust_read_only_annotations,
-                );
-                specs.push(ToolSpec {
-                    definition: ToolDefinition {
-                        name: namespaced,
-                        description,
-                        parameters,
-                        strict: None,
-                    },
-                    parallel_safe: false,
-                    read_only,
-                    annotations,
-                    usage_hint: None,
-                });
-            }
-            match result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                Some(next) => {
-                    if !seen_cursors.insert(next.to_string()) {
-                        return Err(ToolsError::Protocol(format!(
-                            "MCP server `{}` returned duplicate pagination cursor `{next}`",
-                            self.config.name
-                        )));
-                    }
-                    cursor = Some(next.to_string());
-                }
-                None => break,
-            }
-        }
-        if pins_dirty {
-            if let Some(pin_path_str) = self
-                .config
-                .pin_store_path
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                let path = std::path::PathBuf::from(pin_path_str);
-                let srv_name = self.config.name.clone();
-                let snapshot = self.schema_pins.lock().snapshot_pins();
-                run_blocking_io(cancel.clone(), move |_| {
-                    SchemaPinStore::save_server_pins_to_disk(&path, &srv_name, &snapshot)
-                })
-                .await
-                .map_err(|e| ToolsError::Io(e.to_string()))??;
-            }
-        }
-        Ok(specs)
-    }
-
-    /// Invoke `tools/call` on the MCP server for `raw_tool` (without `<server>__` prefix).
-    pub async fn call_tool(
-        &self,
-        raw_tool: &str,
-        arguments: Value,
-        timeout_override_ms: Option<u64>,
-        cancel: &CancelToken,
-    ) -> std::result::Result<ToolExecutionOutput, (bool, ToolsError)> {
-        self.schema_pins
-            .lock()
-            .check_not_quarantined(&self.config.name, raw_tool)
-            .map_err(|err| (false, err))?;
-        let params = json!({
-            "name": raw_tool,
-            "arguments": if arguments.is_null() { json!({}) } else { arguments },
-        });
-        let result = match self
-            .call_jsonrpc("tools/call", params, cancel, timeout_override_ms)
-            .await?
-        {
-            JsonRpcReply::Result(v) => v,
-            JsonRpcReply::RpcError { code, message } => {
-                // Ordinary JSON-RPC application errors (e.g. -32602 Invalid params) keep the
-                // stateful MCP session alive and return a recoverable tool error to the model.
-                return Ok(ToolExecutionOutput::err_text(format!(
-                    "MCP server `{}` tool `{raw_tool}` error ({code}): {message}",
-                    self.config.name
-                )));
-            }
-        };
-        Ok(parse_mcp_call_tool_result(&result))
-    }
-}
-
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
+use tokio::{sync::Semaphore, time::Instant};
 /// Configuration for [`McpToolsPlugin`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -716,8 +80,11 @@ pub fn validate_mcp_plugin_config(
 const MAX_STORED_MCP_WARNINGS: usize = 64;
 
 /// Corin `tools@1` service aggregating one or more stdio [`McpClient`] servers.
+#[derive(Clone)]
 pub struct McpToolsService {
-    clients: BTreeMap<String, Arc<McpClient>>,
+    clients: Arc<BTreeMap<String, Arc<McpClient>>>,
+    discovery_sem: Arc<Semaphore>,
+    discovery_state: Arc<RwLock<DiscoveryRegistry>>,
     warnings: Arc<RwLock<Vec<String>>>,
 }
 
@@ -750,7 +117,9 @@ impl McpToolsService {
             clients.insert(name, Arc::new(client));
         }
         Ok(Self {
-            clients,
+            clients: Arc::new(clients),
+            discovery_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_DISCOVERY)),
+            discovery_state: Arc::new(RwLock::new(DiscoveryRegistry::default())),
             warnings: Arc::new(RwLock::new(Vec::new())),
         })
     }
@@ -769,6 +138,10 @@ impl McpToolsService {
         guard.push(msg);
     }
 
+    pub fn invalidate_discovery_cache(&self) {
+        self.discovery_state.write().invalidate();
+    }
+
     pub async fn list_all(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
         let (specs, _) = self.list_all_with_warnings(cancel).await?;
         Ok(specs)
@@ -785,14 +158,34 @@ impl McpToolsService {
         let mut first_err: Option<ToolsError> = None;
         let mut succeeded = 0usize;
         let mut batch_warnings = Vec::new();
-        for (name, client) in &self.clients {
-            match client.list_tools(cancel).await {
+        let cancelled = || ToolsError::Cancelled("MCP discovery cancelled".into());
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        use futures_util::{stream::FuturesOrdered, StreamExt};
+        let mut subscriptions: FuturesOrdered<_> = self
+            .clients
+            .iter()
+            .map(|(name, client)| {
+                let work = self.subscribe(client);
+                async move { (name, work.await) }
+            })
+            .collect();
+        while let Some((name, result)) = tokio::select!(
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            result = subscriptions.next() => result,
+        ) {
+            match result {
                 Ok(specs) => {
                     succeeded += 1;
                     all.extend(specs);
                 }
-                Err(err) => {
-                    if self.clients.len() == 1 {
+                Err(DiscoveryFailure {
+                    error: err,
+                    security,
+                }) => {
+                    if security || self.clients.len() == 1 {
                         return Err(err);
                     }
                     let msg =
@@ -815,6 +208,12 @@ impl McpToolsService {
     }
 
     pub fn close_all(&self) {
+        {
+            let mut state = self.discovery_state.write();
+            state.closed = true;
+            state.invalidate();
+        }
+        self.discovery_sem.close();
         for client in self.clients.values() {
             client.close();
         }
@@ -824,7 +223,7 @@ impl McpToolsService {
         &self,
         workspace_root: &std::path::Path,
     ) -> ToolsResult<()> {
-        for (name, client) in &self.clients {
+        for (name, client) in self.clients.iter() {
             if let Some(pin_path) = client.pin_store_path() {
                 validate_mcp_pin_store_path(pin_path, Some(workspace_root))
                     .map_err(|msg| ToolsError::Config(format!("mcp server `{name}` {msg}")))?;
@@ -840,77 +239,6 @@ impl McpToolsService {
         }
         let client = self.clients.get(server)?;
         Some((client, raw_tool))
-    }
-}
-
-#[corin::service_impl]
-impl ToolsContract for McpToolsService {
-    async fn release_session(
-        &self,
-        _ctx: CallContext,
-        _session_id: String,
-    ) -> std::result::Result<(), ErrorPayload> {
-        Ok(())
-    }
-
-    async fn list(
-        &self,
-        call_ctx: CallContext,
-    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
-        self.list_all(call_ctx.cancel())
-            .await
-            .map_err(|e| protocol_payload(e.to_string(), "not_executed", "unknown"))
-    }
-
-    async fn execute(
-        &self,
-        call_ctx: CallContext,
-        req: ToolExecutionRequest,
-    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
-        let Some((client, raw_tool)) = self.resolve_tool(&req.name) else {
-            return Ok(ToolExecutionOutput::err_text(format!(
-                "unknown MCP tool `{}`",
-                req.name
-            )));
-        };
-        let timeout_ms = match (call_ctx.deadline_ms(), req.timeout_ms) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        match client
-            .call_tool(raw_tool, req.arguments, timeout_ms, call_ctx.cancel())
-            .await
-        {
-            Ok(mut out) => {
-                let warnings = self.take_warnings();
-                if !warnings.is_empty() {
-                    out.metadata.get_or_insert_with(|| json!({}))["mcp_warnings"] = json!(warnings);
-                }
-                Ok(out)
-            }
-            Err((in_flight, err)) => {
-                let certainty = if in_flight { "unknown" } else { "not_executed" };
-                if call_ctx.cancel().is_cancelled() {
-                    Err(cancel_payload(err.to_string(), certainty))
-                } else {
-                    Err(protocol_payload(err.to_string(), certainty, "unknown"))
-                }
-            }
-        }
-    }
-
-    async fn execute_stream(
-        &self,
-        call_ctx: CallContext,
-        req: ToolExecutionRequest,
-        sink: StreamSink,
-    ) -> std::result::Result<(), ErrorPayload> {
-        let output = ToolsContract::execute(self, call_ctx, req).await?;
-        send_final_stream_frame(&sink, output, "unknown", "unknown")
-            .await
-            .map_err(|e| *e)
     }
 }
 
@@ -1046,5 +374,240 @@ impl Plugin for McpToolsPlugin {
             });
             Ok(())
         })
+    }
+}
+const MAX_CONCURRENT_MCP_DISCOVERY: usize = 4;
+const MCP_LIST_CACHE_TTL: Duration = Duration::from_secs(15);
+
+type DiscoveryResult = Result<Vec<ToolSpec>, DiscoveryFailure>;
+type Work = futures_util::future::BoxFuture<'static, DiscoveryResult>;
+type Flight = futures_util::future::Shared<Work>;
+struct Stop(CancelToken);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+enum ServerDiscoveryEntry {
+    Cached {
+        specs: Vec<ToolSpec>,
+        fetched_at: Instant,
+        session_gen: u64,
+    },
+    // ToolsError is Clone and preserves the original kind and message losslessly.
+    Cooldown {
+        consecutive_failures: u32,
+        last_error: ToolsError,
+        retry_after: Instant,
+    },
+}
+
+#[derive(Default)]
+struct DiscoveryRegistry {
+    closed: bool,
+    invalidation_epoch: u64,
+    entries: BTreeMap<String, ServerDiscoveryEntry>,
+    flights: BTreeMap<String, (Arc<()>, futures_util::future::WeakShared<Work>)>,
+}
+
+impl DiscoveryRegistry {
+    fn forget(&mut self, name: &str) {
+        self.entries.remove(name);
+        self.flights.remove(name);
+    }
+    fn invalidate(&mut self) {
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+        self.entries.clear();
+        self.flights.clear();
+    }
+}
+
+impl McpToolsService {
+    // Each subscriber polls the shared work. Cancelling one request cannot abort a
+    // discovery another subscriber still needs. Drop the IPC when all leave.
+    fn subscribe(&self, client: &Arc<McpClient>) -> Flight {
+        let name = client.name();
+        let generation = client.session_generation();
+        let mut state = self.discovery_state.write();
+        let ready = |result| futures_util::future::ready(result).boxed().shared();
+        if state.closed {
+            return ready(Err(ToolsError::Io("MCP service is closed".into()).into()));
+        }
+        let failures = match state.entries.get(name) {
+            Some(ServerDiscoveryEntry::Cached {
+                specs,
+                fetched_at,
+                session_gen,
+            }) if *session_gen == generation && fetched_at.elapsed() < MCP_LIST_CACHE_TTL => {
+                return ready(Ok(specs.clone()))
+            }
+            Some(ServerDiscoveryEntry::Cooldown {
+                retry_after,
+                last_error,
+                ..
+            }) if Instant::now() < *retry_after => return ready(Err(last_error.clone().into())),
+            Some(ServerDiscoveryEntry::Cooldown {
+                consecutive_failures,
+                ..
+            }) => *consecutive_failures,
+            _ => 0,
+        };
+        if let Some(work) = state.flights.get(name).and_then(|(_, f)| f.upgrade()) {
+            return work;
+        }
+        let id = Arc::new(());
+        let owner = id.clone();
+        let epoch = state.invalidation_epoch;
+        let service = self.clone();
+        let peer = client.clone();
+        let flight = async move {
+            let client = peer;
+            let cancel = Stop(CancelToken::new());
+            let result = service.discover(&client, &cancel.0).await;
+            let current = client.session_generation();
+            let name = client.name();
+            let mut registry = service.discovery_state.write();
+            if registry.closed
+                || epoch != registry.invalidation_epoch
+                || !registry
+                    .flights
+                    .get(name)
+                    .is_some_and(|(id, _)| Arc::ptr_eq(id, &owner))
+            {
+                return Err(ToolsError::Io("MCP discovery invalidated".into()).into());
+            }
+            registry.flights.remove(name);
+            registry.entries.remove(name);
+            match result {
+                Ok((specs, id))
+                    if current == id && id == client.generation.load(Ordering::Acquire) =>
+                {
+                    registry.entries.insert(
+                        name.into(),
+                        ServerDiscoveryEntry::Cached {
+                            specs: specs.clone(),
+                            fetched_at: Instant::now(),
+                            session_gen: id,
+                        },
+                    );
+                    Ok(specs)
+                }
+                Ok(_) => Err(ToolsError::Io("MCP session ended during discovery".into()).into()),
+                Err(failure) => {
+                    if !failure.security
+                        && service.clients.len() > 1
+                        && matches!(failure.error, ToolsError::Io(_) | ToolsError::Protocol(_))
+                    {
+                        let delay = (5u64 << failures.min(3)).min(30);
+                        registry.entries.insert(
+                            name.into(),
+                            ServerDiscoveryEntry::Cooldown {
+                                consecutive_failures: failures.saturating_add(1),
+                                last_error: failure.error.clone(),
+                                retry_after: Instant::now() + Duration::from_secs(delay),
+                            },
+                        );
+                    }
+                    Err(failure)
+                }
+            }
+        }
+        .boxed()
+        .shared();
+        if let Some(weak) = flight.downgrade() {
+            state.flights.insert(name.into(), (id, weak));
+        }
+        flight
+    }
+
+    async fn discover(
+        &self,
+        client: &McpClient,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<ToolSpec>, u64), DiscoveryFailure> {
+        let _permit = self
+            .discovery_sem
+            .acquire()
+            .await
+            .map_err(|_| ToolsError::Io("MCP discovery closed".into()))?;
+        let deadline = (self.clients.len() > 1).then(|| {
+            Instant::now() + Duration::from_millis(client.config.request_timeout_ms.min(8000))
+        });
+        client.list_tools_with_deadline(cancel, deadline).await
+    }
+}
+#[corin::service_impl]
+impl ToolsContract for McpToolsService {
+    async fn release_session(
+        &self,
+        _ctx: CallContext,
+        _session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        call_ctx: CallContext,
+    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
+        self.list_all(call_ctx.cancel())
+            .await
+            .map_err(|e| protocol_payload(e.to_string(), "not_executed", "unknown"))
+    }
+
+    async fn execute(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        let Some((client, raw_tool)) = self.resolve_tool(&req.name) else {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "unknown MCP tool `{}`",
+                req.name
+            )));
+        };
+        let timeout_ms = match (call_ctx.deadline_ms(), req.timeout_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match client
+            .call_tool(raw_tool, req.arguments, timeout_ms, call_ctx.cancel())
+            .await
+        {
+            Ok(mut out) => {
+                let warnings = self.take_warnings();
+                if !warnings.is_empty() {
+                    out.metadata.get_or_insert_with(|| json!({}))["mcp_warnings"] = json!(warnings);
+                }
+                Ok(out)
+            }
+            Err((in_flight, err)) => {
+                {
+                    let mut state = self.discovery_state.write();
+                    state.forget(client.name());
+                }
+                let certainty = if in_flight { "unknown" } else { "not_executed" };
+                if call_ctx.cancel().is_cancelled() {
+                    Err(cancel_payload(err.to_string(), certainty))
+                } else {
+                    Err(protocol_payload(err.to_string(), certainty, "unknown"))
+                }
+            }
+        }
+    }
+
+    async fn execute_stream(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+        sink: StreamSink,
+    ) -> std::result::Result<(), ErrorPayload> {
+        let output = ToolsContract::execute(self, call_ctx, req).await?;
+        send_final_stream_frame(&sink, output, "unknown", "unknown")
+            .await
+            .map_err(|e| *e)
     }
 }

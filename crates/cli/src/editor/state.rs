@@ -2,9 +2,11 @@ use super::history_edit::{
     compute_reverse_search_matches, EditorSnapshot, KillRing, LastEditKind, ReverseSearchState,
     UndoHistory,
 };
-use std::path::{Path, PathBuf};
+use super::text_util::{char_display_width, mask_sensitive_input, visit_sanitized};
+mod history;
+pub use history::{default_history_path, load_history_sync};
 
-pub(crate) const MAX_HISTORY_ENTRIES: usize = 500;
+pub(crate) use history::MAX_HISTORY_ENTRIES;
 const MAX_COMPLETIONS: usize = 6;
 const PASTE_FOLD_MIN_LINES: usize = 4;
 const PASTE_FOLD_MIN_CHARS: usize = 300;
@@ -28,6 +30,8 @@ pub struct CompletionItem {
 pub struct EditorState {
     buf: String,
     cursor_byte: usize,
+    preferred_visual_col: Option<usize>,
+    visual_width: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
     draft_before_history: String,
@@ -40,11 +44,90 @@ pub struct EditorState {
     reverse_search: Option<ReverseSearchState>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VisualCursorStop {
+    byte: usize,
+    row: usize,
+    col: usize,
+}
+
+fn build_visual_cursor_stops(
+    buf: &str,
+    paste_spans: &[(usize, usize)],
+    prompt_cols: usize,
+    term_w: usize,
+) -> Vec<VisualCursorStop> {
+    let w = term_w.max(1);
+    let (masked, _) = mask_sensitive_input(buf, buf.len());
+    // Masking is one scalar per scalar. Keep the original offsets, including
+    // zero-width boundaries within stripped terminal escape sequences.
+    let mut visible = vec![false; masked.len()];
+    let mut base = 0;
+    for line in masked.split('\n') {
+        visit_sanitized(line, |i, _| visible[base + i] = true);
+        base += line.len() + 1;
+    }
+    let (mut row, mut col) = (0, prompt_cols.min(w - 1));
+    let mut stops = vec![VisualCursorStop { byte: 0, row, col }];
+    let mut spans = paste_spans.iter().peekable();
+    for ((i, raw), (j, ch)) in buf.char_indices().zip(masked.char_indices()) {
+        if ch == '\n' {
+            row += 1;
+            col = 4.min(w - 1)
+        } else if visible[j] {
+            // Rendering expands tabs to four separate spaces before wrapping.
+            let (count, cw) = if ch == '\t' {
+                (4, 1)
+            } else {
+                (1, char_display_width(ch))
+            };
+            for _ in 0..count {
+                if col + cw > w {
+                    row += 1;
+                    col = cw.min(w)
+                } else {
+                    col += cw
+                }
+            }
+        }
+        let byte = i + raw.len_utf8();
+        while spans.peek().is_some_and(|(_, end)| *end <= byte) {
+            spans.next();
+        }
+        if !spans.peek().is_some_and(|(start, _)| *start < byte) {
+            stops.push(VisualCursorStop {
+                byte,
+                row,
+                col: col.min(w - 1),
+            });
+        }
+    }
+    stops
+}
+
+fn logical_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| if c == '\t' { 4 } else { char_display_width(c) })
+        .sum()
+}
+fn logical_offset(s: &str, target: usize) -> usize {
+    let mut col = 0;
+    for (i, c) in s.char_indices() {
+        col += if c == '\t' { 4 } else { char_display_width(c) };
+        if col > target {
+            return i;
+        }
+    }
+    s.len()
+}
+
 impl EditorState {
     pub fn new(history: Vec<String>) -> Self {
         Self {
             buf: String::new(),
             cursor_byte: 0,
+            preferred_visual_col: None,
+            visual_width: 0,
             history,
             history_idx: None,
             draft_before_history: String::new(),
@@ -68,6 +151,7 @@ impl EditorState {
     }
 
     fn restore(&mut self, snap: EditorSnapshot) {
+        self.clear_preferred_visual_col();
         self.buf = snap.buf;
         self.cursor_byte = snap.cursor_byte.min(self.buf.len());
         self.pastes = snap.pastes;
@@ -79,6 +163,7 @@ impl EditorState {
     }
 
     fn record_undo(&mut self, kind: LastEditKind) {
+        self.clear_preferred_visual_col();
         let snap = self.snapshot();
         self.undo.record_before_edit(kind, snap);
     }
@@ -132,6 +217,7 @@ impl EditorState {
     }
 
     pub fn clear(&mut self) {
+        self.clear_preferred_visual_col();
         self.buf.clear();
         self.cursor_byte = 0;
         self.history_idx = None;
@@ -146,6 +232,7 @@ impl EditorState {
 
     /// Clear the prompt buffer while pushing a restorable snapshot onto the undo stack.
     pub fn clear_with_undo(&mut self) {
+        self.clear_preferred_visual_col();
         if !self.buf.is_empty() {
             self.record_undo(LastEditKind::Other);
         }
@@ -153,6 +240,7 @@ impl EditorState {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         self.reverse_search = None;
         let current = self.snapshot();
         let Some(prev) = self.undo.undo(current) else {
@@ -163,6 +251,7 @@ impl EditorState {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         self.reverse_search = None;
         let current = self.snapshot();
         let Some(next) = self.undo.redo(current) else {
@@ -173,6 +262,7 @@ impl EditorState {
     }
 
     pub fn yank(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         let Some(entry) = self.kill_ring.latest().map(str::to_string) else {
             return false;
         };
@@ -186,6 +276,7 @@ impl EditorState {
     }
 
     pub fn yank_pop(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         if self.kill_ring.len() < 2 {
             return false;
         }
@@ -216,6 +307,7 @@ impl EditorState {
     }
 
     pub fn start_or_next_reverse_search(&mut self) {
+        self.clear_preferred_visual_col();
         self.completions.clear();
         self.completion_idx = 0;
         if let Some(rs) = self.reverse_search.as_mut() {
@@ -242,6 +334,7 @@ impl EditorState {
     }
 
     pub fn reverse_search_push_char(&mut self, ch: char) {
+        self.clear_preferred_visual_col();
         let Some(rs) = self.reverse_search.as_mut() else {
             return;
         };
@@ -255,6 +348,7 @@ impl EditorState {
     }
 
     pub fn reverse_search_backspace(&mut self) {
+        self.clear_preferred_visual_col();
         let Some(rs) = self.reverse_search.as_mut() else {
             return;
         };
@@ -268,6 +362,7 @@ impl EditorState {
     }
 
     pub fn accept_reverse_search(&mut self) {
+        self.clear_preferred_visual_col();
         if let Some(rs) = self.reverse_search.take() {
             let snap = rs.pre_draft;
             self.undo.record_before_edit(LastEditKind::Other, snap);
@@ -280,6 +375,7 @@ impl EditorState {
     }
 
     pub fn cancel_reverse_search(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         let Some(rs) = self.reverse_search.take() else {
             return false;
         };
@@ -309,6 +405,7 @@ impl EditorState {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        self.clear_preferred_visual_col();
         self.record_undo(LastEditKind::Other);
         self.kill_ring.last_yank = None;
         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
@@ -430,6 +527,7 @@ impl EditorState {
     }
 
     pub fn backspace(&mut self) {
+        self.clear_preferred_visual_col();
         if self.cursor_byte == 0 {
             return;
         }
@@ -451,6 +549,7 @@ impl EditorState {
     }
 
     pub fn delete_forward(&mut self) {
+        self.clear_preferred_visual_col();
         if self.cursor_byte >= self.buf.len() {
             return;
         }
@@ -471,6 +570,7 @@ impl EditorState {
     }
 
     pub fn delete_word_backward(&mut self) {
+        self.clear_preferred_visual_col();
         if self.cursor_byte == 0 {
             return;
         }
@@ -495,6 +595,7 @@ impl EditorState {
     }
 
     pub fn clear_to_line_start(&mut self) {
+        self.clear_preferred_visual_col();
         if self.cursor_byte == 0 {
             return;
         }
@@ -515,6 +616,7 @@ impl EditorState {
     }
 
     pub fn kill_to_line_end(&mut self) {
+        self.clear_preferred_visual_col();
         let line_end = self.buf[self.cursor_byte..]
             .find('\n')
             .map(|i| self.cursor_byte + i)
@@ -531,6 +633,7 @@ impl EditorState {
     }
 
     pub fn move_left(&mut self) {
+        self.clear_preferred_visual_col();
         self.break_edit_group();
         if self.cursor_byte == 0 {
             return;
@@ -545,6 +648,7 @@ impl EditorState {
     }
 
     pub fn move_right(&mut self) {
+        self.clear_preferred_visual_col();
         self.break_edit_group();
         if self.cursor_byte >= self.buf.len() {
             return;
@@ -559,6 +663,7 @@ impl EditorState {
     }
 
     pub fn move_line_start(&mut self) {
+        self.clear_preferred_visual_col();
         self.break_edit_group();
         self.cursor_byte = self.buf[..self.cursor_byte]
             .rfind('\n')
@@ -567,6 +672,7 @@ impl EditorState {
     }
 
     pub fn move_line_end(&mut self) {
+        self.clear_preferred_visual_col();
         self.break_edit_group();
         self.cursor_byte = self.buf[self.cursor_byte..]
             .find('\n')
@@ -574,29 +680,84 @@ impl EditorState {
             .unwrap_or(self.buf.len());
     }
 
-    /// Move cursor to the previous logical line if one exists, preserving char column.
+    pub fn clear_preferred_visual_col(&mut self) {
+        self.preferred_visual_col = None;
+    }
+    pub fn move_visual_up(&mut self, prompt_cols: usize, term_w: usize) -> bool {
+        self.move_visual(prompt_cols, term_w, false)
+    }
+    pub fn move_visual_down(&mut self, prompt_cols: usize, term_w: usize) -> bool {
+        self.move_visual(prompt_cols, term_w, true)
+    }
+    fn move_visual(&mut self, prompt_cols: usize, term_w: usize, down: bool) -> bool {
+        if self.visual_width != term_w {
+            self.clear_preferred_visual_col();
+            self.visual_width = term_w;
+        }
+        let mut spans = Vec::new();
+        if !self.pastes.is_empty() {
+            let ids: std::collections::HashSet<_> = self.pastes.iter().map(|(id, _)| *id).collect();
+            let mut offset = 0;
+            while let Some(i) = self.buf[offset..].find("[paste #") {
+                let start = offset + i;
+                let tail = &self.buf[start + 8..];
+                let Some(close) = tail.find(']') else { break };
+                if tail[..close]
+                    .split(' ')
+                    .next()
+                    .and_then(|id| id.parse::<usize>().ok())
+                    .is_some_and(|id| ids.contains(&id))
+                {
+                    spans.push((start, start + 8 + close + 1));
+                }
+                offset = start + 8 + close + 1;
+            }
+        }
+        let stops = build_visual_cursor_stops(&self.buf, &spans, prompt_cols, term_w);
+        let Ok(idx) = stops.binary_search_by_key(&self.cursor_byte, |s| s.byte) else {
+            return false;
+        };
+        let current = stops[idx];
+        let target = *self.preferred_visual_col.get_or_insert(current.col);
+        let next = if down {
+            stops[idx + 1..].iter().find(|s| s.row > current.row)
+        } else {
+            stops[..idx].iter().rev().find(|s| s.row < current.row)
+        };
+        let Some(next) = next else { return false };
+        let Some(stop) = stops
+            .iter()
+            .filter(|s| s.row == next.row)
+            .min_by_key(|s| (s.col.abs_diff(target), std::cmp::Reverse(s.byte)))
+        else {
+            return false;
+        };
+        self.break_edit_group();
+        self.cursor_byte = stop.byte;
+        true
+    }
+
+    /// Move cursor to the previous logical line if one exists, preserving display column.
     pub fn move_line_up(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         let Some(cur_line_nl) = self.buf[..self.cursor_byte].rfind('\n') else {
             return false;
         };
-        let col_chars = self.buf[cur_line_nl + 1..self.cursor_byte].chars().count();
+        let col_chars = logical_width(&self.buf[cur_line_nl + 1..self.cursor_byte]);
         let prev_line_start = self.buf[..cur_line_nl]
             .rfind('\n')
             .map(|i| i + 1)
             .unwrap_or(0);
         let prev_line = &self.buf[prev_line_start..cur_line_nl];
-        let byte_off = prev_line
-            .char_indices()
-            .nth(col_chars)
-            .map(|(i, _)| i)
-            .unwrap_or(prev_line.len());
+        let byte_off = logical_offset(prev_line, col_chars);
         self.cursor_byte = prev_line_start + byte_off;
         self.snap_cursor_out_of_paste(false);
         true
     }
 
-    /// Move cursor to the next logical line if one exists, preserving char column.
+    /// Move cursor to the next logical line if one exists, preserving display column.
     pub fn move_line_down(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         let Some(rel_nl) = self.buf[self.cursor_byte..].find('\n') else {
             return false;
         };
@@ -604,30 +765,28 @@ impl EditorState {
             .rfind('\n')
             .map(|i| i + 1)
             .unwrap_or(0);
-        let col_chars = self.buf[cur_line_start..self.cursor_byte].chars().count();
+        let col_chars = logical_width(&self.buf[cur_line_start..self.cursor_byte]);
         let next_line_start = self.cursor_byte + rel_nl + 1;
         let next_line_end = self.buf[next_line_start..]
             .find('\n')
             .map(|i| next_line_start + i)
             .unwrap_or(self.buf.len());
         let next_line = &self.buf[next_line_start..next_line_end];
-        let byte_off = next_line
-            .char_indices()
-            .nth(col_chars)
-            .map(|(i, _)| i)
-            .unwrap_or(next_line.len());
+        let byte_off = logical_offset(next_line, col_chars);
         self.cursor_byte = next_line_start + byte_off;
         self.snap_cursor_out_of_paste(false);
         true
     }
 
     pub fn move_word_left(&mut self) {
+        self.clear_preferred_visual_col();
         self.break_edit_group();
         self.cursor_byte = self.prev_word_boundary(self.cursor_byte);
         self.snap_cursor_out_of_paste(false);
     }
 
     pub fn move_word_right(&mut self) {
+        self.clear_preferred_visual_col();
         self.break_edit_group();
         self.cursor_byte = self.next_word_boundary(self.cursor_byte);
         self.snap_cursor_out_of_paste(true);
@@ -680,6 +839,7 @@ impl EditorState {
     }
 
     pub fn history_prev(&mut self) {
+        self.clear_preferred_visual_col();
         if self.history.is_empty() {
             return;
         }
@@ -702,6 +862,7 @@ impl EditorState {
     }
 
     pub fn history_next(&mut self) {
+        self.clear_preferred_visual_col();
         let Some(idx) = self.history_idx else {
             return;
         };
@@ -718,12 +879,14 @@ impl EditorState {
     }
 
     pub fn next_completion(&mut self) {
+        self.clear_preferred_visual_col();
         if !self.completions.is_empty() {
             self.completion_idx = (self.completion_idx + 1) % self.completions.len();
         }
     }
 
     pub fn prev_completion(&mut self) {
+        self.clear_preferred_visual_col();
         if !self.completions.is_empty() {
             self.completion_idx = if self.completion_idx == 0 {
                 self.completions.len() - 1
@@ -744,6 +907,7 @@ impl EditorState {
 
         if self.buf.starts_with('/') && !self.buf.contains('\n') {
             let query = &self.buf[1..];
+            let query_lower = query.to_ascii_lowercase();
             let mut scored: Vec<(usize, CompletionItem)> = slash_cmds
                 .iter()
                 .filter_map(|&(cmd, desc)| {
@@ -751,7 +915,7 @@ impl EditorState {
                     if query.contains(' ') && !body.starts_with(query) {
                         return None;
                     }
-                    fuzzy_score(query, body).map(|score| {
+                    fuzzy_score_lower(&query_lower, body).map(|score| {
                         (
                             score,
                             CompletionItem {
@@ -776,32 +940,55 @@ impl EditorState {
             return;
         }
 
-        if let Some((start, query)) = active_at_token(&self.buf, self.cursor_byte) {
-            let _ = start;
-            let mut scored: Vec<(usize, CompletionItem)> = workspace_files
-                .iter()
-                .filter_map(|path| {
-                    fuzzy_score(query, path).map(|score| {
-                        (
-                            score,
-                            CompletionItem {
-                                insert: format!("@{path} "),
-                                label: path.clone(),
-                            },
-                        )
-                    })
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
-            self.completions = scored
-                .into_iter()
-                .take(MAX_COMPLETIONS)
-                .map(|(_, item)| item)
-                .collect();
+        if let Some((_, query)) = active_at_token(&self.buf, self.cursor_byte) {
+            let query_lower = query.to_ascii_lowercase();
+            let mut best = [(0usize, ""); MAX_COMPLETIONS];
+            let mut len = 0;
+            for path in workspace_files {
+                let Some(score) = fuzzy_score_lower(&query_lower, path) else {
+                    continue;
+                };
+                let pos = best[..len].partition_point(|&(other, label)| {
+                    other > score || (other == score && label <= path.as_str())
+                });
+                if pos < MAX_COMPLETIONS {
+                    len = (len + 1).min(MAX_COMPLETIONS);
+                    best.copy_within(pos..len - 1, pos + 1);
+                    best[pos] = (score, path.as_str());
+                }
+            }
+            self.completions
+                .extend(best[..len].iter().map(|&(_, path)| CompletionItem {
+                    insert: format!("@{path} "),
+                    label: path.to_string(),
+                }));
         }
     }
 
+    pub(crate) fn refresh_completions_preserving_selection(
+        &mut self,
+        slash_cmds: &[(&str, &str)],
+        files: &[String],
+    ) -> bool {
+        if self.in_reverse_search() || active_at_token(&self.buf, self.cursor_byte).is_none() {
+            return false;
+        }
+        let old = std::mem::take(&mut self.completions);
+        let idx = self.completion_idx;
+        self.update_completions(slash_cmds, files);
+        if let Some(current) = old.get(idx) {
+            if let Some(pos) = self
+                .completions
+                .iter()
+                .position(|item| item.insert == current.insert)
+            {
+                self.completion_idx = pos;
+            }
+        }
+        old != self.completions || idx != self.completion_idx
+    }
     pub fn accept_completion(&mut self) -> bool {
+        self.clear_preferred_visual_col();
         let Some(item) = self.completions.get(self.completion_idx).cloned() else {
             return false;
         };
@@ -812,8 +999,12 @@ impl EditorState {
             return true;
         }
         if let Some((start, _)) = active_at_token(&self.buf, self.cursor_byte) {
-            self.buf
-                .replace_range(start..self.cursor_byte, &item.insert);
+            let tail = &self.buf[self.cursor_byte..];
+            let end = self.cursor_byte
+                + tail
+                    .find(|c| at_boundary(c) || c == '@')
+                    .unwrap_or(tail.len());
+            self.buf.replace_range(start..end, &item.insert);
             self.cursor_byte = start + item.insert.len();
             self.close_completions();
             return true;
@@ -822,35 +1013,53 @@ impl EditorState {
     }
 }
 
+fn at_boundary(c: char) -> bool {
+    c.is_whitespace() || "()[]{}<>\"',;:，。！？；：（）【】《》“”‘’、".contains(c)
+}
 pub(crate) fn active_at_token(buf: &str, cursor_byte: usize) -> Option<(usize, &str)> {
-    let before = &buf[..cursor_byte];
-    let token_start = before
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| c.is_whitespace())
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    let token = &before[token_start..];
-    token.strip_prefix('@').map(|q| (token_start, q))
+    let before = buf.get(..cursor_byte)?;
+    for (i, ch) in before.char_indices().rev() {
+        if at_boundary(ch) {
+            return None;
+        }
+        if ch == '@' {
+            if before[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "_.+-@".contains(c))
+            {
+                return None;
+            }
+            return Some((i, &before[i + 1..]));
+        }
+    }
+    None
 }
 
-fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
-    if query.is_empty() {
+fn fuzzy_score_lower(query_lower: &str, candidate: &str) -> Option<usize> {
+    if query_lower.is_empty() {
         return Some(100);
     }
-    let q = query.to_ascii_lowercase();
-    let c = candidate.to_ascii_lowercase();
-    if c.starts_with(&q) {
-        return Some(10_000usize.saturating_sub(c.len()));
+    // ASCII folding preserves byte offsets, including around UTF-8 scalars.
+    let query = query_lower.as_bytes();
+    let bytes = candidate.as_bytes();
+    if bytes.len() < query.len() {
+        return None;
     }
-    if let Some(pos) = c.find(&q) {
-        return Some(5_000usize.saturating_sub(pos * 10 + c.len()));
+    if bytes[..query.len()].eq_ignore_ascii_case(query) {
+        return Some(10_000usize.saturating_sub(bytes.len()));
     }
-    let mut q_chars = q.chars().peekable();
-    for (idx, ch) in c.char_indices() {
-        if q_chars.peek() == Some(&ch) {
-            q_chars.next();
-            if q_chars.peek().is_none() {
+    if let Some(pos) = bytes
+        .windows(query.len())
+        .position(|w| w.eq_ignore_ascii_case(query))
+    {
+        return Some(5_000usize.saturating_sub(pos * 10 + bytes.len()));
+    }
+    let mut chars = query_lower.chars().peekable();
+    for (idx, ch) in candidate.char_indices() {
+        if chars.peek() == Some(&ch.to_ascii_lowercase()) {
+            chars.next();
+            if chars.peek().is_none() {
                 return Some(1_000usize.saturating_sub(idx));
             }
         }
@@ -858,80 +1067,5 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
     None
 }
 
-pub fn default_history_path() -> Option<PathBuf> {
-    elfin_fs::user_home_dir()
-        .filter(|p| p.is_absolute())
-        .map(|home| home.join(".elfin").join("history"))
-}
-
-pub fn load_history_sync(path: &Path) -> Vec<String> {
-    use std::collections::VecDeque;
-    use std::io::{BufRead, BufReader, Read};
-
-    const LINE_BUF_SHRINK_CAP: usize = 64 * 1024;
-    const MAX_HISTORY_LINE_BYTES: usize = 256 * 1024;
-
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut items: VecDeque<String> = VecDeque::with_capacity(MAX_HISTORY_ENTRIES.min(64));
-    let mut raw_line = Vec::with_capacity(1024);
-
-    loop {
-        raw_line.clear();
-        if raw_line.capacity() > LINE_BUF_SHRINK_CAP {
-            raw_line.shrink_to(LINE_BUF_SHRINK_CAP);
-        }
-        let Ok(n) = reader
-            .by_ref()
-            .take((MAX_HISTORY_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut raw_line)
-        else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        if raw_line.len() > MAX_HISTORY_LINE_BYTES && !raw_line.ends_with(b"\n") {
-            // Drain the rest of the oversized line in bounded chunks without growing `raw_line`.
-            loop {
-                match reader.fill_buf() {
-                    Ok([]) | Err(_) => break,
-                    Ok(buf) => {
-                        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                            reader.consume(nl + 1);
-                            break;
-                        }
-                        let len = buf.len();
-                        reader.consume(len);
-                    }
-                }
-            }
-            continue;
-        }
-        if raw_line.len() > MAX_HISTORY_LINE_BYTES {
-            continue;
-        }
-        let Ok(line) = std::str::from_utf8(&raw_line) else {
-            continue;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let entry = if trimmed.starts_with('"') {
-            match serde_json::from_str::<String>(trimmed) {
-                Ok(parsed) => parsed,
-                Err(_) => continue,
-            }
-        } else {
-            trimmed.to_string()
-        };
-        if items.len() == MAX_HISTORY_ENTRIES {
-            items.pop_front();
-        }
-        items.push_back(entry);
-    }
-    items.into_iter().collect()
-}
+#[cfg(test)]
+mod tests;

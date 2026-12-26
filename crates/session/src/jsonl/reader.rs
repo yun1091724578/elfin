@@ -281,7 +281,7 @@ pub(crate) fn read_journal_locked(
             path,
             expected_session_id,
             max_file_bytes,
-            max_readable_bytes,
+            false,
             salvage_tail,
             Some(&plan),
             cancel,
@@ -295,7 +295,7 @@ pub(crate) fn read_journal_locked(
         path,
         expected_session_id,
         max_file_bytes,
-        max_readable_bytes,
+        false,
         salvage_tail,
         None,
         cancel,
@@ -305,17 +305,33 @@ pub(crate) fn read_journal_locked(
     }
 }
 
+pub(super) fn check_newline(
+    path: &Path,
+    id: &str,
+    max: usize,
+    c: &CancelToken,
+) -> SessionStoreResult<SessionRecord> {
+    match read_journal_stream(path, id, max, true, false, None, c)? {
+        StreamParseOutcome::Parsed(p) => Ok(p.record),
+        StreamParseOutcome::InvalidSkipBoundary => {
+            Err(SessionStoreError::Corrupt("invalid final append".into()))
+        }
+    }
+}
+
 fn read_journal_stream(
     path: &Path,
     expected_session_id: &str,
     max_file_bytes: usize,
-    max_readable_bytes: usize,
+    virtual_newline: bool,
     salvage_tail: bool,
     skip_plan: Option<&ActiveSkipPlan>,
     cancel: &CancelToken,
 ) -> SessionStoreResult<StreamParseOutcome> {
     let file = std::fs::File::open(path).map_err(|e| map_io_err("open session file", path, e))?;
-    let mut reader = BufReader::with_capacity(STREAM_LINE_BUF_SHRINK_CAP, file);
+    let max_readable_bytes = max_file_bytes.saturating_add(UPGRADE_HEADER_HEADROOM_BYTES);
+    let suffix: &[u8] = if virtual_newline { b"\n" } else { b"" };
+    let mut reader = BufReader::with_capacity(STREAM_LINE_BUF_SHRINK_CAP, file.chain(suffix));
     let mut line_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
 
     let skip_until = skip_plan.map_or(0, |p| p.skip_until);

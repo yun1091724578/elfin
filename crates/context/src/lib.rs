@@ -18,10 +18,13 @@ mod file_ops;
 mod hard_compact;
 pub mod plugin;
 pub mod policy;
+mod projection;
 mod prune;
 pub mod service;
 mod skill_ops;
 pub mod summarizer;
+#[cfg(test)]
+mod summary_tests;
 #[cfg(test)]
 mod tests;
 

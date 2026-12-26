@@ -5,8 +5,8 @@ use super::slash_flow::{
 use crate::commands::{parse_slash_command, SLASH_COMMAND_CATALOG};
 use crate::config::ResolvedUiMode;
 use crate::editor::{
-    append_history_sync, default_history_path, load_history_sync, scan_workspace_files_cancellable,
-    should_record_history, PromptOutcome,
+    append_history_sync, default_history_path, load_history_sync,
+    scan_workspace_files_with_deny_cancellable, should_record_history, PromptOutcome,
 };
 use crate::render::{HeaderState, Renderer};
 use corin::core::{run_blocking_io, CancelToken};
@@ -65,6 +65,9 @@ impl CliService {
             Ok(state) => state,
             Err(exit_code) => return exit_code,
         };
+        self.io
+            .set_workspace_file_index(Some(state.workspace_file_index.clone()));
+        self.refresh_workspace_files(&mut state).await;
         if resume {
             self.handle_initial_resume(&mut state).await;
         }
@@ -75,7 +78,10 @@ impl CliService {
                 PromptLoopStep::Line(line) => line,
                 PromptLoopStep::Continue => continue,
                 PromptLoopStep::Eof => break,
-                PromptLoopStep::Abort(code) => return code,
+                PromptLoopStep::Abort(code) => {
+                    last_exit_code = code;
+                    break;
+                }
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -91,7 +97,53 @@ impl CliService {
             }
             last_exit_code = self.submit_user_prompt(trimmed, &mut state).await;
         }
+        if let Some(token) = state.workspace_scan_cancel.take() {
+            token.cancel();
+        }
+        self.io.set_workspace_file_index(None);
         last_exit_code
+    }
+
+    async fn refresh_workspace_files(&self, state: &mut InteractiveState) {
+        let Some(ws) = self.config.workspace_label.clone() else {
+            return;
+        };
+        if let Some(token) = state.workspace_scan_cancel.take() {
+            token.cancel();
+        }
+        let scan = CancelToken::new();
+        state.workspace_scan_cancel = Some(scan.clone());
+        let index = state.workspace_file_index.clone();
+        let epoch = index.begin_scan();
+        let parent = state.interactive_cancel.clone();
+        let deny = self
+            .access_controller
+            .as_ref()
+            .map(|ctrl| ctrl.workspace_deny_paths())
+            .unwrap_or_default();
+        let task = move |scope: CancelToken| async move {
+            let token = CancelToken::link_all([&scope, &parent, &scan]);
+            let result = run_blocking_io(token.clone(), move |cancel| {
+                scan_workspace_files_with_deny_cancellable(
+                    std::path::Path::new(&ws),
+                    8000,
+                    &deny,
+                    cancel,
+                )
+            })
+            .await;
+            if let Ok(files) = result {
+                if !token.is_cancelled() {
+                    index.publish_if_current(epoch, files);
+                }
+            }
+        };
+        if let Some(ctx) = &self.plugin_ctx {
+            let _ = ctx.spawn_scoped(task);
+        } else {
+            // Standalone callers have no Fiber to own a detached scan.
+            task(self.lifecycle_cancel.clone()).await;
+        }
     }
 
     async fn init_interactive_state(
@@ -199,64 +251,32 @@ impl CliService {
         let settings_fut = self.load_initial_settings(&current_model);
         let (history, active_settings) = tokio::join!(history_fut, settings_fut);
 
-        // Scan workspace files for `@file` completion off the startup critical path via Corin
-        // `spawn_scoped` so banner & first prompt appear immediately even in large repositories.
-        let mut workspace_files = Vec::new();
-        let workspace_files_rx = if let Some(ws) = self.config.workspace_label.clone() {
-            let ws_path = std::path::PathBuf::from(ws);
-            if let Some(ctx) = self.plugin_ctx.as_ref() {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let parent_cancel = interactive_cancel.clone();
-                if ctx
-                    .spawn_scoped(move |scoped_cancel| async move {
-                        let scan_cancel = CancelToken::link_all([&scoped_cancel, &parent_cancel]);
-                        if let Ok(files) = run_blocking_io(scan_cancel, move |token| {
-                            scan_workspace_files_cancellable(&ws_path, 4000, token)
-                        })
-                        .await
-                        {
-                            let _ = tx.send(files);
-                        }
-                    })
-                    .is_ok()
-                {
-                    Some(rx)
-                } else {
-                    None
-                }
-            } else {
-                workspace_files = run_blocking_io(interactive_cancel.clone(), move |token| {
-                    scan_workspace_files_cancellable(&ws_path, 4000, token)
-                })
-                .await
-                .unwrap_or_default();
-                None
-            }
-        } else {
-            None
-        };
-
         let runtime_api_key = self.runtime_api_key.clone();
+        let mut view = ConversationView::default();
         renderer.render_banner(&header);
-        if self.config.continue_latest && session_id != self.config.session_id {
+        if self.config.continue_latest && !picked_existing {
             renderer.render_info(crate::ui_text::tr(
                 &format!("continued latest session -> `{session_id}`"),
                 "已继续上次会话。",
             ));
-            self.render_session_recap(&session_id, &renderer).await;
+            view.reply = self
+                .render_session_recap(&session_id, &renderer)
+                .await
+                .unwrap_or_default();
         } else if picked_existing {
             renderer.render_info(crate::ui_text::tr(
                 &format!("resumed session -> `{session_id}`"),
                 "已恢复会话。",
             ));
-            self.render_session_recap(&session_id, &renderer).await;
+            view.reply = self
+                .render_session_recap(&session_id, &renderer)
+                .await
+                .unwrap_or_default();
         }
-        if self.provider_client.is_some()
-            && !self.settings_have_key(&Self::effective_settings(
-                &active_settings,
-                runtime_api_key.as_deref(),
-            ))
-        {
+        let effective = Self::effective_settings(&active_settings, runtime_api_key.as_deref());
+        if let Some(warning) = Self::credential_warning(&effective) {
+            renderer.render_info(&warning);
+        } else if self.provider_client.is_some() && !self.settings_have_key(&effective) {
             if renderer.mode() == ResolvedUiMode::Tui {
                 renderer.render_info(crate::ui_text::tr(
                     "No API key. Run /settings setup to connect.",
@@ -284,11 +304,13 @@ impl CliService {
             header,
             history_path,
             history,
-            workspace_files,
-            workspace_files_rx,
+            workspace_file_index: Default::default(),
+            workspace_scan_cancel: None,
+            connection_detached: self.config.connection_overridden_by_cli
+                && active_settings.active_profile.is_none(),
             active_settings,
             runtime_api_key,
-            view: ConversationView::default(),
+            view,
             interactive_cancel,
             sigint_rx,
         })
@@ -296,7 +318,7 @@ impl CliService {
 
     async fn handle_initial_resume(&self, state: &mut InteractiveState) {
         match self.inspect_session_resume_state(&state.session_id).await {
-            Ok(SessionResumeState::NeedsResume { .. }) => {
+            Ok((SessionResumeState::NeedsResume { .. }, _)) => {
                 state
                     .renderer
                     .render_info(&format!("resuming session `{}`", state.session_id));
@@ -306,23 +328,9 @@ impl CliService {
                     state.active_settings.reasoning,
                     &mut req.provider_options,
                 );
-                let _ = run_cancellable_by_sigint(
-                    &state.interactive_cancel,
-                    &mut state.sigint_rx,
-                    |turn_cancel| {
-                        self.run_interactive_turn(
-                            &state.renderer,
-                            &state.current_model,
-                            req,
-                            &mut state.header,
-                            &mut state.view.reply,
-                            Some(turn_cancel),
-                        )
-                    },
-                )
-                .await;
+                self.run_interactive_turn(state, req).await;
             }
-            Ok(SessionResumeState::Settled { message_count }) => {
+            Ok((SessionResumeState::Settled { message_count }, messages)) => {
                 state.renderer.render_info(crate::ui_text::tr(
                     &format!(
                         "resumed session `{}` ({message_count} messages; ready for next turn)",
@@ -330,12 +338,11 @@ impl CliService {
                     ),
                     &format!("已恢复会话，共 {message_count} 条消息。"),
                 ));
-                if !self.config.resume_picker {
-                    self.render_session_recap(&state.session_id, &state.renderer)
-                        .await;
-                }
+                state.view.reply =
+                    Self::recap_messages(&state.renderer, &messages, !self.config.resume_picker)
+                        .unwrap_or_default();
             }
-            Ok(SessionResumeState::Empty) => {
+            Ok((SessionResumeState::Empty, _)) => {
                 state.renderer.render_info(&format!(
                     "session `{}` is empty; ready for input",
                     state.session_id
@@ -349,18 +356,11 @@ impl CliService {
         if state.interactive_cancel.is_cancelled() {
             return PromptLoopStep::Abort(130);
         }
-        if let Some(rx) = state.workspace_files_rx.as_mut() {
-            match rx.try_recv() {
-                Ok(files) => {
-                    state.workspace_files = files;
-                    state.workspace_files_rx = None;
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    state.workspace_files_rx = None;
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            }
+        // Coalesce all mutations from one turn, including non-zero shell exits.
+        if state.renderer.take_workspace_mutated() {
+            self.refresh_workspace_files(state).await;
         }
+        let (_, workspace_files) = state.workspace_file_index.snapshot();
         if let Some(ctrl) = self.access_controller.as_ref() {
             match ctrl.checked_snapshot().await {
                 Ok(snap) => {
@@ -412,7 +412,7 @@ impl CliService {
                     &mode_hint,
                     &state.history,
                     SLASH_COMMAND_CATALOG,
-                    &state.workspace_files,
+                    &workspace_files,
                     prompt_cancel,
                 )
             },
@@ -485,6 +485,9 @@ impl CliService {
     }
 
     async fn submit_user_prompt(&self, trimmed: &str, state: &mut InteractiveState) -> u8 {
+        if Self::blocked_by_credential(state) {
+            return 1;
+        }
         if state.renderer.mode() == ResolvedUiMode::Tui && self.provider_client.is_some() {
             let settings = &state.active_settings;
             let preset = settings
@@ -539,21 +542,6 @@ impl CliService {
             state.active_settings.reasoning,
             &mut req.provider_options,
         );
-        let (code, _) = run_cancellable_by_sigint(
-            &state.interactive_cancel,
-            &mut state.sigint_rx,
-            |turn_cancel| {
-                self.run_interactive_turn(
-                    &state.renderer,
-                    &state.current_model,
-                    req,
-                    &mut state.header,
-                    &mut state.view.reply,
-                    Some(turn_cancel),
-                )
-            },
-        )
-        .await;
-        code
+        self.run_interactive_turn(state, req).await
     }
 }

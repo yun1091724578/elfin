@@ -147,6 +147,7 @@ pub fn cli_config_schema() -> String {
             "provider": { "type": ["string", "null"] },
             "api": { "type": ["string", "null"] },
             "base_url": { "type": ["string", "null"] },
+            "connection_overridden_by_cli": { "type": "boolean" },
             "api_key_env": { "type": ["string", "null"] },
             "ca_cert_path": { "type": ["string", "null"] },
             "continue_latest": { "type": "boolean" },

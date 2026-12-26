@@ -11,6 +11,9 @@ description = "Deterministic offline agent evaluation & benchmark harness for el
 name = "elfin-eval"
 path = "src/main.rs"
 
+[features]
+driver-experiment = ["elfin-host/driver-experiment"]
+
 [dependencies]
 elfin-ir.workspace = true
 elfin-contracts.workspace = true

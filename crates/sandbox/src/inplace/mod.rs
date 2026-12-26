@@ -15,6 +15,8 @@ pub(crate) mod windows_acl;
 #[cfg(windows)]
 mod windows_acl_plan;
 #[cfg(windows)]
+mod windows_launch;
+#[cfg(windows)]
 mod windows_runtime;
 
 pub use config::{
@@ -63,6 +65,25 @@ pub struct InPlaceWorkspaceSandbox {
 }
 
 impl InPlaceWorkspaceSandbox {
+    /// Opt in before sharing the launcher. The outer job only observes membership.
+    /// Corin retains ownership of the inner kill-on-close job and its limits.
+    #[cfg(windows)]
+    pub fn track_process_tree(&mut self) -> std::io::Result<()> {
+        let PlatformBackend::Windows(b) = &mut self.backend;
+        if b.accounting.is_none() {
+            b.accounting = Some(windows::Accounting::new()?);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub fn tree_counts(&self) -> std::io::Result<(u32, u32)> {
+        let PlatformBackend::Windows(b) = &self.backend;
+        b.accounting
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("no process accounting"))?
+            .counts()
+    }
+
     /// Open and preflight the native OS in-place sandbox for `config.workspace_root`.
     ///
     /// Blocking filesystem/preflight/ACL work; async callers should invoke this inside

@@ -17,6 +17,7 @@ pub mod context;
 pub mod engine;
 pub mod error;
 pub mod file_reads;
+pub mod goal;
 pub mod hooks;
 pub mod net;
 pub mod path_policy;

@@ -2,7 +2,7 @@ use super::core::{engine_error_message, CliService};
 use crate::config::{ProviderPreset, ResolvedUiMode};
 use crate::editor::FoldInspectEntry;
 use crate::render::Renderer;
-use crate::settings::{CliSettings, ModelProfile};
+use crate::settings::{CliSettings, ModelProfile, SettingsPatch};
 use corin::core::{run_blocking_io, CancelToken};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -21,6 +21,13 @@ pub(crate) enum ModelPickOutcome {
     SwitchProfile(String),
     SwitchModel(String),
     AddProfile,
+    Cancelled,
+}
+
+pub(crate) enum ProfileMenuOutcome {
+    Activated(String),
+    Added(Box<SettingsPatch>),
+    Deleted(String),
     Cancelled,
 }
 
@@ -292,11 +299,12 @@ impl CliService {
     }
 
     /// Print a concise recap of the last 2 exchanges in `session_id` after switching/resuming.
-    pub(crate) async fn render_session_recap(&self, session_id: &str, renderer: &Renderer) {
-        if renderer.mode() == ResolvedUiMode::Json {
-            return;
-        }
-        let Ok(snap) = self
+    pub(crate) async fn render_session_recap(
+        &self,
+        session_id: &str,
+        renderer: &Renderer,
+    ) -> Option<String> {
+        let snap = self
             .engine
             .get_session_with(
                 elfin_ir::SessionRequest {
@@ -305,12 +313,21 @@ impl CliService {
                 self.engine_call_opts(),
             )
             .await
-        else {
-            return;
-        };
-        if let Some(recap) = crate::session_ux::format_recent_session_recap(&snap.messages, 2) {
-            renderer.render_info(&recap);
+            .ok()?;
+        Self::recap_messages(renderer, &snap.messages, true)
+    }
+
+    pub(super) fn recap_messages(
+        renderer: &Renderer,
+        messages: &[elfin_ir::Message],
+        show: bool,
+    ) -> Option<String> {
+        if show && renderer.mode() != ResolvedUiMode::Json {
+            if let Some(recap) = crate::session_ux::format_recent_session_recap(messages, 2) {
+                renderer.render_info(&recap);
+            }
         }
+        crate::session_ux::latest_assistant_reply_text(messages)
     }
 
     /// Arrow-key selector for provider presets.
@@ -380,9 +397,9 @@ impl CliService {
     /// profiles or relays.
     pub(crate) async fn run_add_profile_wizard(
         &self,
-        settings: &mut CliSettings,
+        settings: &CliSettings,
         cancel: CancelToken,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<SettingsPatch>, String> {
         let Some(preset) = self
             .select_provider_menu(ProviderPreset::DeepSeek, cancel.clone())
             .await?
@@ -410,15 +427,27 @@ impl CliService {
             .prompt_setting_field("model", preset.default_model(), cancel.clone())
             .await?
             .unwrap_or_else(|| preset.default_model().to_string());
-        let default_name = if settings.profiles.contains_key(preset.name()) {
-            format!("{}-{model}", preset.name())
-        } else {
-            preset.name().to_string()
-        };
+        let default_name = settings.suggest_new_profile_name(preset.name(), &model);
         let name = self
-            .prompt_setting_field("profile name", &default_name, cancel)
+            .prompt_setting_field("profile name", &default_name, cancel.clone())
             .await?
             .unwrap_or(default_name);
+        let allow_overwrite = settings.profiles.contains_key(&name)
+            || settings.untracked_archive_name().as_ref() == Some(&name);
+        if allow_overwrite {
+            self.io.write_out_sanitized(&format!(
+                "Profile `{name}` exists or will be archived. Overwrite? [y/N] "
+            ));
+            self.io.flush();
+            let reply = self
+                .io
+                .read_line(CancelToken::link_all([&self.lifecycle_cancel, &cancel]))
+                .await?;
+            if !reply.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+            {
+                return Ok(None);
+            }
+        }
         let profile = ModelProfile {
             provider: Some(preset.name().to_string()),
             api: Some(api),
@@ -428,16 +457,21 @@ impl CliService {
             model: Some(model),
             reasoning: None,
         };
-        settings.upsert_profile(name.clone(), profile, true);
-        Ok(Some(name))
+        Ok(Some(SettingsPatch::UpsertProfile {
+            name,
+            profile,
+            activate: true,
+            allow_overwrite,
+        }))
     }
 
     /// Arrow-key profile switcher / manager used from `/settings`.
     pub(crate) async fn manage_profiles_menu(
         &self,
-        next: &mut CliSettings,
+        next: &CliSettings,
         cancel: CancelToken,
-    ) -> Result<bool, String> {
+    ) -> Result<ProfileMenuOutcome, String> {
+        use ProfileMenuOutcome::*;
         let names: Vec<String> = next.profiles.keys().cloned().collect();
         let mut labels: Vec<String> = names
             .iter()
@@ -471,14 +505,17 @@ impl CliService {
             )
             .await?
         else {
-            return Ok(false);
+            return Ok(Cancelled);
         };
         if idx < names.len() {
-            next.apply_profile(&names[idx])?;
-            return Ok(true);
+            return Ok(Activated(names[idx].clone()));
         }
         if idx == add_idx {
-            return Ok(self.run_add_profile_wizard(next, cancel).await?.is_some());
+            return Ok(self
+                .run_add_profile_wizard(next, cancel)
+                .await?
+                .map(|patch| Added(Box::new(patch)))
+                .unwrap_or(Cancelled));
         }
         if Some(idx) == del_idx {
             if let Some(d_idx) = self
@@ -486,10 +523,10 @@ impl CliService {
                 .select_menu("Delete which profile?", &names, cancel)
                 .await?
             {
-                return Ok(next.delete_profile(&names[d_idx]));
+                return Ok(Deleted(names[d_idx].clone()));
             }
         }
-        Ok(false)
+        Ok(Cancelled)
     }
 
     /// Copy UTF-8 text to the OS clipboard via a managed child's stdin pipe off the Tokio executor

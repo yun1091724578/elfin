@@ -8,7 +8,9 @@
 //! service contracts plus Tier-0 `elfin-ir` DTOs.
 
 mod budget;
+mod compaction;
 pub mod config;
+mod control;
 pub mod error;
 mod event;
 pub mod plugin;

@@ -37,6 +37,8 @@ pub mod plugin;
 pub mod registry;
 pub mod remote;
 pub mod sandbox;
+mod workspace_lease;
+pub use workspace_lease::WorkspaceLease;
 pub mod service;
 mod shell;
 mod verification;
@@ -62,7 +64,7 @@ pub use corin_process::{
 #[doc(hidden)]
 pub use error::ToolExecOutcome;
 pub use error::{ToolsError, ToolsResult};
-pub use fs_tools::load_image_from_path;
+pub use fs_tools::{list_workspace_files_cancellable, load_image_from_path};
 pub use mcp::{
     repin_mcp_server_on_disk, validate_mcp_pin_store_path, validate_mcp_plugin_config,
     validate_mcp_server_config, validate_mcp_server_config_with_workspace, McpClient,

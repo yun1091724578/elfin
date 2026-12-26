@@ -43,6 +43,20 @@ fn print_pretty_json<T: serde::Serialize>(val: &T, label: &str) -> Result<(), Ex
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(feature = "driver-experiment")]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--driver-benchmark")])
+    {
+        return match elfin_host::driver_eval::benchmark().await {
+            Ok(report) => print_pretty_json(&report, "driver benchmark")
+                .map_or_else(|e| e, |_| ExitCode::SUCCESS),
+            Err(e) => {
+                eprintln!("driver benchmark failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(bridge_res) =
         elfin_eval::try_parse_internal_proxy_bridge_os(std::env::args_os().skip(1))
     {

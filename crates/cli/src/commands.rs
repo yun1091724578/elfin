@@ -83,8 +83,8 @@ slash_commands! {
     ("/permissions", "/permissions [tier|mode|save|rules|clear]", "Review access and approval rules"),
     ("/resume", "/resume [id]", "Continue a saved session"),
     ("/new", "/new [name]", "Start a fresh session"),
-    ("/diff", "/diff [number]", "Inspect file changes from the last task"),
-    ("/undo", "/undo", "Draft a request to undo the last task"),
+    ("/diff", "/diff [number]", "Inspect the latest editing task and its distance in turns"),
+    ("/undo", "/undo", "Draft an undo request for the latest confirmed edits"),
     ("/settings", "/settings", "Interactive settings menu"),
     ("/settings show", "/settings show", "Print current settings"),
     ("/settings profile", "/settings profile [name]", "Manage or switch saved model profiles"),
@@ -343,17 +343,17 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
         };
         return Some(SlashCommand::SwitchMode(mode));
     }
-    if let Some(rest) = trimmed.strip_prefix("/image ") {
-        let (path, prompt) = parse_image_cmd_args(rest);
-        if !path.is_empty() {
-            return Some(SlashCommand::Image {
-                path: path.to_string(),
-                prompt: prompt.to_string(),
-            });
-        }
-        return Some(SlashCommand::Unknown(
-            "usage: /image <path> [prompt]".to_string(),
-        ));
+    if let Some(rest) = trimmed
+        .strip_prefix("/image")
+        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+    {
+        return Some(match parse_image_cmd_args(rest) {
+            Ok((path, prompt)) => SlashCommand::Image {
+                path: path.into(),
+                prompt: prompt.into(),
+            },
+            Err(msg) => SlashCommand::Unknown(msg),
+        });
     }
     Some(SlashCommand::Unknown(trimmed.to_string()))
 }
@@ -418,35 +418,53 @@ fn parse_settings_command(rest: &str) -> SlashCommand {
     }
 }
 
-fn parse_image_cmd_args(rest: &str) -> (&str, &str) {
-    let trimmed = rest.trim();
-    if let Some(after_open) = trimmed.strip_prefix('"') {
-        if let Some(end_quote) = after_open.find('"') {
-            let path = &after_open[..end_quote];
-            let prompt = after_open[end_quote + 1..].trim();
-            return (
-                path,
-                if prompt.is_empty() {
-                    "Describe this image."
-                } else {
-                    prompt
-                },
-            );
+fn parse_image_cmd_args(rest: &str) -> Result<(&str, &str), String> {
+    let raw = rest.trim();
+    let quoted = raw
+        .strip_prefix("& ")
+        .map(str::trim_start)
+        .filter(|s| s.starts_with(['\'', '"']))
+        .unwrap_or(raw);
+    let (path, prompt) = if let Some(quote @ ('\'' | '"')) = quoted.chars().next() {
+        let (path, rest) = quoted[1..]
+            .split_once(quote)
+            .ok_or("unclosed quote in /image path")?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return Err("expected whitespace after /image path".into());
         }
+        (path.trim(), rest.trim())
+    } else {
+        raw.split_once(char::is_whitespace).unwrap_or((raw, ""))
+    };
+    if path.is_empty() {
+        return Err("empty /image path".into());
     }
-    match trimmed.split_once(char::is_whitespace) {
-        Some((p, q)) => {
-            let q = q.trim();
-            (
-                p.trim(),
-                if q.is_empty() {
-                    "Describe this image."
-                } else {
-                    q
-                },
-            )
-        }
-        None => (trimmed, "Describe this image."),
+    let prompt = prompt.trim();
+    Ok((
+        path,
+        if prompt.is_empty() {
+            "Describe this image."
+        } else {
+            prompt
+        },
+    ))
+}
+
+#[test]
+fn image_quotes_are_paired_and_never_run_shell_syntax() {
+    assert_eq!(
+        parse_image_cmd_args(r"& 'C:\a b.png'  inspect").unwrap(),
+        (r"C:\a b.png", "inspect")
+    );
+    assert_eq!(
+        parse_image_cmd_args("& file.png").unwrap(),
+        ("&", "file.png")
+    );
+    for arg in ["", "''", " \" \"", "'bad", "\"bad'", "'ok'extra"] {
+        assert!(matches!(
+            parse_slash_command(&format!("/image {arg}")),
+            Some(SlashCommand::Unknown(_))
+        ));
     }
 }
 

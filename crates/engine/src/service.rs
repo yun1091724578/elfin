@@ -1,8 +1,10 @@
 use crate::budget::SoftBudgetConfig;
+use crate::compaction;
 use crate::config::{
     validate_config, validate_run_request, validate_session_id, validate_steer_request,
     EnginePluginConfig,
 };
+use crate::control;
 use crate::error::{EngineError, EngineErrorExt, EngineResult};
 use crate::policy::EnginePolicies;
 use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
@@ -19,10 +21,10 @@ use corin::core::{
 };
 use elfin_contracts::EngineContract;
 use elfin_ir::{
-    AgentEvent, AgentEventEnvelope, CancelOutcome, CancelRequest, CompactionStage, Message,
-    RunRequest, RunResult, SessionDeleteRequest, SessionDeleteResponse, SessionForkRequest,
-    SessionListResponse, SessionRecord, SessionRequest, SessionResetResponse, SessionSnapshot,
-    SteerOutcome, SteerRequest, Usage, AGENT_EVENT_SCHEMA_VERSION,
+    AgentEvent, AgentEventEnvelope, CancelOutcome, CancelRequest, CompactionStage, RunRequest,
+    RunResult, SessionDeleteRequest, SessionDeleteResponse, SessionForkRequest,
+    SessionListResponse, SessionRequest, SessionResetResponse, SessionSnapshot, SteerOutcome,
+    SteerRequest, Usage, AGENT_EVENT_SCHEMA_VERSION,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -190,6 +192,13 @@ impl EngineService {
         self.lifecycle_cancel.clone()
     }
 
+    /// Point-in-time check for a host that already excludes competing admissions.
+    pub fn controlled_host_idle(&self) -> bool {
+        self.store.supports_control()
+            && !self.lifecycle_cancel.is_cancelled()
+            && self.coordinator.completely_idle()
+    }
+
     /// Returns `true` when this engine is backed by a persistent [`SessionStore`] (e.g. Corin
     /// `"session@1"`).
     pub fn is_persistent_session_store(&self) -> bool {
@@ -255,6 +264,17 @@ impl EngineService {
         req: RunRequest,
         external_cancel: Option<CancelToken>,
     ) -> EngineResult<EngineEventStream> {
+        self.open_run(req, external_cancel, None)
+            .await?
+            .map_err(|_| EngineError::protocol("unexpected ordinary admission refusal"))
+    }
+
+    async fn open_run(
+        &self,
+        mut req: RunRequest,
+        external_cancel: Option<CancelToken>,
+        opening: Option<control::Opening>,
+    ) -> EngineResult<Result<EngineEventStream, elfin_ir::goal::AdmissionRefusal>> {
         validate_run_request(&req)?;
         if self.lifecycle_cancel.is_cancelled() {
             return Err(EngineError::cancelled(
@@ -285,6 +305,7 @@ impl EngineService {
         let guard = self
             .coordinator
             .try_acquire_run(AcquireRunParams {
+                owner: opening.as_ref().map(|o| o.owner.clone()),
                 session_id: &req.session_id,
                 may_create: !req.input.is_empty(),
                 run_cancel: run_cancel.clone(),
@@ -296,6 +317,22 @@ impl EngineService {
                 store_ctx: &acquire_ctx,
             })
             .await?;
+
+        let controlled = if let Some(opening) = opening {
+            match self
+                .access()
+                .admit_run(&mut req, opening, cfg.default_budget)
+                .await?
+            {
+                Ok(run) => Some(run),
+                Err(reason) => return Ok(Err(reason)),
+            }
+        } else {
+            self.store
+                .check_ordinary(&req.session_id, &acquire_ctx)
+                .await?;
+            None
+        };
 
         // Two-level correlation ID precedence matching `provider@1`:
         // 1. Active Corin host scope (`current_correlation_id()`)
@@ -375,6 +412,7 @@ impl EngineService {
                 let terminal_flush_cancel =
                     CancelToken::link_all([&lifecycle_cancel, &scoped_cancel]);
                 let runtime = LoopRuntime {
+                    controlled,
                     ctx,
                     store,
                     coordinator,
@@ -398,12 +436,12 @@ impl EngineService {
                 other => EngineError::lifecycle_unavailable(other.to_string()),
             })?;
 
-        Ok(EngineEventStream::new(
+        Ok(Ok(EngineEventStream::new(
             event_rx,
             terminal_event_rx,
             terminal_result_rx,
             run_cancel,
-        ))
+        )))
     }
 
     /// Convenience non-streaming entry point collecting the run into its final [`RunResult`].
@@ -467,6 +505,7 @@ impl EngineService {
             .coordinator
             .acquire_maintenance_guard(session_id, self.store.as_ref(), &store_ctx)
             .await?;
+        self.store.check_ordinary(session_id, &store_ctx).await?;
         let Some(record) = self.store.load_with_ctx(session_id, &store_ctx).await? else {
             return Ok(format!("session `{session_id}` is empty"));
         };
@@ -474,9 +513,15 @@ impl EngineService {
             return Ok(format!("session `{session_id}` is empty"));
         }
         let cfg = self.config();
-        let resolved_model = self
-            .resolve_compaction_model(session_id, &record, &cfg, &store_ctx.cancel)
-            .await;
+        let resolved_model = compaction::resolve_compaction_model(
+            &self.ctx,
+            &self.coordinator,
+            session_id,
+            &record,
+            &cfg,
+            &store_ctx.cancel,
+        )
+        .await;
         let catalog = match crate::tools::snapshot_tool_catalog(
             &self.ctx,
             &store_ctx.cancel,
@@ -600,113 +645,6 @@ impl EngineService {
         ))
     }
 
-    async fn resolve_compaction_model(
-        &self,
-        session_id: &str,
-        record: &SessionRecord,
-        cfg: &EnginePluginConfig,
-        cancel: &CancelToken,
-    ) -> ResolvedCompactionModel {
-        let models = if self.ctx.get(elfin_ir::PROVIDER_SERVICE_KEY).is_some() {
-            let client = elfin_contracts::ProviderContractClient::new(&self.ctx)
-                .with_options(corin::core::CallOptions::new().with_cancel(cancel.clone()));
-            client.list_models().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let recorded_alias = self.coordinator.last_session_model(session_id);
-        let last_assistant_model = record.messages.iter().rev().find_map(|m| match m {
-            Message::Assistant(asst) if !asst.model.trim().is_empty() => {
-                Some((asst.provider.as_str(), asst.model.as_str()))
-            }
-            _ => None,
-        });
-
-        let matched = if let Some(ref alias) = recorded_alias {
-            models
-                .iter()
-                .find(|m| m.alias == *alias || m.id == *alias)
-                .or_else(|| {
-                    last_assistant_model.and_then(|(prov, model_id)| {
-                        models
-                            .iter()
-                            .find(|m| m.provider == prov && m.id == model_id)
-                            .or_else(|| models.iter().find(|m| m.id == model_id))
-                    })
-                })
-        } else if let Some((prov, model_id)) = last_assistant_model {
-            models
-                .iter()
-                .find(|m| m.provider == prov && m.id == model_id)
-                .or_else(|| {
-                    models
-                        .iter()
-                        .find(|m| m.id == model_id || m.alias == model_id)
-                })
-        } else if let Some(ref def) = cfg.default_model {
-            models
-                .iter()
-                .find(|m| m.alias == *def || m.id == *def)
-                .or_else(|| models.iter().find(|m| m.is_default))
-                .or_else(|| (models.len() == 1).then(|| &models[0]))
-        } else {
-            models
-                .iter()
-                .find(|m| m.is_default)
-                .or_else(|| (models.len() == 1).then(|| &models[0]))
-        };
-
-        if let Some(m) = matched {
-            let mut context_window = (m.context_window > 0).then_some(m.context_window);
-            let mut max_output_tokens = (m.max_tokens > 0).then_some(m.max_tokens);
-            let reasoning = m.reasoning;
-            if context_window.is_none() || max_output_tokens.is_none() {
-                if let Some(spec) = elfin_ir::catalog::lookup_known_model(&m.id) {
-                    context_window.get_or_insert(spec.context_window);
-                    max_output_tokens.get_or_insert(spec.max_tokens);
-                }
-            }
-            let model_key = if !m.provider.trim().is_empty() || !m.id.trim().is_empty() {
-                elfin_ir::SessionRecoveryState::model_key(&m.provider, &m.id)
-            } else {
-                elfin_ir::SessionRecoveryState::model_key("", &m.alias)
-            };
-            return ResolvedCompactionModel {
-                alias: Some(m.alias.clone()),
-                model_key: Some(model_key),
-                context_window,
-                max_output_tokens,
-                reasoning,
-            };
-        }
-
-        let hint = recorded_alias
-            .or_else(|| last_assistant_model.map(|(_, id)| id.to_string()))
-            .or_else(|| cfg.default_model.clone())
-            .or_else(|| {
-                models
-                    .iter()
-                    .find(|m| m.is_default)
-                    .map(|m| m.alias.clone())
-            });
-        let known = hint
-            .as_deref()
-            .and_then(elfin_ir::catalog::lookup_known_model);
-        let fallback_key = last_assistant_model
-            .map(|(prov, id)| elfin_ir::SessionRecoveryState::model_key(prov, id))
-            .or_else(|| {
-                hint.as_deref()
-                    .map(|h| elfin_ir::SessionRecoveryState::model_key("", h))
-            });
-        ResolvedCompactionModel {
-            alias: hint,
-            model_key: fallback_key,
-            context_window: known.map(|s| s.context_window),
-            max_output_tokens: known.map(|s| s.max_tokens),
-            reasoning: known.is_some_and(|s| s.reasoning),
-        }
-    }
-
     async fn notify_compaction_observers(&self, env: &AgentEventEnvelope) {
         const COMPACT_OBSERVER_TIMEOUT: Duration = Duration::from_millis(250);
         for (idx, obs) in self.policies.observers.iter().enumerate() {
@@ -742,6 +680,7 @@ impl EngineService {
             .coordinator
             .acquire_maintenance_guard(session_id, self.store.as_ref(), &store_ctx)
             .await?;
+        self.store.check_ordinary(session_id, &store_ctx).await?;
         self.coordinator
             .release_resources(session_id, &store_ctx)
             .await?;
@@ -777,6 +716,7 @@ impl EngineService {
             .coordinator
             .acquire_maintenance_guard(session_id, self.store.as_ref(), &store_ctx)
             .await?;
+        self.store.check_ordinary(session_id, &store_ctx).await?;
         self.coordinator
             .release_resources(session_id, &store_ctx)
             .await?;
@@ -988,12 +928,112 @@ impl EngineContract for EngineService {
     }
 }
 
-struct ResolvedCompactionModel {
-    alias: Option<String>,
-    model_key: Option<String>,
-    context_window: Option<u32>,
-    max_output_tokens: Option<u32>,
-    reasoning: bool,
+use control::{authorize, forward, Opening};
+use elfin_contracts::EngineControl;
+use elfin_ir::goal::*;
+#[corin::service_impl]
+impl EngineControl for EngineService {
+    async fn check_history(
+        &self,
+        ctx: CallContext,
+        req: ControlledRead,
+    ) -> Result<HistoryCheck, ErrorPayload> {
+        self.access().check_history(ctx, req).await.map_err(|e| *e)
+    }
+    async fn confirm_effect(
+        &self,
+        ctx: CallContext,
+        req: ConfirmEffect,
+    ) -> Result<elfin_ir::SessionAppendResponse, ErrorPayload> {
+        self.access().confirm_effect(ctx, req).await.map_err(|e| *e)
+    }
+    async fn cancel_attempt(
+        &self,
+        ctx: CallContext,
+        req: Owner,
+    ) -> Result<CancelOutcome, ErrorPayload> {
+        authorize(&ctx, false).map_err(|e| *e)?;
+        Ok(self.coordinator.cancel_attempt(&req))
+    }
+    async fn run_stream(
+        &self,
+        ctx: CallContext,
+        req: ControlledRun,
+        sink: StreamSink,
+    ) -> Result<(), ErrorPayload> {
+        let result = self
+            .start_controlled(ctx, req, sink.clone())
+            .await
+            .map_err(|e| *e);
+        if let Err(ref e) = result {
+            sink.fail_error_payload(e.clone());
+        }
+        result
+    }
+}
+
+impl EngineService {
+    fn access(&self) -> control::Access<'_> {
+        control::Access {
+            ctx: &self.ctx,
+            lifecycle_cancel: &self.lifecycle_cancel,
+            coordinator: &self.coordinator,
+            store: self.store.as_ref(),
+            timeout: Duration::from_millis(self.read_cfg().store_timeout_ms),
+        }
+    }
+    async fn start_controlled(
+        &self,
+        ctx: CallContext,
+        req: ControlledRun,
+        sink: StreamSink,
+    ) -> Result<(), Box<ErrorPayload>> {
+        authorize(&ctx, false)?;
+        if req.owner.session_id != req.request.session_id {
+            return Err(EngineError::bad_request("controlled session mismatch")
+                .to_abi_error_payload()
+                .into());
+        }
+        let (tx, rx) = oneshot::channel();
+        let owner = req.owner;
+        let cancel = ctx.cancel().clone();
+        let opening = Opening {
+            owner: owner.clone(),
+            version: req.version,
+            ctx,
+            evidence: tx,
+        };
+        let opened = match self
+            .open_run(req.request, Some(cancel.clone()), Some(opening))
+            .await
+        {
+            Ok(result) => result,
+            Err(e)
+                if e.kind == crate::error::EngineErrorKind::SessionBusy && e.remote.is_none() =>
+            {
+                Err(AdmissionRefusal::SessionBusy)
+            }
+            Err(e) => return Err(e.to_abi_error_payload().into()),
+        };
+        let fiber = self.owner_fiber.upgrade().ok_or_else(|| {
+            EngineError::lifecycle_unavailable("Engine unloaded").to_abi_error_payload()
+        })?;
+        fiber
+            .spawn_scoped(move |scope| {
+                let sink = engine_producer(sink);
+                async move {
+                    tokio::select! {biased;
+                        _=scope.cancelled()=>{},
+                        _=cancel.cancelled()=>{},
+                        ()=forward(opened,owner,rx,sink)=>{},
+                    }
+                }
+            })
+            .map_err(|e| {
+                EngineError::lifecycle_unavailable(e.to_string()).to_abi_error_payload()
+            })?;
+        Ok(())
+    }
 }
 
 fn record_bounded_compaction_usage(

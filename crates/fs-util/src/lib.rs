@@ -26,8 +26,8 @@ pub mod sha256;
 pub use atomic::{
     atomic_rename, atomic_rename_with_cancel, atomic_rename_with_policy, atomic_write_bytes,
     atomic_write_preserving_permissions, atomic_write_stream_with_cancel, atomic_write_with_cancel,
-    create_exclusive_file_atomic, sync_parent_dir, AtomicStreamOutcome, AtomicWriteOptions,
-    RenameRetryPolicy,
+    create_exclusive_file_atomic, create_exclusive_file_atomic_with_unix_mode, sync_parent_dir,
+    AtomicStreamOutcome, AtomicWriteOptions, RenameRetryPolicy,
 };
 pub use env_path::{
     create_unique_private_dir, create_unique_private_dir_with_rng, is_strict_absolute_path_entry,
@@ -220,6 +220,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exclusive_mode_is_platform_specific_and_never_overwrites() {
+        let dir = TempDir::new("safe_mode");
+        let p = dir.path.join("new");
+        create_exclusive_file_atomic_with_unix_mode(&p, b"x", true, Some(0o7751)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(p.metadata().unwrap().permissions().mode() & 0o7777, 0o751);
+        }
+        #[cfg(windows)]
+        assert!(!p.metadata().unwrap().permissions().readonly());
+        assert!(create_exclusive_file_atomic_with_unix_mode(&p, b"y", false, Some(0)).is_err());
+        assert_eq!(std::fs::read(p).unwrap(), b"x");
+    }
     #[test]
     fn create_exclusive_file_atomic_never_overwrites_existing_target() {
         let root = TempDir::new("exclusive");

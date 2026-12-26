@@ -1,7 +1,7 @@
 //! Pure, zero-async routing matrix for `Done` assistant messages (ADR 0001 §2 Decision 4 +
 //! ADR 0002 §3 `route.rs`):
 //! - Canonicalizes empty or colliding `tool_call_id`s in authoritative history before execution;
-//! - Maps all `8 StopReason × 4 TurnOutputShape` combinations deterministically into [`RouteAction`].
+//! - Maps all `8 StopReason × 5 TurnOutputShape` combinations deterministically into [`RouteAction`].
 
 use crate::tools::PendingCall;
 use elfin_ir::{AssistantMessage, ContentBlock, Message, StopReason};
@@ -18,7 +18,9 @@ pub(crate) enum TurnOutputShape {
     IncompleteToolsOnly,
     /// No `ToolCall` blocks, but non-empty visible `Text` is present.
     VisibleTextOnly,
-    /// Neither `ToolCall` nor non-empty visible `Text` (e.g., `Thinking`-only or empty).
+    /// Reasoning without any visible answer or tool call.
+    ThinkingOnly,
+    /// No thinking, visible text or tool calls.
     NoVisibleOutput,
 }
 
@@ -40,11 +42,12 @@ pub(crate) enum RouteAction {
     /// visible text or tool call: withdraw the empty-output turn and retry boundedly with an
     /// ephemeral conciseness hint instead of falsely settling as `Completed`.
     RecoverTruncatedThinking,
+    RecoverSilentThinkingStop,
     /// Strip any trailing incomplete tool calls, commit assistant, and execute closed tool calls.
     ExecuteTools,
 }
 
-/// Pure 8 × 4 `StopReason × TurnOutputShape` routing table (ADR 0001 §2 Decision 4).
+/// Pure 8 × 5 `StopReason × TurnOutputShape` routing table (ADR 0001 §2 Decision 4).
 pub(crate) fn route_done_message(stop_reason: StopReason, shape: TurnOutputShape) -> RouteAction {
     use TurnOutputShape::*;
     match (stop_reason, shape) {
@@ -63,7 +66,9 @@ pub(crate) fn route_done_message(stop_reason: StopReason, shape: TurnOutputShape
         }
 
         (StopReason::Length, VisibleTextOnly) => RouteAction::CompleteDirect,
-        (StopReason::Length, NoVisibleOutput) => RouteAction::RecoverTruncatedThinking,
+        (StopReason::Length, NoVisibleOutput | ThinkingOnly) => {
+            RouteAction::RecoverTruncatedThinking
+        }
         (StopReason::Length, HasCompleteTools | IncompleteToolsOnly) => {
             RouteAction::RecoverTruncatedTools
         }
@@ -75,15 +80,20 @@ pub(crate) fn route_done_message(stop_reason: StopReason, shape: TurnOutputShape
         (StopReason::ToolUse, IncompleteToolsOnly) => RouteAction::ProtocolError(
             "provider@1 returned StopReason::ToolUse with only incomplete tool calls",
         ),
-        (StopReason::ToolUse, VisibleTextOnly | NoVisibleOutput) => RouteAction::ProtocolError(
-            "provider@1 returned StopReason::ToolUse with zero tool calls",
-        ),
+        (StopReason::ToolUse, VisibleTextOnly | NoVisibleOutput | ThinkingOnly) => {
+            RouteAction::ProtocolError(
+                "provider@1 returned StopReason::ToolUse with zero tool calls",
+            )
+        }
 
         (StopReason::Stop | StopReason::PauseTurn, IncompleteToolsOnly) => {
             RouteAction::RecoverTruncatedTools
         }
 
-        (StopReason::PauseTurn, VisibleTextOnly | NoVisibleOutput) => RouteAction::CompleteDirect,
+        (StopReason::Stop, ThinkingOnly) => RouteAction::RecoverSilentThinkingStop,
+        (StopReason::PauseTurn, VisibleTextOnly | NoVisibleOutput | ThinkingOnly) => {
+            RouteAction::CompleteDirect
+        }
         (StopReason::Stop, VisibleTextOnly | NoVisibleOutput) => {
             RouteAction::CompleteWithSteerCheckpoint
         }
@@ -105,6 +115,12 @@ pub(crate) fn classify_turn_output_shape(
         .any(|b| matches!(b, ContentBlock::Text { text, .. } if !text.trim().is_empty()))
     {
         TurnOutputShape::VisibleTextOnly
+    } else if msg
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Thinking { .. }))
+    {
+        TurnOutputShape::ThinkingOnly
     } else {
         TurnOutputShape::NoVisibleOutput
     }
@@ -218,14 +234,34 @@ pub(crate) fn strip_all_tool_calls(msg: &mut AssistantMessage) {
 mod tests {
     use super::*;
 
-    /// Exhaustive 8 StopReason × 4 TurnOutputShape = 32-cell contract table (ADR 0001 Decision 4).
+    /// Exhaustive 8 StopReason × 5 TurnOutputShape = 40-cell contract table (ADR 0001 Decision 4).
     #[test]
-    fn route_done_message_exhaustive_32_cell_matrix() {
+    fn route_done_message_exhaustive_40_cell_matrix() {
         use RouteAction::*;
         use StopReason::*;
         use TurnOutputShape::*;
 
         let table: &[(StopReason, TurnOutputShape, RouteAction)] = &[
+            (Stop, ThinkingOnly, RecoverSilentThinkingStop),
+            (Length, ThinkingOnly, RecoverTruncatedThinking),
+            (PauseTurn, ThinkingOnly, CompleteDirect),
+            (
+                ToolUse,
+                ThinkingOnly,
+                ProtocolError("provider@1 returned StopReason::ToolUse with zero tool calls"),
+            ),
+            (Refusal, ThinkingOnly, CompleteStrippingAllTools),
+            (ContentFilter, ThinkingOnly, CompleteStrippingAllTools),
+            (
+                Error,
+                ThinkingOnly,
+                ProtocolError("provider@1 returned Done event with abnormal stop_reason `Error`"),
+            ),
+            (
+                Aborted,
+                ThinkingOnly,
+                ProtocolError("provider@1 returned Done event with abnormal stop_reason `Aborted`"),
+            ),
             // 1. Stop
             (Stop, HasCompleteTools, ExecuteTools),
             (Stop, IncompleteToolsOnly, RecoverTruncatedTools),
@@ -318,7 +354,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(table.len(), 32, "must cover all 8 StopReason × 4 shapes");
+        assert_eq!(table.len(), 40, "must cover all 8 StopReason × 5 shapes");
         for &(reason, shape, expected) in table {
             assert_eq!(
                 route_done_message(reason, shape),

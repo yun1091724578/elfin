@@ -11,6 +11,8 @@ use thiserror::Error;
 pub enum ToolErrorKind {
     /// Tool arguments failed JSON parsing, duplicate-key checking, or schema/shape validation.
     InvalidArguments,
+    /// The Engine cannot prove that the tool's side effects completed or stopped.
+    OutcomeUnknown,
 }
 
 /// Strict line-0 prefix fallback for legacy persisted transcripts or third-party/MCP tools that

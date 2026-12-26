@@ -4,7 +4,7 @@ use super::core::{LiveSteerFeedback, RendererCore, TurnStats};
 use super::format::{
     format_budget_reason, format_compacted_line, format_engine_error_kind,
     format_hook_executed_line, format_run_completed_metrics, format_tool_arg_preview,
-    incomplete_reason, serialize_json_envelope,
+    incomplete_reason,
 };
 use super::{phase, progress, review, telemetry};
 use crate::config::ResolvedUiMode;
@@ -97,12 +97,7 @@ impl<'a> TurnRenderer<'a> {
     }
 
     fn has_active_docked_composer(&self) -> bool {
-        !self.turn_finished
-            && self
-                .renderer
-                .io
-                .live_steer()
-                .is_some_and(|s| s.snapshot().active)
+        !self.turn_finished && self.renderer.io.live_steer().is_some_and(|s| s.is_active())
     }
 
     fn repaint_docked_if_tty(&mut self) {
@@ -170,38 +165,14 @@ impl<'a> TurnRenderer<'a> {
     }
 
     fn current_speed(&self, now: Instant) -> crate::status_line::SpeedSnapshot {
-        if let Some(wait_start) = self.progress.waiting_for_model() {
-            if !self.active_response_streaming {
-                let tel = self.renderer.telemetry.lock();
-                return crate::status_line::SpeedSnapshot {
-                    waiting_ms: Some(now.saturating_duration_since(wait_start).as_millis() as u64),
-                    ttft_ms: tel.last_ttft_ms,
-                    tps: tel.last_tps,
-                    estimated: false,
-                };
-            }
-        }
-        if self.active_response_streaming {
-            let ttft_ms = self.ttft.map(|d| d.as_millis() as u64);
-            let tps = self.first_token_at.and_then(|start| {
-                let secs = now.saturating_duration_since(start).as_secs_f64();
-                (secs >= 0.2 && self.streamed_output_bytes > 0)
-                    .then(|| (self.streamed_output_bytes as f64 / 4.0) / secs)
-            });
-            return crate::status_line::SpeedSnapshot {
-                waiting_ms: None,
-                ttft_ms,
-                tps,
-                estimated: true,
-            };
-        }
-        let tel = self.renderer.telemetry.lock();
-        crate::status_line::SpeedSnapshot {
-            waiting_ms: None,
-            ttft_ms: self.ttft.map(|d| d.as_millis() as u64).or(tel.last_ttft_ms),
-            tps: tel.last_tps,
-            estimated: false,
-        }
+        self.renderer.telemetry.lock().speed(
+            now,
+            self.progress.waiting_for_model(),
+            self.active_response_streaming,
+            self.ttft,
+            self.first_token_at,
+            self.streamed_output_bytes,
+        )
     }
 
     fn note_delta_received(&mut self, delta: &str) {
@@ -243,15 +214,34 @@ impl<'a> TurnRenderer<'a> {
             return;
         }
 
+        // An empty frame must reach clear_live_status even inside the throttle window.
+        if !immediate
+            && (self
+                .md
+                .as_ref()
+                .is_some_and(|md| !md.pending_line().is_empty())
+                || (!self.printed_text
+                    && self.current_thinking_chars > 0
+                    && !self.renderer.show_thinking)
+                || self.has_active_docked_composer())
+            && self.live_region.can_skip_throttled_frame(now)
+        {
+            return;
+        }
+
         let (term_w_u16, term_h_u16) = crossterm::terminal::size().unwrap_or((100, 30));
-        let term_w = usize::from(term_w_u16).max(20);
+        let term_w = usize::from(term_w_u16);
+        if term_w < 4 || term_h_u16 < 2 {
+            self.clear_live_status();
+            return;
+        }
         if self.last_term_w != term_w {
             self.last_term_w = term_w;
             if let Some(md) = self.md.as_mut() {
                 md.set_max_width(term_w.clamp(40, 160));
             }
         }
-        let max_cols = term_w.saturating_sub(1).max(16);
+        let max_cols = term_w.saturating_sub(1).max(1);
 
         let pending_line = self
             .md
@@ -271,26 +261,21 @@ impl<'a> TurnRenderer<'a> {
         let speed = self.current_speed(now);
         let status_snap = self.renderer.telemetry.lock().snapshot(Some(speed));
         let status_text = crate::status_line::format_status_line(&status_snap, max_cols);
-        let steer_snap = io.live_steer().map(|s| s.snapshot());
+        let (steer_snap, truncation) = io
+            .live_steer()
+            .map(|s| {
+                let (snap, state) = s.render_snapshot(max_cols);
+                (Some(snap), state)
+            })
+            .unwrap_or_default();
         let always_show_status = steer_snap.as_ref().is_some_and(|s| s.active);
         let thinking_elapsed_ms = self
             .thinking_started_at
             .map(|started| now.saturating_duration_since(started).as_millis() as u64);
 
-        // Compute strict physical row budget for live intermediate process lines so `LiveRegion`
-        // can never exceed `term_h - 1` rows and leak ghost lines into scrollback.
-        let active_rows = if !pending_line.is_empty()
-            || (self.current_thinking_chars > 0 && !self.renderer.show_thinking)
-        {
-            1
-        } else if progress_line.is_some() {
-            1 + tail_lines.as_ref().map_or(0, Vec::len)
-        } else {
-            0
-        };
-        let composer_rows = if always_show_status { 5 } else { 0 };
-        let reserved_rows = active_rows + composer_rows + 1 /* status */ + 2 /* margin */;
-        let phase_row_budget = usize::from(term_h_u16).saturating_sub(reserved_rows).min(8);
+        let phase_row_budget = usize::from(term_h_u16)
+            .saturating_sub(2 + if always_show_status { 5 } else { 0 })
+            .min(8);
         let phase_lines = if pending_line.is_empty() && !self.printed_text {
             self.phase
                 .render_live_lines(phase_row_budget, max_cols, self.renderer.color_enabled)
@@ -300,6 +285,8 @@ impl<'a> TurnRenderer<'a> {
 
         let Some(frame) = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
             term_w_u16,
+            term_h_u16,
+            truncation,
             max_cols,
             phase_lines,
             pending_line,
@@ -505,18 +492,9 @@ impl<'a> TurnRenderer<'a> {
         }
     }
 
-    fn format_json_envelope(&self, envelope: &AgentEventEnvelope) -> Option<String> {
-        let report = self.renderer.sandbox_status.lock().clone();
-        serialize_json_envelope(
-            envelope,
-            report.as_ref(),
-            self.renderer.sandbox_proxy_summary.as_deref(),
-        )
-    }
-
     pub fn on_event(&mut self, envelope: &AgentEventEnvelope) {
         if self.renderer.mode == ResolvedUiMode::Json {
-            if let Some(line) = self.format_json_envelope(envelope) {
+            if let Some(line) = self.renderer.format_json_envelope(envelope) {
                 self.renderer.io.write_out(&format!("{line}\n"));
                 self.renderer.io.flush();
             }
@@ -546,7 +524,7 @@ impl<'a> TurnRenderer<'a> {
 
             if !result.unconsumed_steers.is_empty() && self.renderer.mode != ResolvedUiMode::Json {
                 self.flush_output_before_block();
-                self.renderer.render_error(&format!(
+                self.renderer.render_info(&format!(
                     "{} steer(s) not applied",
                     result.unconsumed_steers.len()
                 ));
@@ -685,8 +663,12 @@ impl<'a> TurnRenderer<'a> {
                 let term_w =
                     crossterm::terminal::size().map_or(100, |(w, _)| usize::from(w).max(20));
                 let preview_cols = term_w.saturating_sub(36).clamp(52, 130);
-                let preview = format_tool_arg_preview(name, arguments, preview_cols);
-                let pretty = format_pretty_args(arguments);
+                let mut args = crate::io::redact_args_for_display(arguments);
+                if let Some(stdin) = args.get_mut("stdin") {
+                    *stdin = serde_json::Value::String("[redacted]".into());
+                }
+                let preview = format_tool_arg_preview(name, &args, preview_cols);
+                let pretty = format_pretty_args(&args);
                 self.pending_tool_args.insert(id.clone(), (preview, pretty));
             }
             AgentEvent::ToolCallStarted { .. } => {
@@ -705,6 +687,23 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::ToolCallFinished {
                 result, metadata, ..
             } => {
+                // Even a failed command or partially applied edit may have changed paths.
+                if matches!(
+                    result.tool_name.as_str(),
+                    "shell"
+                        | "proc_start"
+                        | "write_file"
+                        | "edit_file"
+                        | "delete_file"
+                        | "apply_patch"
+                ) || (result.tool_name == "proc_poll"
+                    && crate::tool_display::background_proc_id(metadata.as_ref())
+                        .is_some_and(|(_, running)| !running))
+                {
+                    self.renderer
+                        .workspace_mutated
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.evidence.observe(result, metadata.as_ref());
                 let edited = self.renderer.mode == ResolvedUiMode::Tui
                     && self.review.record(result, metadata.as_ref());
@@ -719,12 +718,13 @@ impl<'a> TurnRenderer<'a> {
                     .pending_tool_args
                     .remove(&result.tool_call_id)
                     .unwrap_or_default();
-                let (args_preview, outcome_summary, is_failed) = telemetry::compose_tool_preview(
-                    result,
-                    metadata.as_ref(),
-                    raw_args_preview,
-                    term_w,
-                );
+                let (args_preview, outcome_summary, error_preview, is_failed) =
+                    telemetry::compose_tool_preview(
+                        result,
+                        metadata.as_ref(),
+                        raw_args_preview,
+                        term_w,
+                    );
                 let running_poll_pid = (result.tool_name == "proc_poll" && !is_failed)
                     .then(|| crate::tool_display::background_proc_id(metadata.as_ref()))
                     .flatten()
@@ -738,6 +738,10 @@ impl<'a> TurnRenderer<'a> {
                     is_failed,
                     crate::fold::ToolCallDetails {
                         outcome_summary,
+                        error_preview,
+                        error_excerpt: (is_failed
+                            && crate::fold::allows_error_excerpt(&result.tool_name))
+                        .then(|| crate::tool_display::result_text(result)),
                         diff_lines: diff_lines.clone(),
                     },
                 );
@@ -926,7 +930,14 @@ impl<'a> TurnRenderer<'a> {
                 if self.renderer.mode != ResolvedUiMode::Json {
                     self.flush_output_before_block();
                     if let Some(reason) = incomplete {
-                        self.renderer.render_error(&reason);
+                        if !result.unconsumed_steers.is_empty()
+                            && result.status == elfin_ir::RunStatus::Completed
+                            && matches!(result.stop_reason, None | Some(elfin_ir::StopReason::Stop))
+                        {
+                            self.renderer.render_info(&reason);
+                        } else {
+                            self.renderer.render_error(&reason);
+                        }
                     } else if self.renderer.show_metrics {
                         let summary = format_run_completed_metrics(
                             self.stats.ttft_ms,
@@ -1056,13 +1067,21 @@ impl<'a> TurnRenderer<'a> {
             self.evidence.summary()
         };
         if self.renderer.mode == ResolvedUiMode::Tui {
-            if let Some(line) = self.review.finish(summary.clone()) {
+            if let Some(line) = self.review.finish(
+                summary.clone(),
+                !self.turn_finished || self.last_error.is_some(),
+            ) {
                 self.renderer
                     .io
                     .write_out(&self.renderer.style("36", &line));
                 self.renderer.io.flush();
             }
-            *self.renderer.last_review.lock() = self.review;
+            let mut last = self.renderer.last_review.lock();
+            if self.review.should_replace_last_review() {
+                *last = self.review;
+            } else if last.should_replace_last_review() {
+                last.bump_turns_ago();
+            }
         }
         if let Some(summary) = summary {
             if self.renderer.mode == ResolvedUiMode::Tui {

@@ -13,6 +13,7 @@
 
 use elfin_ir::{canonical_json_string, CheckObservation, ContentBlock, Message, UserContent};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 pub const TOOL_DENIED_PREFIX: &str = "[TOOL_DENIED]";
 const DOOM_LOOP_WINDOW: usize = 36;
@@ -30,7 +31,7 @@ struct PriorToolCall {
     canonical_args: String,
     arg_keys: std::collections::BTreeSet<String>,
     read_only: bool,
-    target_path: Option<String>,
+    paths: BTreeSet<String>,
     error_scope: Option<String>,
     succeeded: bool,
     is_error: bool,
@@ -113,6 +114,60 @@ pub(super) fn extract_target_path(args: &Value) -> Option<String> {
         }
     }
     None
+}
+
+fn file_targets(
+    args: &Value,
+    read_only: bool,
+    result: Option<&elfin_ir::ToolResultMessage>,
+) -> BTreeSet<String> {
+    let normalize = |raw: &str| {
+        raw.trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_owned()
+    };
+    if read_only {
+        if let Some(tr) = result.filter(|r| !r.file_reads.is_empty()) {
+            return tr
+                .file_reads
+                .iter()
+                .filter_map(|receipt| match receipt {
+                    elfin_ir::FileReadReceipt::Stamp(fp) => Some(normalize(&fp.path)),
+                    elfin_ir::FileReadReceipt::Deleted { .. } => None,
+                })
+                .collect();
+        }
+        // Legacy file reads have no receipts. Search/list arguments describe a
+        // scope, not evidence that a specific file was read.
+        if [
+            "query",
+            "glob",
+            "paths",
+            "pattern",
+            "regex",
+            "test_symbols",
+            "recursive",
+            "max_results",
+            "depth",
+        ]
+        .iter()
+        .any(|key| args.get(key).is_some())
+        {
+            return BTreeSet::new();
+        }
+    } else if let Ok(body) =
+        elfin_ir::select_apply_patch_body(args["patch"].as_str(), args["input"].as_str())
+    {
+        let paths = elfin_ir::extract_apply_patch_header_paths(body);
+        if !paths.is_empty() {
+            return paths.iter().map(|p| normalize(p)).collect();
+        }
+    }
+    extract_target_path(args)
+        .into_iter()
+        .filter(|path| !path.is_empty() && path != "." && !path.ends_with('/'))
+        .collect()
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -350,9 +405,7 @@ where
     let target = (tool_name.to_string(), canonical_json_string(arguments));
     let current_arg_keys = extract_arg_keys(arguments);
     let current_read_only = is_read_only(tool_name);
-    let target_file_path = (!current_read_only)
-        .then(|| extract_target_path(arguments))
-        .flatten();
+    let target_paths = file_targets(arguments, current_read_only, None);
     let target_error_scope = extract_error_scope(arguments);
 
     let mut current_pos: Option<(usize, usize)> = None;
@@ -423,7 +476,7 @@ where
                             canonical_args: canonical_json_string(args),
                             arg_keys: extract_arg_keys(args),
                             read_only,
-                            target_path: (!read_only).then(|| extract_target_path(args)).flatten(),
+                            paths: file_targets(args, read_only, tr),
                             error_scope: extract_error_scope(args),
                             succeeded,
                             is_error,
@@ -485,25 +538,25 @@ where
     // successful non-read-only progress. Normal TDD (`edit [OK] -> test [FAIL] -> edit [OK]`)
     // breaks immediately on the last succeeding edit and never triggers file churn.
     let mut streak_file_churn = 0u32;
-    if let Some(ref target_path) = target_file_path {
+    let mut reread = BTreeSet::new();
+    let mut repeated = false;
+    if !current_read_only && !target_paths.is_empty() {
         for prior in &rev_prior {
-            if prior.is_policy_denied || prior.read_only || prior.is_schema_error {
+            if prior.is_policy_denied || prior.is_schema_error {
                 continue;
             }
-            match prior.target_path.as_deref() {
-                Some(path) if path == target_path.as_str() => {
-                    if prior.is_error {
-                        streak_file_churn = streak_file_churn.saturating_add(1);
-                    } else if prior.succeeded {
-                        break;
-                    }
+            if prior.read_only {
+                if prior.succeeded && !prior.is_pending && streak_file_churn == 0 {
+                    reread.extend(prior.paths.intersection(&target_paths).cloned());
                 }
-                _ => {
-                    if prior.succeeded {
-                        // Any intervening successful non-read-only action indicates real progress.
-                        break;
-                    }
-                }
+                continue;
+            }
+            if prior.succeeded {
+                break;
+            }
+            if prior.is_error && !prior.paths.is_disjoint(&target_paths) {
+                streak_file_churn += 1;
+                repeated |= prior.canonical_args == target.1;
             }
         }
     }
@@ -525,7 +578,10 @@ where
             // siblings cannot bypass an active error-signature doom-loop block.
             continue;
         }
-        if prior.name != tool_name || prior.error_scope != target_error_scope {
+        if prior.name != tool_name
+            || prior.error_scope != target_error_scope
+            || (!current_read_only && !target_paths.is_empty() && prior.paths != target_paths)
+        {
             continue;
         }
         match (&expected_sig, prior.error_signature.as_deref()) {
@@ -538,6 +594,13 @@ where
             }
             _ => break,
         }
+    }
+
+    // Discount only an informed, new edit. The raw failure ceiling stays
+    // independent of configured thresholds and exact-cycle/schema counters.
+    if (1..6).contains(&streak_file_churn) && !repeated && reread == target_paths {
+        streak_file_churn /= 2;
+        streak_error_sig /= 2;
     }
 
     // (d) Sliding-window interleaved schema/argument error governance over the last

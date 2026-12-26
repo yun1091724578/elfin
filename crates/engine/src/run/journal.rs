@@ -28,6 +28,7 @@ use std::time::Duration;
 const MAX_COMPACTED_SKILL_RECEIPTS: usize = 16;
 
 pub(crate) struct SessionJournal {
+    pub(super) controlled: Option<super::controlled::ControlledJournal>,
     session_id: String,
     store: Arc<dyn SessionStore>,
     coordinator: Arc<SessionCoordinator>,
@@ -60,6 +61,7 @@ impl SessionJournal {
         store_timeout: Duration,
     ) -> Self {
         Self {
+            controlled: None,
             session_id,
             store,
             coordinator,
@@ -105,12 +107,19 @@ impl SessionJournal {
         clock: &dyn Clock,
     ) -> EngineResult<()> {
         let store_ctx = self.call_ctx_for_budget(budget)?;
-        let loaded = match self.store.load_with_ctx(&self.session_id, &store_ctx).await {
-            Ok(Some(rec)) => rec,
-            Ok(None) => SessionRecord::default(),
-            Err(mut err) => {
-                err.message = format!("failed to load session: {}", err.message);
-                return Err(err);
+        let loaded = if let Some(control) = &mut self.controlled {
+            control
+                .snapshot
+                .take()
+                .ok_or_else(|| EngineError::protocol("controlled snapshot already consumed"))?
+        } else {
+            match self.store.load_with_ctx(&self.session_id, &store_ctx).await {
+                Ok(Some(rec)) => rec,
+                Ok(None) => SessionRecord::default(),
+                Err(mut err) => {
+                    err.message = format!("failed to load session: {}", err.message);
+                    return Err(err);
+                }
             }
         };
         self.persisted_version = loaded.version;
@@ -128,7 +137,9 @@ impl SessionJournal {
             self.invalidate_usage_checkpoint();
         }
         self.record.system_prompt = self.effective_system_prompt.clone();
-        self.repair_trailing_orphan_tool_calls(clock)?;
+        if self.controlled.is_none() {
+            self.repair_trailing_orphan_tool_calls(clock)?;
+        }
         self.retired_tool_call_ids.clear();
         self.compacted_skill_receipts.clear();
         self.rebuild_used_tool_call_ids();
@@ -261,7 +272,7 @@ impl SessionJournal {
                     ))],
                     true,
                     clock.now_ms(),
-                )));
+                ).with_error_kind(elfin_ir::ToolErrorKind::OutcomeUnknown)));
         }
         self.record.messages.push(Message::synthetic_user_text(
             "<turn_aborted reason=\"recovered_crash\">Previous turn ended unexpectedly before all tool results were persisted. Any tool marked TOOL_OUTCOME_UNKNOWN may have partially executed; verify current state before continuing.</turn_aborted>",
@@ -504,6 +515,9 @@ impl SessionJournal {
         let ctx = match self.call_ctx_for_budget(budget) {
             Ok(ctx) => ctx,
             Err(err) => {
+                if let Some(control) = &mut self.controlled {
+                    control.failed_write(false);
+                }
                 self.failed_steers.extend(steers);
                 return Err(err);
             }
@@ -635,11 +649,7 @@ impl SessionJournal {
             set_recovery: Some(self.record.recovery.clone()),
         };
         let store_ctx = StoreCallCtx::terminal(&self.lifecycle_cancel);
-        if let Ok(new_version) = self
-            .store
-            .append_with_ctx(&self.session_id, self.persisted_version, delta, &store_ctx)
-            .await
-        {
+        if let Ok(new_version) = self.append_delta(delta, &store_ctx).await {
             self.persisted_version = new_version;
             self.recovery_dirty = false;
             self.usage_checkpoint_dirty = false;
@@ -660,8 +670,26 @@ impl SessionJournal {
 
     /// Flush uncommitted delta `[persisted_len..]` + optional `system_prompt`/`compaction`/`usage_checkpoint` via CAS.
     pub(crate) async fn flush_delta(&mut self, budget: &BudgetGuard) -> EngineResult<()> {
-        let store_ctx = self.call_ctx_for_budget(budget)?;
+        let store_ctx = self.call_ctx_for_budget(budget).inspect_err(|_| {
+            if let Some(control) = &mut self.controlled {
+                control.failed_write(false);
+            }
+        })?;
         self.flush_delta_with_ctx(&store_ctx).await
+    }
+
+    async fn append_delta(
+        &mut self,
+        delta: SessionAppend,
+        ctx: &StoreCallCtx,
+    ) -> EngineResult<u64> {
+        if let Some(control) = &mut self.controlled {
+            control.append(self.persisted_version, delta, ctx).await
+        } else {
+            self.store
+                .append_with_ctx(&self.session_id, self.persisted_version, delta, ctx)
+                .await
+        }
     }
 
     async fn flush_delta_with_ctx(&mut self, store_ctx: &StoreCallCtx) -> EngineResult<()> {
@@ -703,8 +731,7 @@ impl SessionJournal {
             set_recovery,
         };
         let new_version = self
-            .store
-            .append_with_ctx(&self.session_id, self.persisted_version, delta, store_ctx)
+            .append_delta(delta, store_ctx)
             .await
             .map_err(|mut err| {
                 err.message = format!("failed to persist session state: {}", err.message);

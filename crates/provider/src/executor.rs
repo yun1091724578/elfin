@@ -745,7 +745,7 @@ async fn run_single_attempt(
             ProviderError::new(
                 ProviderErrorKind::Protocol,
                 "upstream stream ended (EOF) before protocol terminal event; partial output preserved",
-            ),
+            ).with_provider_code(Some("elfin.premature_stream_eof".into())),
             final_msg,
         ));
     }

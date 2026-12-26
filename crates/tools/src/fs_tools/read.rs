@@ -174,9 +174,8 @@ fn exec_read_file_inner(
     };
     let has_crlf = body.contains("\r\n");
 
-    let lines: Vec<&str> = body.lines().collect();
-
     if parsed.outline {
+        let lines: Vec<&str> = body.lines().collect();
         if lines.is_empty() {
             return ToolExecOutcome::Completed(
                 ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"))
@@ -214,7 +213,26 @@ fn exec_read_file_inner(
         );
     }
 
-    if lines.is_empty() {
+    // Count the whole file, but keep slices only for the requested page. Once the
+    // byte budget is exceeded, later shorter lines must not reopen the window.
+    let mut total = 0;
+    let mut page = Vec::new();
+    let mut page_bytes = 0usize;
+    let mut clipped_lines = 0;
+    for line in body.lines() {
+        total += 1;
+        if total < offset || page.len() >= limit || page_bytes > DEFAULT_READ_WINDOW_BYTES {
+            continue;
+        }
+        let (line, clipped) = format_read_line(line, line.len(), MAX_READ_LINE_BYTES);
+        page_bytes = page_bytes.saturating_add(line.len() + 8);
+        if page.is_empty() || page_bytes <= DEFAULT_READ_WINDOW_BYTES {
+            clipped_lines += usize::from(clipped);
+            page.push(line);
+        }
+    }
+
+    if total == 0 {
         let stamp = read_ledger.record(path.clone(), &meta, text.as_bytes());
         let fp = stamp.to_ir_fingerprint(rel.clone());
         let bom_tag = if has_bom { " | BOM" } else { "" };
@@ -234,7 +252,6 @@ fn exec_read_file_inner(
         );
     }
 
-    let total = lines.len();
     if offset > total {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "offset {offset} exceeds total line count ({total}) of `{rel}`"
@@ -244,18 +261,7 @@ fn exec_read_file_inner(
     let stamp = read_ledger.record(path.clone(), &meta, text.as_bytes());
     let fp = stamp.to_ir_fingerprint(rel.clone());
 
-    let start_idx = offset - 1;
-    let mut end_idx = start_idx.saturating_add(limit).min(total);
-    // Keep a single page compact in bytes so one read cannot consume the whole turn tool-output
-    // budget; the model can always page on with `offset`. Only shrink when the page is oversized.
-    let mut page_bytes = 0usize;
-    for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
-        page_bytes = page_bytes.saturating_add(line.len().min(MAX_READ_LINE_BYTES) + 8);
-        if page_bytes > DEFAULT_READ_WINDOW_BYTES && i > 0 {
-            end_idx = start_idx + i;
-            break;
-        }
-    }
+    let end_idx = offset - 1 + page.len();
     let mut tags = String::new();
     if has_crlf {
         tags.push_str(" | CRLF");
@@ -267,13 +273,10 @@ fn exec_read_file_inner(
     out.push_str(&format!(
         "[file: {rel} | lines {offset}-{end_idx} of {total}{tags}]\n"
     ));
-    for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-        out.push_str(&format!(
-            "{}: {}\n",
-            offset + idx,
-            truncate_line(line, MAX_READ_LINE_BYTES)
-        ));
+    for (idx, line) in page.iter().enumerate() {
+        out.push_str(&format!("{}: {}\n", offset + idx, line));
     }
+    append_clip_note(&mut out, clipped_lines);
     if end_idx < total {
         out.push_str(&format!(
             "[... {} more line(s); pass offset={} to continue]",
@@ -286,9 +289,9 @@ fn exec_read_file_inner(
             .with_details(&ToolResultDetails::ReadFile {
                 path: rel,
                 offset,
-                lines_returned: end_idx - start_idx,
+                lines_returned: page.len(),
                 total_lines: Some(total),
-                truncated: end_idx < total,
+                truncated: end_idx < total || clipped_lines > 0,
                 outline: false,
                 streamed: false,
                 file_bytes: None,
@@ -297,36 +300,86 @@ fn exec_read_file_inner(
     )
 }
 
+fn format_read_line(line: &str, logical_bytes: usize, max_bytes: usize) -> (String, bool) {
+    if logical_bytes <= max_bytes && line.len() <= max_bytes {
+        return (line.to_owned(), false);
+    }
+    let shown = truncate_line(line, max_bytes);
+    (
+        format!(
+            "{shown} ... [line truncated: showed {} of {logical_bytes} bytes]",
+            shown.len()
+        ),
+        true,
+    )
+}
+
+fn append_clip_note(out: &mut String, count: usize) {
+    if count > 0 {
+        out.push_str(&format!(
+            "[note: {count} line(s) exceeded {MAX_READ_LINE_BYTES} bytes and were truncated]\n"
+        ));
+    }
+}
+
+struct BoundedLine {
+    logical_bytes: usize,
+    ended_with_lf: bool,
+    ended_with_crlf: bool,
+}
+
 /// Read one line from `reader` in strictly bounded O(1) memory, retaining at most `keep_max_bytes`
 /// into `out` and streaming/discarding any excess tail bytes up to `\n` or EOF.
 fn read_bounded_line_bytes<R: std::io::BufRead>(
     reader: &mut R,
     keep_max_bytes: usize,
     out: &mut Vec<u8>,
-) -> std::io::Result<bool> {
+    first: bool,
+) -> std::io::Result<Option<BoundedLine>> {
     out.clear();
-    let mut saw_any = false;
+    let mut total = 0usize;
+    let mut prev = None;
+    let mut line = BoundedLine {
+        logical_bytes: 0,
+        ended_with_lf: false,
+        ended_with_crlf: false,
+    };
     loop {
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
-            return Ok(saw_any);
+            break;
         }
-        saw_any = true;
-        let (chunk, done) = match buf.iter().position(|&b| b == b'\n') {
-            Some(pos) => (&buf[..=pos], true),
-            None => (buf, false),
-        };
-        let remaining_cap = keep_max_bytes.saturating_sub(out.len());
-        if remaining_cap > 0 {
-            let take = chunk.len().min(remaining_cap);
-            out.extend_from_slice(&chunk[..take]);
+        let len = memchr::memchr(b'\n', buf).map_or(buf.len(), |i| i + 1);
+        let chunk = &buf[..len];
+        out.extend_from_slice(&chunk[..len.min(keep_max_bytes.saturating_sub(out.len()))]);
+        total = total.saturating_add(len);
+        line.ended_with_lf = chunk.last() == Some(&b'\n');
+        if line.ended_with_lf {
+            line.ended_with_crlf = if len == 1 {
+                prev == Some(b'\r')
+            } else {
+                chunk[len - 2] == b'\r'
+            };
         }
-        let consume_len = chunk.len();
-        reader.consume(consume_len);
-        if done {
-            return Ok(true);
+        prev = chunk.last().copied();
+        reader.consume(len);
+        if line.ended_with_lf {
+            break;
         }
     }
+    if total == 0 {
+        return Ok(None);
+    }
+    line.logical_bytes =
+        total - usize::from(line.ended_with_lf) - usize::from(line.ended_with_crlf);
+    if out.len() == total {
+        out.truncate(line.logical_bytes);
+    }
+    if first && out.starts_with(b"\xef\xbb\xbf") {
+        out.drain(..3);
+        line.logical_bytes -= 3;
+    }
+    Ok(Some(line))
 }
 
 /// Stream a bounded line window directly from an oversized UTF-8 file (> `max_file_bytes`)
@@ -376,6 +429,7 @@ fn read_file_streaming_window(
     let mut collected: Vec<(usize, String)> = Vec::new();
     let mut page_bytes = 0usize;
     let mut has_more = false;
+    let mut clipped_lines = 0;
 
     loop {
         if cur_line.is_multiple_of(256) && cancel.is_cancelled() {
@@ -384,17 +438,17 @@ fn read_file_streaming_window(
                 message: "read_file cancelled".to_string(),
             };
         }
-        let read_ok = match read_bounded_line_bytes(&mut reader, keep_line_cap, &mut raw_line) {
-            Ok(has_line) => has_line,
-            Err(e) => {
-                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                    "failed to read file: {e}"
-                )));
-            }
-        };
-        if !read_ok {
-            break;
-        }
+        let line =
+            match read_bounded_line_bytes(&mut reader, keep_line_cap, &mut raw_line, cur_line == 0)
+            {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) => {
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                        "failed to read file: {e}"
+                    )));
+                }
+            };
         cur_line += 1;
         if cur_line < offset {
             continue;
@@ -410,13 +464,9 @@ fn read_file_streaming_window(
                 )));
             }
         };
-        let mut trimmed = valid_bytes.trim_end_matches(['\r', '\n']);
-        if cur_line == 1 {
-            if let Some(stripped) = trimmed.strip_prefix('\u{feff}') {
-                trimmed = stripped;
-            }
-        }
-        let next_bytes = page_bytes.saturating_add(trimmed.len().min(MAX_READ_LINE_BYTES) + 8);
+        let (shown, clipped) =
+            format_read_line(valid_bytes, line.logical_bytes, MAX_READ_LINE_BYTES);
+        let next_bytes = page_bytes.saturating_add(shown.len() + 8);
         if collected.len() >= limit
             || (next_bytes > DEFAULT_READ_WINDOW_BYTES && !collected.is_empty())
         {
@@ -424,10 +474,8 @@ fn read_file_streaming_window(
             break;
         }
         page_bytes = next_bytes;
-        collected.push((
-            cur_line,
-            truncate_line(trimmed, MAX_READ_LINE_BYTES).to_owned(),
-        ));
+        clipped_lines += usize::from(clipped);
+        collected.push((cur_line, shown));
     }
 
     if collected.is_empty() {
@@ -442,6 +490,7 @@ fn read_file_streaming_window(
     for (line_no, text) in &collected {
         out.push_str(&format!("{line_no}: {text}\n"));
     }
+    append_clip_note(&mut out, clipped_lines);
     if has_more {
         out.push_str(&format!(
             "[... more lines follow; pass offset={} to continue]",
@@ -454,7 +503,7 @@ fn read_file_streaming_window(
             offset,
             lines_returned: collected.len(),
             total_lines: None,
-            truncated: has_more,
+            truncated: has_more || clipped_lines > 0,
             outline: false,
             streamed: true,
             file_bytes: Some(file_bytes),
@@ -1018,3 +1067,6 @@ fn collect_list_dir_entries(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

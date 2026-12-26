@@ -150,6 +150,7 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
 
     emit_poll(&mut turn, 1, "c1", true, None);
     emit_poll(&mut turn, 2, "c2", true, None);
+    assert!(!renderer.take_workspace_mutated());
     turn.on_event(&AgentEventEnvelope {
         v: 1,
         seq: 3,
@@ -177,6 +178,15 @@ fn proc_poll_collapses_only_consecutive_tui_running_polls_and_marks_nonzero_exit
         },
     });
     emit_poll(&mut turn, 5, "c3", false, Some(2));
+    assert!(renderer.take_workspace_mutated());
+    assert!(!renderer.take_workspace_mutated());
+    assert!(renderer
+        .folds()
+        .get(3)
+        .unwrap()
+        .detail_lines()
+        .join("\n")
+        .contains("error output:"));
     let _ = turn.finish();
     let out = io.0.lock().clone();
     assert!(
@@ -363,6 +373,7 @@ fn status_line_tracks_live_speed_reasoning_and_bg_count_across_turn_events() {
 }
 
 struct TtySteerIo {
+    steer_reads: Mutex<usize>,
     out: Mutex<String>,
     steer: Arc<crate::editor::LiveSteerState>,
 }
@@ -370,6 +381,7 @@ struct TtySteerIo {
 impl TtySteerIo {
     fn new() -> Self {
         Self {
+            steer_reads: Mutex::new(0),
             out: Mutex::new(String::new()),
             steer: Arc::new(crate::editor::LiveSteerState::new()),
         }
@@ -392,6 +404,7 @@ impl TerminalIo for TtySteerIo {
         Box::pin(async { Ok(None) })
     }
     fn live_steer(&self) -> Option<Arc<crate::editor::LiveSteerState>> {
+        *self.steer_reads.lock() += 1;
         Some(Arc::clone(&self.steer))
     }
 }
@@ -421,7 +434,7 @@ fn structured_tool_summaries_and_middle_truncated_burst_labels_are_preserved() {
         is_error: false,
         timestamp: 1,
     };
-    let (read_preview, _, _) =
+    let (read_preview, _, _, _) =
         telemetry::compose_tool_preview(&read_res, Some(&read_meta), "path=ignored".into(), 120);
     assert!(read_preview.contains("L120-389/2377"), "{read_preview}");
     assert!(
@@ -456,7 +469,7 @@ fn structured_tool_summaries_and_middle_truncated_burst_labels_are_preserved() {
         80,
     );
     assert!(raw_search.starts_with("query="), "{raw_search}");
-    let (search_preview, _, _) =
+    let (search_preview, _, _, _) =
         telemetry::compose_tool_preview(&search_res, Some(&search_meta), raw_search, 120);
     assert!(
         search_preview.contains("query=durationMs|durationMax"),
@@ -523,6 +536,79 @@ fn docked_live_steer_composer_renders_persistently_with_draft_and_queued_badge()
     let _ = turn.finish();
 }
 
+fn text_delta(seq: u64, delta: &str) -> AgentEventEnvelope {
+    AgentEventEnvelope {
+        v: 1,
+        seq,
+        ts_ms: seq,
+        session_id: "s".into(),
+        run_id: "r".into(),
+        event: AgentEvent::ModelEvent {
+            event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: delta.into(),
+            },
+            turn: 1,
+        },
+    }
+}
+
+#[test]
+fn non_immediate_deactivation_clears_inside_throttle_window() {
+    let io = Arc::new(TtySteerIo::new());
+    io.steer.set_active(true);
+    let renderer = Renderer::new(io.clone(), ResolvedUiMode::Tui, false, false, false);
+    let mut turn = renderer.start_turn();
+    turn.on_event(&text_delta(1, "finished\n"));
+    let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    io.steer.insert_str("draft");
+    turn.paint_progress(now);
+    assert!(replay_ansi_screen(&io.out.lock()).contains("draft"));
+    let before = io.out.lock().len();
+    io.steer.set_active(false);
+    turn.paint_progress(now + std::time::Duration::from_millis(1));
+    assert!(
+        io.out.lock()[before..].contains("\x1b[J"),
+        "stale region was not erased"
+    );
+    let screen = replay_ansi_screen(&io.out.lock());
+    assert!(
+        screen.contains("finished") && !screen.contains("draft"),
+        "{screen:?}"
+    );
+    io.out.lock().clear();
+    turn.paint_progress(now + std::time::Duration::from_millis(2));
+    assert!(
+        io.out.lock().is_empty(),
+        "region should only be cleared once"
+    );
+}
+
+#[test]
+fn active_deltas_skip_frame_construction_until_next_render() {
+    let io = Arc::new(TtySteerIo::new());
+    io.steer.set_active(true);
+    let renderer = Renderer::new(io.clone(), ResolvedUiMode::Tui, false, false, false);
+    let mut turn = renderer.start_turn();
+    // Anchor the throttle ahead of wall time to avoid timing assertions on a busy CI runner.
+    let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    turn.paint_progress(now);
+    io.out.lock().clear();
+    for seq in 1..=15 {
+        turn.on_event(&text_delta(seq, "x"));
+        let reads = *io.steer_reads.lock();
+        turn.paint_progress(now + std::time::Duration::from_millis(seq));
+        // A pending line guarantees a frame. Even the composer snapshot should be skipped.
+        assert_eq!(*io.steer_reads.lock(), reads);
+    }
+    assert!(io.out.lock().is_empty());
+    turn.paint_progress(now + std::time::Duration::from_millis(101));
+    assert!(io.out.lock().contains(&"x".repeat(15)));
+    io.steer.insert_str("immediate");
+    turn.paint_live_input();
+    assert!(io.out.lock().contains("immediate"));
+}
+
 #[test]
 fn subline_text_deltas_do_not_clear_docked_composer_and_deactivation_clears_stale_region() {
     let io = Arc::new(TtySteerIo::new());
@@ -561,6 +647,8 @@ fn subline_text_deltas_do_not_clear_docked_composer_and_deactivation_clears_stal
     io.steer.insert_str(&"a".repeat(600));
     let frame = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
         term_w_u16: 40,
+        term_h_u16: 24,
+        truncation: Default::default(),
         max_cols: 39,
         phase_lines: Vec::new(),
         pending_line: "",
@@ -631,7 +719,7 @@ fn multi_path_search_summary_does_not_cross_comma_middle_truncate() {
         is_error: false,
         timestamp: 1,
     };
-    let (preview, _, _) =
+    let (preview, _, _, _) =
         telemetry::compose_tool_preview(&res, Some(&meta), "query=roots".into(), 72);
     assert!(
         !preview.contains("/…/src"),
@@ -686,6 +774,8 @@ fn thinking_to_subline_text_immediately_repaints_docked_composer_and_handles_mid
     // Mid-UTF-8 synthetic cursor_byte inside CJK text must never panic in build_turn_live_frame.
     let frame = telemetry::build_turn_live_frame(telemetry::LiveFrameDraft {
         term_w_u16: 40,
+        term_h_u16: 24,
+        truncation: Default::default(),
         max_cols: 39,
         phase_lines: Vec::new(),
         pending_line: "",
@@ -708,4 +798,92 @@ fn thinking_to_subline_text_immediately_repaints_docked_composer_and_handles_mid
     .expect("panic-free frame");
     assert!(frame.lines[1].rows <= 4);
     let _ = turn.finish();
+}
+
+#[test]
+fn failed_shell_retains_only_redacted_arguments_and_bounded_diagnostic() {
+    let io = Arc::new(CaptureIo::default());
+    let renderer = Renderer::new(io.clone(), ResolvedUiMode::Tui, false, false, false);
+    let mut turn = renderer.start_turn();
+    let events=[AgentEvent::ModelEvent{turn:1,event:AssistantMessageEvent::ToolCallEnd{
+ id:"sh".into(),name:"shell".into(),content_index:0,raw_arguments:String::new(),parse_error:None,
+ arguments:serde_json::json!({"command":"cargo test","stdin":"raw input private","env":{"Authorization":"private-value"},"nested":[{"api-key":"nested-key"}]})
+ }},AgentEvent::ToolCallFinished{turn:1,metadata:None,result:elfin_ir::ToolResultMessage{
+ check:None,error_kind:None,tool_call_id:"sh".into(),tool_name:"shell".into(),
+ content:vec![elfin_ir::UserContent::text("exit_code: 101\n--- stdout ---\ninfo\n--- stderr ---\n0 errors\nfatal: compile\n"),elfin_ir::UserContent::text("中".repeat(4096))],
+ context_blocks:vec![],skill:None,file_reads:vec![],is_error:true,timestamp:0
+ }}];
+    for (seq, event) in events.into_iter().enumerate() {
+        turn.on_event(&AgentEventEnvelope {
+            v: 1,
+            seq: seq as u64 + 1,
+            ts_ms: 10,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            event,
+        });
+    }
+    let _ = turn.finish();
+    assert!(renderer.take_workspace_mutated());
+    let item = renderer.folds().get(1).unwrap();
+    let details = item.detail_lines().join("\n");
+    for value in ["raw input private", "private-value", "nested-key"] {
+        assert!(!details.contains(value), "{value}");
+    }
+    assert!(details.contains("error output:") && details.contains("diagnostic excerpt truncated"));
+    assert!(io.0.lock().contains("fatal: compile"));
+}
+
+#[test]
+fn confirmed_edits_survive_followups_until_an_unresolved_write_or_reset() {
+    let io = Arc::new(CaptureIo::default());
+    let renderer = Renderer::new(io.clone(), ResolvedUiMode::Tui, false, false, false);
+    let event = |event| AgentEventEnvelope {
+        v: 1,
+        seq: 1,
+        ts_ms: 1,
+        session_id: "s".into(),
+        run_id: "r".into(),
+        event,
+    };
+    let mut turn = renderer.start_turn();
+    turn.on_event(&event(AgentEvent::ToolCallFinished {
+        turn: 1,
+        result: elfin_ir::ToolResultMessage::new("w", "write_file", vec![], false, 1),
+        metadata: Some(
+            elfin_ir::ToolResultDetails::WriteFile {
+                path: "private.txt".into(),
+                created: true,
+                bytes: 1,
+                lines: Some(1),
+            }
+            .to_value(),
+        ),
+    }));
+    turn.finish();
+    renderer.start_turn().finish();
+    renderer.start_turn().finish();
+    renderer.show_review(None);
+    let shown = io.0.lock().clone();
+    assert!(
+        shown.contains("2 turn(s) ago") && shown.contains("private.txt"),
+        "{shown}"
+    );
+    let mut turn = renderer.start_turn();
+    turn.on_event(&event(AgentEvent::ToolCallStarted {
+        turn: 1,
+        tool_call_id: "pending".into(),
+        name: "delete_file".into(),
+    }));
+    turn.finish();
+    assert!(renderer.core.last_review.lock().has_uncertain_writes());
+    assert!(!renderer.core.last_review.lock().has_edits());
+    renderer.draft_undo();
+    assert!(io.0.lock().contains("git status"));
+    renderer.reset_session_display();
+    assert!(!renderer
+        .core
+        .last_review
+        .lock()
+        .should_replace_last_review());
 }

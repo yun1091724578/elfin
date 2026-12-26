@@ -361,12 +361,16 @@ impl SessionStore for InMemorySessionStore {
 /// [`elfin_contracts::SessionContractClient`] (zero silent fallback to in-memory storage).
 #[derive(Clone)]
 pub struct CorinSessionStore {
+    has_control: bool,
     ctx: Ctx,
 }
 
 impl CorinSessionStore {
     pub fn new(ctx: Ctx) -> Self {
-        Self { ctx }
+        Self {
+            has_control: ctx.get(elfin_ir::goal::SERVICE_KEY).is_some(),
+            ctx,
+        }
     }
 
     async fn call_session_client<T, F, Fut>(
@@ -395,7 +399,7 @@ impl CorinSessionStore {
     }
 }
 
-fn classify_session_call_error(method: &str, err: &corin::core::Error) -> EngineError {
+pub(crate) fn classify_session_call_error(method: &str, err: &corin::core::Error) -> EngineError {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
     while let Some(node) = current {
         if let Some(payload) = node.downcast_ref::<ErrorPayload>() {
@@ -415,6 +419,39 @@ fn classify_session_call_error(method: &str, err: &corin::core::Error) -> Engine
 }
 
 impl SessionStore for CorinSessionStore {
+    fn supports_control(&self) -> bool {
+        self.has_control && self.ctx.get(elfin_ir::goal::SERVICE_KEY).is_some()
+    }
+    fn check_ordinary(&self, id: &str, ctx: &StoreCallCtx) -> BoxFuture<EngineResult<()>> {
+        // Preserve old session@1-only backends. Never silently downgrade a
+        // mounted Session when its restricted service becomes unavailable.
+        if !self.has_control && self.ctx.get(elfin_ir::goal::SERVICE_KEY).is_none() {
+            return Box::pin(async { Ok(()) });
+        }
+        let req = SessionLoadRequest {
+            session_id: id.to_owned(),
+        };
+        let ctx = ctx.clone();
+        let client = elfin_contracts::SessionControlClient::new(&self.ctx)
+            .with_options(CallOptions::new().with_cancel(ctx.cancel.clone()));
+        Box::pin(async move {
+            run_store_op("ordinary", &ctx, async move {
+                if client
+                    .ordinary(req)
+                    .await
+                    .map_err(|e| classify_session_call_error("ordinary", &e))?
+                {
+                    Ok(())
+                } else {
+                    Err(EngineError::lifecycle_unavailable(
+                        "ordinary session access refused",
+                    ))
+                }
+            })
+            .await
+        })
+    }
+
     fn is_persistent(&self) -> bool {
         true
     }

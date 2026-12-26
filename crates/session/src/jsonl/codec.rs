@@ -361,7 +361,11 @@ pub fn encode_session_filename(session_id: &str) -> String {
 
 /// Minimal, zero-dependency FIPS 180-4 SHA-256 implementation for collision-resistant filenames
 /// and content-addressed artifact IDs.
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+const INITIAL_STATE: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -374,71 +378,138 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    msg.extend_from_slice(data);
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            chunk[4 * i],
+            chunk[4 * i + 1],
+            chunk[4 * i + 2],
+            chunk[4 * i + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *slot = slot.wrapping_add(delta);
+    }
+}
+
+fn finish(mut h: [u32; 8], tail: &[u8], len: u64) -> [u8; 32] {
+    let bit_len = len.wrapping_mul(8);
+    let mut msg = Vec::with_capacity((tail.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(tail);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let (chunks, _) = msg.as_chunks::<64>();
-    for chunk in chunks {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
+    for chunk in msg.as_chunks::<64>().0 {
+        compress(&mut h, chunk);
     }
-
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
         out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state = INITIAL_STATE;
+    let (blocks, tail) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
+    }
+    finish(state, tail, data.len() as u64)
+}
+
+/// Hash exactly the observed file length with a bounded buffer. A concurrent
+/// short read or unexpected extra byte invalidates the repair proof.
+pub(super) fn file_digest(
+    path: &Path,
+    len: u64,
+    c: &corin::core::CancelToken,
+) -> SessionStoreResult<[u8; 32]> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| map_io_err("open digest", path, e))?;
+    let mut buf = [0u8; 16384];
+    let mut left = len;
+    let mut state = INITIAL_STATE;
+    let mut tail = Vec::new();
+    while left > 0 {
+        if c.is_cancelled() {
+            return Err(SessionStoreError::Cancelled("digest cancelled".into()));
+        }
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])
+            .map_err(|e| map_io_err("hash session", path, e))?;
+        let (blocks, rest) = buf[..n].as_chunks::<64>();
+        for block in blocks {
+            compress(&mut state, block);
+        }
+        left -= n as u64;
+        if left == 0 {
+            tail.extend_from_slice(rest);
+            break;
+        }
+    }
+    if file
+        .read(&mut [0])
+        .map_err(|e| map_io_err("check EOF", path, e))?
+        != 0
+    {
+        return Err(SessionStoreError::Busy("journal changed".into()));
+    }
+    Ok(finish(state, &tail, len))
+}
+// A replacement can preserve both length and timestamps. Check the generation
+// under the session lock before trusting a cache hit. Fall back to the full
+// reader for oversized, missing or malformed headers.
+pub(super) fn matches_instance(path: &Path, id: &str, expected: Option<u64>) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    if BufReader::new(file.take(4096))
+        .read_line(&mut line)
+        .is_err()
+        || !line.ends_with('\n')
+    {
+        return false;
+    }
+    matches!(serde_json::from_str::<JournalLine>(&line),
+        Ok(JournalLine::Header { instance, session_id, v })
+            if session_id == id && instance == expected && v == JSONL_SCHEMA_VERSION)
 }
 
 #[cfg(test)]

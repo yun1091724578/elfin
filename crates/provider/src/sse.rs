@@ -93,19 +93,49 @@ impl SseParser {
     where
         F: FnMut(SseItem) -> Result<bool>,
     {
-        if chunk.is_empty() {
-            return Ok(());
-        }
+        self.push_each(chunk, true, &mut on_item)
+    }
 
-        // Process in bounded slices so `utf8_buf` never grows unboundedly on huge chunks.
+    fn push_each<F>(&mut self, chunk: &[u8], enforce_limits: bool, mut on_item: F) -> Result<()>
+    where
+        F: FnMut(SseItem) -> Result<bool>,
+    {
+        // Bound the fallback buffer even for a large, malformed chunk.
         const SLICE_CAP: usize = 64 * 1024;
         for slice in chunk.chunks(SLICE_CAP) {
+            if self.utf8_buf.is_empty() {
+                match std::str::from_utf8(slice) {
+                    Ok(valid) => {
+                        if !self.consume_decoded_each(valid, enforce_limits, &mut on_item)? {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(err) if err.error_len().is_none() => {
+                        let (prefix, tail) = slice.split_at(err.valid_up_to());
+                        if let Ok(valid) = std::str::from_utf8(prefix) {
+                            if !valid.is_empty()
+                                && !self.consume_decoded_each(
+                                    valid,
+                                    enforce_limits,
+                                    &mut on_item,
+                                )?
+                            {
+                                break;
+                            }
+                            self.utf8_buf.extend_from_slice(tail);
+                            continue;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            // Join split code points and preserve replacement characters for invalid bytes.
             self.utf8_buf.extend_from_slice(slice);
             let decoded = self.drain_valid_utf8();
-            if decoded.is_empty() {
-                continue;
-            }
-            if !self.consume_decoded_each(&decoded, true, &mut on_item)? {
+            if !decoded.is_empty()
+                && !self.consume_decoded_each(&decoded, enforce_limits, &mut on_item)?
+            {
                 break;
             }
         }
@@ -170,16 +200,7 @@ impl SseParser {
     /// Feed a raw byte chunk and return all complete SSE items parsed so far.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseItem> {
         let mut items = Vec::new();
-        if chunk.is_empty() {
-            return items;
-        }
-
-        self.utf8_buf.extend_from_slice(chunk);
-        let decoded = self.drain_valid_utf8();
-        if decoded.is_empty() {
-            return items;
-        }
-        let _ = self.consume_decoded_each(&decoded, false, |item| {
+        let _ = self.push_each(chunk, false, |item| {
             items.push(item);
             Ok(true)
         });
@@ -215,62 +236,52 @@ impl SseParser {
     where
         F: FnMut(SseItem) -> Result<bool>,
     {
-        let mut chars = decoded.chars().peekable();
-        if self.pending_lf {
-            self.pending_lf = false;
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+        let bytes = decoded.as_bytes();
+        let mut pos = usize::from(self.pending_lf && bytes.first() == Some(&b'\n'));
+        self.pending_lf = false;
+        while pos < bytes.len() {
+            let end = bytes[pos..]
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+                .map_or(bytes.len(), |n| pos + n);
+            let segment = &decoded[pos..end];
+            // Count raw bytes, including a first-line BOM, before parsing any field.
+            if enforce_limits
+                && self.line_buf.len().saturating_add(segment.len()) > self.max_line_bytes
+            {
+                self.line_buf.clear();
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    format!(
+                        "SSE line exceeded maximum allowed size of {} bytes",
+                        self.max_line_bytes
+                    ),
+                ));
             }
-        }
-
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\n' => {
-                    let mut line = std::mem::take(&mut self.line_buf);
-                    let res = self.process_line_inner(&line, enforce_limits);
-                    line.clear();
-                    if self.line_buf.capacity() < line.capacity() {
-                        self.line_buf = line;
-                    }
-                    if let Some(item) = res? {
-                        if !on_item(item)? {
-                            return Ok(false);
-                        }
-                    }
+            if end == bytes.len() {
+                self.line_buf.push_str(segment);
+                break;
+            }
+            pos = end + 1;
+            if bytes[end] == b'\r' {
+                self.pending_lf = pos == bytes.len();
+                if bytes.get(pos) == Some(&b'\n') {
+                    pos += 1;
                 }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    } else if chars.peek().is_none() {
-                        self.pending_lf = true;
-                    }
-                    let mut line = std::mem::take(&mut self.line_buf);
-                    let res = self.process_line_inner(&line, enforce_limits);
-                    line.clear();
-                    if self.line_buf.capacity() < line.capacity() {
-                        self.line_buf = line;
-                    }
-                    if let Some(item) = res? {
-                        if !on_item(item)? {
-                            return Ok(false);
-                        }
-                    }
-                }
-                other => {
-                    if enforce_limits
-                        && self.line_buf.len().saturating_add(other.len_utf8())
-                            > self.max_line_bytes
-                    {
-                        self.line_buf.clear();
-                        return Err(ProviderError::new(
-                            ProviderErrorKind::Protocol,
-                            format!(
-                                "SSE line exceeded maximum allowed size of {} bytes",
-                                self.max_line_bytes
-                            ),
-                        ));
-                    }
-                    self.line_buf.push(other);
+            }
+            let item = if self.line_buf.is_empty() {
+                self.process_line_inner(segment, enforce_limits)?
+            } else {
+                let mut line = std::mem::take(&mut self.line_buf);
+                line.push_str(segment);
+                let result = self.process_line_inner(&line, enforce_limits);
+                line.clear();
+                self.line_buf = line;
+                result?
+            };
+            if let Some(item) = item {
+                if !on_item(item)? {
+                    return Ok(false);
                 }
             }
         }
@@ -409,5 +420,87 @@ impl SseParser {
         let event = self.event_type.take();
         let id = self.last_id.as_deref().map(str::to_string);
         Some(SseEvent { event, data, id })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(value: &str) -> SseItem {
+        SseItem::Event(SseEvent {
+            data: value.into(),
+            event: None,
+            id: None,
+        })
+    }
+
+    #[test]
+    fn fixed_items_across_byte_splits_and_invalid_utf8() {
+        let stream = "\u{feff}: ping\r\ndata: 中😀\rdata: next\n\ndata: tail".as_bytes();
+        for checked in [true, false] {
+            for width in 1..=stream.len() {
+                let mut parser = SseParser::new();
+                let mut items = Vec::new();
+                for chunk in stream.chunks(width) {
+                    items.extend(if checked {
+                        parser.push_checked(chunk).unwrap()
+                    } else {
+                        parser.push(chunk)
+                    });
+                }
+                items.extend(if checked {
+                    parser.finish_checked().unwrap()
+                } else {
+                    parser.finish()
+                });
+                assert_eq!(
+                    items,
+                    [
+                        SseItem::Comment("ping".into()),
+                        data("中😀\nnext"),
+                        data("tail")
+                    ],
+                    "width={width}"
+                );
+            }
+            let mut parser = SseParser::new();
+            let bad = b"data: a\xffb\xe2\x82!\n\n";
+            let items = if checked {
+                parser.push_checked(bad).unwrap()
+            } else {
+                parser.push(bad)
+            };
+            assert_eq!(items, [data("a�b�!")]);
+        }
+    }
+
+    #[test]
+    fn borrowed_lines_and_incomplete_tail_do_not_buffer_the_chunk() {
+        let mut p = SseParser::new();
+        assert_eq!(p.push_checked(b"data: ok\r\r").unwrap(), [data("ok")]);
+        assert_eq!((p.utf8_buf.capacity(), p.line_buf.capacity()), (0, 0));
+        assert!(p.push_checked(b"data: a\r").unwrap().is_empty());
+        assert!(p.push_checked(b"").unwrap().is_empty());
+        assert!(p.push_checked(b"\ndata: \xf0\x9f\x98").unwrap().is_empty());
+        assert_eq!(p.utf8_buf, b"\xf0\x9f\x98");
+        assert_eq!(p.push_checked(b"\x80\r\r").unwrap(), [data("a\n😀")]);
+    }
+
+    #[test]
+    fn borrowed_limits_count_bom_and_event_separators_and_stop_at_callback() {
+        let mut p = SseParser::with_limits(6, 2);
+        assert!(p.push_checked(b"data:xx\n").is_err());
+        assert!(p.push_checked(b"\xef\xbb\xbfdata:x\n").is_err());
+        assert!(p.push_checked(b"data:x\ndata:y\n").is_err());
+        let mut seen = Vec::new();
+        p.push_checked_each(b"data:x\n\n: later\ndata:too long\n\n\xf0", |item| {
+            seen.push(item);
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(seen, [data("x")]);
+        assert!(p.utf8_buf.is_empty());
+        assert_eq!(p.push_checked(b"data:y\n\n").unwrap(), [data("y")]);
     }
 }

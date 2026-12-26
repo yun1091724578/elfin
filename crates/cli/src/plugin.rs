@@ -91,6 +91,7 @@ impl Plugin for CliPlugin {
 
     fn optional_inject(&self) -> Vec<String> {
         vec![
+            "driver@1".to_string(),
             PROVIDER_SERVICE_KEY.to_string(),
             WEB_SERVICE_KEY.to_string(),
             HOOKS_SERVICE_KEY.to_string(),

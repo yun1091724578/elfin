@@ -1,5 +1,7 @@
 pub use crate::editor::sanitize_terminal_text;
-use crate::editor::{char_display_width, display_width, format_section_rule};
+use crate::editor::{
+    char_display_width, display_width, format_section_rule, sanitize_terminal_text_cow,
+};
 
 pub struct MarkdownStreamRenderer {
     color: bool,
@@ -36,23 +38,23 @@ impl MarkdownStreamRenderer {
     }
 
     pub fn push(&mut self, delta: &str) -> String {
-        if delta.is_empty() {
-            return String::new();
-        }
-        let clean = sanitize_terminal_text(delta);
-        let norm = if clean.contains("\r\n") || clean.contains('\r') {
-            clean.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            clean
-        };
-        self.pending_line.push_str(&norm);
-
+        // Sanitize the entire delta first: an OSC sequence may span line breaks.
+        let clean = sanitize_terminal_text_cow(delta);
+        let mut rest = clean.as_ref();
         let mut out = String::new();
-        while let Some(nl_pos) = self.pending_line.find('\n') {
-            let line = self.pending_line[..nl_pos].to_string();
-            self.pending_line.drain(..=nl_pos);
-            self.process_line(&line, &mut out, true);
+        while let Some((line, tail)) = rest.split_once('\n') {
+            if self.pending_line.is_empty() {
+                self.process_line(line, &mut out, true);
+            } else {
+                let mut pending = std::mem::take(&mut self.pending_line);
+                pending.push_str(line);
+                self.process_line(&pending, &mut out, true);
+                pending.clear();
+                self.pending_line = pending;
+            }
+            rest = tail;
         }
+        self.pending_line.push_str(rest);
         out
     }
 
@@ -603,22 +605,20 @@ pub fn render_inline(input: &str, color: bool) -> String {
             }
         }
 
-        if bytes[i] == b'*' && !input[i..].starts_with("**") {
-            let next_ok = input[i + 1..].chars().next().is_some_and(|c| c != ' ');
-            if next_ok {
-                if let Some(rel_end) = find_closing_single_star(&input[i + 1..]) {
-                    let inner = &input[i + 1..i + 1 + rel_end];
-                    let rendered = render_inline(inner, color);
-                    if color {
-                        out.push_str("\x1b[3m");
-                        out.push_str(&rendered);
-                        out.push_str("\x1b[0m");
-                    } else {
-                        out.push_str(&rendered);
-                    }
-                    i += 1 + rel_end + 1;
-                    continue;
+        if bytes[i] == b'*' && can_open_single_star(input, i) {
+            if let Some(rel_end) = find_closing_single_star(&input[i + 1..]) {
+                let inner = &input[i + 1..i + 1 + rel_end];
+                let rendered = render_inline(inner, color);
+                if color {
+                    out.push_str("\x1b[3m");
+                    // A nested code span or bold run resets attributes on exit.
+                    out.push_str(&rendered.replace("\x1b[0m", "\x1b[0m\x1b[3m"));
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(&rendered);
                 }
+                i += 1 + rel_end + 1;
+                continue;
             }
         }
 
@@ -652,23 +652,70 @@ pub fn render_inline(input: &str, color: bool) -> String {
     out
 }
 
+// Developer-terminal emphasis boundaries: preserve globs, paths and ASCII
+// multiplication while allowing CJK intraword emphasis and sentence punctuation.
+fn is_escaped_at(s: &str, i: usize) -> bool {
+    s.as_bytes()[..i]
+        .iter()
+        .rev()
+        .take_while(|&&c| c == b'\\')
+        .count()
+        % 2
+        == 1
+}
+fn can_open_single_star(s: &str, i: usize) -> bool {
+    let prev = s[..i].chars().next_back();
+    let Some(next) = s[i + 1..].chars().next() else {
+        return false;
+    };
+    !is_escaped_at(s, i)
+        && !next.is_whitespace()
+        && !matches!(next, '*' | '/' | '\\' | '.')
+        && !matches!(prev, Some('/' | '\\' | '*'))
+        && !(next.is_ascii_alphanumeric() && prev.is_some_and(|c| c.is_ascii_alphanumeric()))
+        && (!next.is_ascii_punctuation()
+            || prev.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation()))
+}
+fn can_close_single_star(s: &str, i: usize) -> bool {
+    let Some(prev) = s[..i].chars().next_back() else {
+        return false;
+    };
+    let mut after = s[i + 1..].chars();
+    let next = after.next();
+    if next == Some('.')
+        && prev.is_ascii_alphanumeric()
+        && after.next().is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    !is_escaped_at(s, i)
+        && !prev.is_whitespace()
+        && !matches!(prev, '*' | '/' | '\\')
+        && !matches!(next, Some('/' | '\\' | '*'))
+        && !(prev.is_ascii_alphanumeric() && next.is_some_and(|c| c.is_ascii_alphanumeric()))
+        && (!prev.is_ascii_punctuation()
+            || next.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation()))
+}
 fn find_closing_single_star(s: &str) -> Option<usize> {
-    let mut idx = 0usize;
-    let bytes = s.as_bytes();
-    while idx < s.len() {
-        if bytes[idx] == b'*' {
-            let is_double = s[idx..].starts_with("**");
-            let prev_space = idx == 0 || s[..idx].ends_with(' ');
-            if !is_double && !prev_space {
-                return Some(idx);
-            }
-            if is_double {
-                idx += 2;
+    let mut i = 0;
+    while i < s.len() {
+        if matches!(s.as_bytes()[i], b'*' | b'`') && !is_escaped_at(s, i) {
+            if s[i..].starts_with('`') {
+                if let Some((j, _)) = s[i + 1..]
+                    .match_indices('`')
+                    .find(|(j, _)| !is_escaped_at(s, i + 1 + j))
+                {
+                    i += j + 2;
+                    continue;
+                }
+            } else if s[i..].starts_with("**") {
+                i += 2;
                 continue;
+            } else if s[i..].starts_with('*') && can_close_single_star(s, i) {
+                return Some(i);
             }
         }
-        let ch = s[idx..].chars().next()?;
-        idx += ch.len_utf8();
+        i += s[i..].chars().next()?.len_utf8();
     }
     None
 }
@@ -690,6 +737,90 @@ fn parse_markdown_link(s: &str) -> Option<(&str, &str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn developer_emphasis_in_plain_and_ansi() {
+        for color in [false, true] {
+            for literal in [
+                "src/*.rs and tests/*.rs",
+                "crates/*/src/*.rs",
+                "a*b + c*d",
+                "2*x + 3*y",
+                "foo*bar*baz",
+                "foo*(a) + bar*(b)",
+                r"\\*escaped?",
+                r"\*escaped*",
+                "*foo*.bar",
+                "src/**/*.rs",
+                r"C:\*.txt",
+            ] {
+                assert_eq!(render_inline(literal, color), literal);
+            }
+            for (input, plain) in [
+                ("This is *important*.", "This is important."),
+                ("*重点*。", "重点。"),
+                ("这是*重点*内容", "这是重点内容"),
+                ("(*note*)", "(note)"),
+                ("*hello `a*b` world*", "hello a*b world"),
+                (r"*literal \* star*", r"literal \* star"),
+                ("*hello* / *world*", "hello / world"),
+                ("**bold**", "bold"),
+                ("***both***", "both"),
+                ("*hello **bold** world*", "hello bold world"),
+            ] {
+                let result = render_inline(input, color);
+                assert_eq!(sanitize_terminal_text(&result), plain, "{input}");
+                assert_eq!(result.contains('\x1b'), color);
+            }
+        }
+        assert!(render_inline("*hello **bold** world*", true).contains("\x1b[0m\x1b[3m world"));
+        assert!(is_escaped_at(r"\*", 1));
+        assert!(!is_escaped_at(r"\\*", 2));
+    }
+    #[test]
+    fn streaming_preserves_large_blocks_and_long_unfinished_lines() {
+        let mut md = MarkdownStreamRenderer::with_width(false, 80);
+        let block = "hello 世界\n\n".repeat(4096);
+        assert!(matches!(
+            sanitize_terminal_text_cow(&block),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(md.push(&block), block);
+        for _ in 0..1024 {
+            assert!(md.push("abc中").is_empty());
+        }
+        assert_eq!(md.pending_line(), "abc中".repeat(1024));
+        assert_eq!(md.push("!\nend"), format!("{}!\n", "abc中".repeat(1024)));
+        assert_eq!(md.finish(), "end");
+    }
+
+    #[test]
+    fn chunk_boundaries_preserve_control_sequences_tables_and_fences() {
+        let mut actual = MarkdownStreamRenderer::with_width(true, 60);
+        let mut reference = MarkdownStreamRenderer::with_width(true, 60);
+        for delta in [
+            "a\r",
+            "\nb\rc\r\nx\x1b]0;hidden\nstill hidden\x07y\n| A",
+            " | B |\n| --- | --",
+            "- |\n| 中 | 2 |\n\n```rs\nlet x",
+            " = 1;\n``",
+            "`\nlast",
+        ] {
+            let mut expected = String::new();
+            reference
+                .pending_line
+                .push_str(&sanitize_terminal_text(delta));
+            let combined = std::mem::take(&mut reference.pending_line);
+            let mut lines = combined.split('\n');
+            reference.pending_line = lines.next_back().unwrap().to_owned();
+            for line in lines {
+                reference.process_line(line, &mut expected, true);
+            }
+            assert_eq!(actual.push(delta), expected);
+            assert_eq!(actual.pending_line(), reference.pending_line());
+        }
+        assert_eq!(actual.finish(), reference.finish());
+    }
 
     #[test]
     fn inline_markdown_renders_bold_code_italic_and_preserves_math_stars() {

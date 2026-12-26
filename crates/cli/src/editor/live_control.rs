@@ -3,7 +3,9 @@
 
 use super::guard::{RawModeGuard, SteerPromptGuard};
 use super::live_steer::{merge_pending_steer_draft, LiveSteerState};
-use super::terminal::should_treat_enter_as_paste_newline;
+use super::terminal::{
+    event_indicates_paste_followup, peek_non_release_with, should_treat_enter_as_paste_newline,
+};
 use super::text_util::{char_display_width, sanitize_terminal_text};
 use corin::core::sync::{Condvar, Mutex};
 use corin::core::CancelToken;
@@ -85,6 +87,12 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
         *g = val;
         sync.watcher_in_raw.1.notify_all();
     };
+    let mut pending = None;
+    let interrupted = || {
+        sync.paused.load(Ordering::Acquire)
+            || sync.stop.load(Ordering::Acquire)
+            || cancel.is_cancelled()
+    };
     let mut raw_guard: Option<RawModeGuard> = None;
     let mut last_char_at: Option<Instant> = None;
     let mut burst_chars: usize = 0;
@@ -120,12 +128,19 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
                 Err(_) => break,
             }
         }
-        match poll(Duration::from_millis(40)) {
+        match if pending.is_some() {
+            Ok(true)
+        } else {
+            poll(Duration::from_millis(40))
+        } {
             Ok(true) if !sync.paused.load(Ordering::Acquire) => {
                 let mut burst_buf = String::new();
                 let mut stop_watcher = false;
                 loop {
-                    match read() {
+                    if interrupted() {
+                        break;
+                    }
+                    match pending.take().map_or_else(read, Ok) {
                         Ok(Event::Resize(_, _)) => {
                             if let Some(live) = sync.live_steer {
                                 if !burst_buf.is_empty() {
@@ -136,7 +151,6 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
                             }
                         }
                         Ok(Event::Paste(text)) => {
-                            let now = Instant::now();
                             if let Some(live) = sync.live_steer {
                                 if sync.steer_tx.is_some() {
                                     if !burst_buf.is_empty() {
@@ -144,16 +158,15 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
                                         burst_buf.clear();
                                     }
                                     live.insert_str(&text);
-                                    last_char_at = Some(now);
-                                    burst_chars =
-                                        burst_chars.saturating_add(text.chars().count().max(4));
+                                    last_char_at = None;
+                                    burst_chars = 0;
                                 }
                             }
                         }
                         Ok(Event::Key(KeyEvent {
                             code,
                             modifiers,
-                            kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                            kind: kind @ (KeyEventKind::Press | KeyEventKind::Repeat),
                             ..
                         })) => {
                             let now = Instant::now();
@@ -183,25 +196,63 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
                                         }
                                         last_char_at = Some(now);
                                         burst_buf.push(ch);
-                                        if !poll(Duration::ZERO).unwrap_or(false) {
+                                        if interrupted()
+                                            || (pending.is_none()
+                                                && !poll(Duration::ZERO).unwrap_or(false))
+                                        {
                                             break;
                                         }
                                         continue;
                                     }
                                 }
                                 if code == KeyCode::Enter {
-                                    let has_queued = poll(Duration::ZERO).unwrap_or(false);
+                                    // Repeating Enter cannot confirm a clipped paste, even if
+                                    // more keys are queued. Leave those keys for the next read.
+                                    if kind == KeyEventKind::Repeat
+                                        && live.truncation_state()
+                                            != super::live_steer::SteerTruncationState::Normal
+                                    {
+                                        break;
+                                    }
+                                    let deadline = now + Duration::from_millis(10);
+                                    pending = match peek_non_release_with(
+                                        deadline,
+                                        Instant::now,
+                                        |d| {
+                                            if interrupted() {
+                                                Ok(false)
+                                            } else {
+                                                poll(d).map(|ready| ready && !interrupted())
+                                            }
+                                        },
+                                        read,
+                                    ) {
+                                        Ok(next) => next,
+                                        Err(_) => {
+                                            stop_watcher = true;
+                                            break;
+                                        }
+                                    };
+                                    if sync.stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+                                        break;
+                                    }
                                     let since =
                                         last_char_at.map(|t| now.saturating_duration_since(t));
-                                    if should_treat_enter_as_paste_newline(
-                                        has_queued,
-                                        burst_chars,
-                                        since,
-                                    ) {
+                                    let paste = pending.as_ref().map_or_else(
+                                        || {
+                                            should_treat_enter_as_paste_newline(
+                                                false,
+                                                burst_chars,
+                                                since,
+                                            )
+                                        },
+                                        event_indicates_paste_followup,
+                                    );
+                                    if paste {
                                         burst_buf.push(' ');
                                         last_char_at = Some(now);
                                         burst_chars = burst_chars.saturating_add(1);
-                                        if !has_queued {
+                                        if pending.is_none() {
                                             break;
                                         }
                                         continue;
@@ -213,7 +264,7 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
                                 }
                                 burst_chars = 0;
                                 last_char_at = None;
-                                if handle_docked_live_key(code, ctrl, alt, live, tx, cancel) {
+                                if handle_docked_live_key(code, ctrl, alt, kind, live, tx, cancel) {
                                     stop_watcher = true;
                                     break;
                                 }
@@ -259,7 +310,7 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
                     if sync.paused.load(Ordering::Acquire)
                         || sync.stop.load(Ordering::Acquire)
                         || cancel.is_cancelled()
-                        || !poll(Duration::ZERO).unwrap_or(false)
+                        || (pending.is_none() && !poll(Duration::ZERO).unwrap_or(false))
                     {
                         break;
                     }
@@ -278,7 +329,8 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
         }
     }
     if let Some(live) = sync.live_steer {
-        if let Some(draft) = live.take_draft() {
+        if let Some((draft, dropped)) = live.take_draft_with_truncation() {
+            live.record_draft_warning(dropped);
             if let Some(slot) = sync.pending_draft {
                 merge_pending_steer_draft(slot, draft);
             }
@@ -296,6 +348,7 @@ fn handle_docked_live_key(
     code: KeyCode,
     ctrl: bool,
     alt: bool,
+    kind: KeyEventKind,
     live: &LiveSteerState,
     steer_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     cancel: &CancelToken,
@@ -309,7 +362,7 @@ fn handle_docked_live_key(
             }
         }
         KeyCode::Enter => {
-            if let Some(msg) = live.take_submit() {
+            if let Some(msg) = live.take_submit_with_kind(kind != KeyEventKind::Press) {
                 let _ = steer_tx.send(msg);
             }
         }
@@ -527,4 +580,61 @@ pub fn read_secret_line_crossterm(cancel: &CancelToken) -> Result<Option<String>
     let _ = write!(out, "\r\n");
     let _ = out.flush();
     Ok(None)
+}
+
+#[cfg(test)]
+mod docked_tests {
+    use super::*;
+    #[test]
+    fn only_independent_presses_send_a_clipped_draft() {
+        let state = LiveSteerState::new();
+        state.load_draft(&"x".repeat(crate::editor::MAX_LIVE_STEER_BYTES + 3));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancelToken::new();
+        let enter = |kind| {
+            assert!(!handle_docked_live_key(
+                KeyCode::Enter,
+                false,
+                false,
+                kind,
+                &state,
+                &tx,
+                &cancel
+            ))
+        };
+        enter(KeyEventKind::Press);
+        enter(KeyEventKind::Repeat);
+        enter(KeyEventKind::Release);
+        assert!(rx.try_recv().is_err());
+        enter(KeyEventKind::Press);
+        assert_eq!(
+            rx.try_recv().unwrap().len(),
+            crate::editor::MAX_LIVE_STEER_BYTES
+        );
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn stopped_watcher_hands_off_draft_and_one_warning() {
+        let state = LiveSteerState::new();
+        let pending = Mutex::new(Some("x".repeat(crate::editor::MAX_LIVE_STEER_BYTES + 13)));
+        watch_interrupt_or_steer_crossterm(
+            &CancelToken::new(),
+            &LiveControlSync {
+                stop: &AtomicBool::new(true),
+                paused: &AtomicBool::new(false),
+                watcher_in_raw: &(Mutex::new(false), Condvar::new()),
+                stdin_lock: &Mutex::new(()),
+                steer_tx: None,
+                pending_draft: Some(&pending),
+                live_steer: Some(&state),
+            },
+        );
+        assert_eq!(
+            pending.lock().as_ref().unwrap().len(),
+            crate::editor::MAX_LIVE_STEER_BYTES
+        );
+        assert_eq!(state.take_draft_warning(), 13);
+        assert_eq!(state.take_draft_warning(), 0);
+        assert!(!state.is_active());
+    }
 }

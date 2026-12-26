@@ -707,3 +707,191 @@ for raw in sys.stdin:
     assert_eq!(list_calls.load(Ordering::Relaxed), 1);
     comp_app.close().await;
 }
+
+fn discovery_fixture(root: &std::path::Path, python: &str, name: &str) -> McpServerConfig {
+    let script = root.join("discovery.py");
+    std::fs::write(&script,r#"
+import json,sys,time,pathlib
+root=pathlib.Path(__file__).parent
+name=sys.argv[1]
+for line in sys.stdin:
+    msg=json.loads(line)
+    if 'id' not in msg: continue
+    method=msg["method"]
+    response={"jsonrpc":"2.0","id":msg["id"]}
+    if method=="initialize": response["result"]={}
+    elif method=="tools/list":
+        with (root/(name+".log")).open("a") as count: count.write("1\n")
+        if (root/"delay").exists(): time.sleep(.22)
+        if (root/"fail").exists():
+            response["error"]={"code":-1,"message":"offline-"+name}
+        else:
+            desc="different" if (root/(name+".changed")).exists() else "stable"
+            response["result"]={"tools":[{"name":"probe","description":desc,"inputSchema":{"type":"object"}}]}
+            if (root/"pages").exists() and "cursor" not in msg["params"]: response["result"]["nextCursor"]="second"
+    else:
+        response["result"]={"content":[{"type":"text","text":"routed-"+name}]}
+    print(json.dumps(response),flush=True)
+    if method=="tools/list" and (root/"exit").exists(): break
+"#).unwrap();
+    McpServerConfig {
+        name: name.into(),
+        command: python.into(),
+        args: vec![script.to_string_lossy().into_owned(), name.into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn mcp_discovery_shares_ipc_and_quarantine_never_cools_down() {
+    let Some(python) = find_python() else { return };
+    let dir = TempDirGuard::new("batch4_flight");
+    let root = &dir.0;
+    let service = McpToolsService::new(vec![
+        discovery_fixture(root, &python, "beta"),
+        discovery_fixture(root, &python, "alpha"),
+    ])
+    .unwrap();
+    std::fs::write(root.join("delay"), []).unwrap();
+    let cancelled = CancelToken::new();
+    let live = CancelToken::new();
+    let (first, second, _) = tokio::join!(
+        service.list_all(&cancelled),
+        service.list_all(&live),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cancelled.cancel();
+        }
+    );
+    assert!(first.is_err());
+    assert_eq!(second.unwrap()[0].definition.name, "alpha__probe");
+    assert_eq!(service.list_all(&live).await.unwrap().len(), 2);
+    let calls = || {
+        std::fs::read_to_string(root.join("alpha.log"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(calls(), 1);
+    service.invalidate_discovery_cache();
+    let (stale, _) = tokio::join!(service.list_all(&live), async {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        service.invalidate_discovery_cache();
+    });
+    assert!(stale.is_err());
+    std::fs::remove_file(root.join("delay")).unwrap();
+    assert_eq!(service.list_all(&live).await.unwrap().len(), 2);
+    assert_eq!(calls(), 3);
+    std::fs::write(root.join("alpha.changed"), []).unwrap();
+    service.invalidate_discovery_cache();
+    for _ in 0..2 {
+        let err = service.list_all(&live).await.unwrap_err();
+        assert!(err.to_string().contains("quarantined"), "{err}");
+    }
+    assert_eq!(calls(), 5);
+    service.close_all();
+    assert!(service.list_all(&live).await.is_err());
+}
+
+#[tokio::test]
+async fn composite_mcp_all_cooling_keeps_error_then_recovers_route() {
+    use corin::core::CallOptions;
+    let Some(python) = find_python() else { return };
+    let dir = TempDirGuard::new("batch4_recovery");
+    let root = &dir.0;
+    let svc = Arc::new(
+        McpToolsService::new(vec![
+            discovery_fixture(root, &python, "z"),
+            discovery_fixture(root, &python, "a"),
+        ])
+        .unwrap(),
+    );
+    let local = Arc::new(
+        ToolsService::new(
+            ToolsPluginConfig::default().with_workspace_root(root.to_string_lossy().into_owned()),
+        )
+        .unwrap(),
+    );
+    let app = App::new();
+    app.plugin(
+        Arc::new(
+            CompositeToolsPlugin::new(vec![])
+                .with_local_service(local)
+                .with_mcp_service(svc.clone()),
+        ),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let list = || {
+        app.root
+            .call_iface_with("tools@1", 1, "list", json!({}), CallOptions::new())
+    };
+    let call = || {
+        app.root.call_iface_with(
+            "tools@1",
+            1,
+            "execute",
+            json!({"tool_call_id":"probe","name":"a__probe","arguments":{}}),
+            CallOptions::new(),
+        )
+    };
+    assert!(list().await.unwrap().to_string().contains("a__probe"));
+    std::fs::write(root.join("fail"), []).unwrap();
+    svc.invalidate_discovery_cache();
+    let token = CancelToken::new();
+    let first = svc.list_all(&token).await.unwrap_err();
+    assert!(first.to_string().contains("offline-a"));
+    assert_eq!(svc.list_all(&token).await.unwrap_err(), first);
+    assert!(!list().await.unwrap().to_string().contains("a__probe"));
+    assert!(call().await.unwrap().to_string().contains("routed-a"));
+    std::fs::remove_file(root.join("fail")).unwrap();
+    assert_eq!(svc.list_all(&token).await.unwrap_err(), first);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(5050)).await;
+    assert!(list().await.unwrap().to_string().contains("a__probe"));
+    assert!(call().await.unwrap().to_string().contains("routed-a"));
+    app.close().await;
+}
+
+#[tokio::test]
+async fn paginated_discovery_shares_deadline_and_dead_children_lose_cache() {
+    let Some(python) = find_python() else { return };
+    let dir = TempDirGuard::new("batch4_deadline");
+    let root = &dir.0;
+    for flag in ["delay", "pages"] {
+        std::fs::write(root.join(flag), []).unwrap();
+    }
+    let configs = ["a", "b"].map(|name| McpServerConfig {
+        request_timeout_ms: 360,
+        ..discovery_fixture(root, &python, name)
+    });
+    let service = McpToolsService::new(configs.into()).unwrap();
+    let cancel = CancelToken::new();
+    let err = service.list_all(&cancel).await.unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    service.close_all();
+    for flag in ["delay", "pages"] {
+        std::fs::remove_file(root.join(flag)).unwrap();
+    }
+    let service = McpToolsService::new(vec![discovery_fixture(root, &python, "c")]).unwrap();
+    std::fs::write(root.join("exit"), []).unwrap();
+    let _ = service.list_all(&cancel).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    std::fs::remove_file(root.join("exit")).unwrap();
+    assert_eq!(service.list_all(&cancel).await.unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("c.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    service.close_all();
+}

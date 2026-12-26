@@ -38,6 +38,8 @@ pub(crate) enum RetryBackoffOutcome {
     Steered,
 }
 
+pub(crate) const PREMATURE_STREAM_EOF: &str = "elfin.premature_stream_eof";
+
 pub(crate) struct RecoveryInput<'a> {
     pub kind: &'a ProviderErrorKind,
     pub message: &'a str,
@@ -46,6 +48,7 @@ pub(crate) struct RecoveryInput<'a> {
     pub retry_after_ms: Option<u64>,
     pub partial: Option<&'a AssistantMessage>,
     pub answer_text_exposed: bool,
+    pub tool_calls_observed: bool,
     pub budget_aborted: bool,
     pub overflow_attempt: u32,
     pub transient_retry_attempt: u32,
@@ -134,6 +137,7 @@ pub(crate) fn classify_provider_error_recovery(
         retry_after_ms,
         partial,
         answer_text_exposed,
+        tool_calls_observed,
         budget_aborted,
         overflow_attempt,
         transient_retry_attempt,
@@ -158,8 +162,16 @@ pub(crate) fn classify_provider_error_recovery(
         // Provider@1 never retries after emitting content downstream; engine@1 owns withdrawing
         // the uncommitted partial turn (`TurnWithdrawn`) and retrying transient stream drops
         // (e.g. Idle timeout mid-reasoning or upstream disconnect) before any tool executes.
+        let thinking_eof = *kind == ProviderErrorKind::Protocol
+            && provider_code == Some(PREMATURE_STREAM_EOF)
+            && !tool_calls_observed
+            && partial.is_some_and(|p| {
+                p.content
+                    .iter()
+                    .all(|b| matches!(b, elfin_ir::ContentBlock::Thinking { .. }))
+            });
         if transient_retry_attempt < MAX_MID_STREAM_TRANSIENT_RETRIES
-            && kind.is_transient_transport_or_upstream(status)
+            && (thinking_eof || kind.is_transient_transport_or_upstream(status))
         {
             let next_attempt = transient_retry_attempt.saturating_add(1);
             if let Some(backoff) =
@@ -302,6 +314,7 @@ mod tests {
             retry_after_ms: None,
             partial: None,
             answer_text_exposed: false,
+            tool_calls_observed: false,
             budget_aborted: false,
             overflow_attempt: 0,
             transient_retry_attempt: 0,
@@ -338,6 +351,7 @@ mod tests {
                     retry_after_ms: None,
                     partial: None,
                     answer_text_exposed: false,
+                    tool_calls_observed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -360,6 +374,7 @@ mod tests {
                     retry_after_ms: None,
                     partial: None,
                     answer_text_exposed: false,
+                    tool_calls_observed: false,
                     budget_aborted: false,
                     overflow_attempt: MAX_OVERFLOW_RETRIES_HARD_CAP,
                     transient_retry_attempt: 0,
@@ -398,6 +413,7 @@ mod tests {
                     retry_after_ms: None,
                     partial: Some(&non_empty_partial),
                     answer_text_exposed: true,
+                    tool_calls_observed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -438,6 +454,7 @@ mod tests {
                     retry_after_ms: None,
                     partial: None,
                     answer_text_exposed: false,
+                    tool_calls_observed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -484,6 +501,7 @@ mod tests {
                     retry_after_ms: None,
                     partial: None,
                     answer_text_exposed: false,
+                    tool_calls_observed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,
@@ -569,6 +587,7 @@ mod tests {
                 retry_after_ms: None,
                 partial: Some(&thinking_partial),
                 answer_text_exposed: false,
+                tool_calls_observed: false,
                 budget_aborted: false,
                 overflow_attempt: 0,
                 transient_retry_attempt: 0,
@@ -607,6 +626,7 @@ mod tests {
                 retry_after_ms: None,
                 partial: Some(&thinking_partial),
                 answer_text_exposed: false,
+                tool_calls_observed: false,
                 budget_aborted: false,
                 overflow_attempt: 0,
                 transient_retry_attempt: MAX_MID_STREAM_TRANSIENT_RETRIES,
@@ -630,6 +650,7 @@ mod tests {
                 retry_after_ms: None,
                 partial: None,
                 answer_text_exposed: false,
+                tool_calls_observed: false,
                 budget_aborted: false,
                 overflow_attempt: 0,
                 transient_retry_attempt: 0,
@@ -641,6 +662,44 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(d_empty, RecoveryDecision::Fail);
+        let mut eof = RecoveryInput {
+            kind: &ProviderErrorKind::Protocol,
+            message: "early close",
+            status: None,
+            provider_code: Some(PREMATURE_STREAM_EOF),
+            retry_after_ms: None,
+            partial: Some(&thinking_partial),
+            answer_text_exposed: false,
+            tool_calls_observed: false,
+            budget_aborted: false,
+            overflow_attempt: 0,
+            transient_retry_attempt: 0,
+            remaining_wall_ms: Some(120_000),
+            strip_images: false,
+            strip_reasoning: false,
+            has_reasoning_effort: true,
+        };
+        assert!(matches!(
+            classify_provider_error_recovery(&eof, &mut ctx),
+            RecoveryDecision::RetryTransientMidStream { .. }
+        ));
+        eof.tool_calls_observed = true;
+        assert_eq!(
+            classify_provider_error_recovery(&eof, &mut ctx),
+            RecoveryDecision::Fail
+        );
+        eof.tool_calls_observed = false;
+        eof.answer_text_exposed = true;
+        assert_eq!(
+            classify_provider_error_recovery(&eof, &mut ctx),
+            RecoveryDecision::Fail
+        );
+        eof.answer_text_exposed = false;
+        eof.transient_retry_attempt = MAX_MID_STREAM_TRANSIENT_RETRIES;
+        assert_eq!(
+            classify_provider_error_recovery(&eof, &mut ctx),
+            RecoveryDecision::Fail
+        );
         // TimeoutPhase::Total or Protocol error mid-stream must NOT retry.
         for non_retryable in [
             ProviderErrorKind::Timeout {
@@ -658,6 +717,7 @@ mod tests {
                     retry_after_ms: None,
                     partial: Some(&thinking_partial),
                     answer_text_exposed: false,
+                    tool_calls_observed: false,
                     budget_aborted: false,
                     overflow_attempt: 0,
                     transient_retry_attempt: 0,

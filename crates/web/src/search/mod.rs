@@ -292,10 +292,15 @@ impl WebSearchCoordinator {
                     break;
                 }
                 if attempt == 0 {
-                    let sleep_for =
-                        RETRY_BACKOFF.min(share_deadline.saturating_duration_since(Instant::now()));
-                    if sleep_for.is_zero() {
+                    let remaining = share_deadline.saturating_duration_since(Instant::now());
+                    let Some(sleep_for) =
+                        search_retry_delay(last_failure.retry_after_ms, remaining)
+                    else {
+                        // Retryable throttling falls through even for authenticated providers.
                         break;
+                    };
+                    if sleep_for.is_zero() {
+                        continue;
                     }
                     tokio::select! {
                         biased;
@@ -307,4 +312,26 @@ impl WebSearchCoordinator {
         }
         Err(last_failure)
     }
+}
+
+const MAX_SEARCH_RETRY_AFTER_WAIT_MS: u64 = 10_000;
+fn search_retry_delay(ms: Option<u64>, remaining: Duration) -> Option<Duration> {
+    let Some(ms) = ms else {
+        return Some(RETRY_BACKOFF.min(remaining));
+    };
+    let wait = Duration::from_millis(ms);
+    (ms == 0
+        || (ms <= MAX_SEARCH_RETRY_AFTER_WAIT_MS
+            && wait.saturating_add(Duration::from_millis(500)) <= remaining))
+        .then_some(wait)
+}
+#[test]
+fn search_can_retry_immediately_or_skip_to_next_provider() {
+    assert_eq!(
+        search_retry_delay(Some(0), Duration::from_millis(1)),
+        Some(Duration::ZERO)
+    );
+    assert!(search_retry_delay(Some(10001), Duration::from_secs(30)).is_none());
+    assert!(search_retry_delay(Some(10000), Duration::from_millis(10500)).is_some());
+    assert!(search_retry_delay(Some(10000), Duration::from_millis(10499)).is_none());
 }

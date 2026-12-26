@@ -11,6 +11,7 @@ pub(crate) struct PartialAccumulator {
     blocks: BTreeMap<usize, ContentBlock>,
     saw_block_events: bool,
     exposed_answer_text: bool,
+    pub(crate) tool_calls_observed: bool,
 }
 
 fn blocks_have_visible_answer_text(blocks: &[ContentBlock]) -> bool {
@@ -21,6 +22,21 @@ fn blocks_have_visible_answer_text(blocks: &[ContentBlock]) -> bool {
 
 impl PartialAccumulator {
     pub(crate) fn on_event(&mut self, ev: &AssistantMessageEvent) {
+        // A later error snapshot may replace all accumulated content.
+        self.tool_calls_observed |= match ev {
+            AssistantMessageEvent::ToolCallStart { .. }
+            | AssistantMessageEvent::ToolCallDelta { .. }
+            | AssistantMessageEvent::ToolCallEnd { .. } => true,
+            AssistantMessageEvent::Start { partial }
+            | AssistantMessageEvent::Error { partial, .. }
+            | AssistantMessageEvent::Done {
+                message: partial, ..
+            } => partial
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolCall { .. })),
+            _ => false,
+        };
         match ev {
             AssistantMessageEvent::Start { partial } => {
                 if blocks_have_visible_answer_text(&partial.content) {
@@ -432,6 +448,7 @@ mod tests {
             &snap.content[2],
             ContentBlock::ToolCall { raw_arguments, .. } if raw_arguments == "{\"k\":1}"
         ));
+        assert!(acc.tool_calls_observed);
         assert_eq!(
             acc.streamed_text_chars(),
             "high-1024high-2048{\"k\":1}".len()

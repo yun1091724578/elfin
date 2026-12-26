@@ -1,7 +1,8 @@
 //! Validated patches use file-level publication and reverse compensation.
 //! No cross-file isolation or crash recovery is implied.
 use super::common::{
-    atomic_write_file, create_new_file_atomically, read_regular_file_bounded, ScopedReadLedger,
+    atomic_write_file, create_new_file_atomically_with_unix_mode, read_regular_file_bounded,
+    ScopedReadLedger,
 };
 use elfin_ir::{ToolExecutionOutput, ToolResultDetails};
 use std::{
@@ -14,17 +15,39 @@ pub(crate) struct Change {
     rel: String,
     before: Option<(Vec<u8>, fs::Permissions)>,
     after: Option<String>,
+    add_unix_mode: Option<u32>,
     hunks: usize,
     summary: String,
 }
 
 impl Change {
     pub(crate) fn add(target: PathBuf, rel: String, content: String) -> Self {
+        Self::add_with_unix_mode(target, rel, content, None)
+    }
+    pub(crate) fn unix_mode(permissions: &fs::Permissions) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some(permissions.mode() & 0o777)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = permissions;
+            None
+        }
+    }
+    pub(crate) fn add_with_unix_mode(
+        target: PathBuf,
+        rel: String,
+        content: String,
+        add_unix_mode: Option<u32>,
+    ) -> Self {
         let summary = format!("A {rel} ({} bytes)", content.len());
         Self {
             target,
             rel,
             before: None,
+            add_unix_mode,
             after: Some(content),
             hunks: 0,
             summary,
@@ -41,6 +64,7 @@ impl Change {
             target,
             rel,
             before: Some((bytes, permissions)),
+            add_unix_mode: None,
             after: None,
             hunks: 0,
             summary,
@@ -60,6 +84,7 @@ impl Change {
             target,
             rel,
             before: Some((bytes, permissions)),
+            add_unix_mode: None,
             after: Some(text),
             hunks,
             summary,
@@ -68,13 +93,17 @@ impl Change {
 
     fn publish(&self, dirs: &mut Vec<PathBuf>) -> io::Result<()> {
         if let Some((bytes, permissions)) = &self.before {
-            verify(&self.target, bytes, Some(permissions))?;
+            verify(&self.target, bytes, Some(permissions), None)?;
         } else if let Some(parent) = self.target.parent() {
             create_parents(parent, dirs)?;
         }
         match (&self.before, &self.after) {
             (_, None) => fs::remove_file(&self.target),
-            (None, Some(text)) => create_new_file_atomically(&self.target, text.as_bytes()),
+            (None, Some(text)) => create_new_file_atomically_with_unix_mode(
+                &self.target,
+                text.as_bytes(),
+                self.add_unix_mode,
+            ),
             (Some(_), Some(text)) => atomic_write_file(&self.target, text.as_bytes()),
         }
     }
@@ -85,24 +114,37 @@ impl Change {
                 &self.target,
                 text.as_bytes(),
                 self.before.as_ref().map(|(_, mode)| mode),
+                self.add_unix_mode,
             )?;
         }
         match (&self.before, &self.after) {
             (None, _) => fs::remove_file(&self.target),
             (Some((bytes, _)), Some(_)) => atomic_write_file(&self.target, bytes),
-            (Some((bytes, permissions)), None) => {
-                create_new_file_atomically(&self.target, bytes)?;
-                fs::set_permissions(&self.target, permissions.clone())
-            }
+            (Some((bytes, permissions)), None) => create_new_file_atomically_with_unix_mode(
+                &self.target,
+                bytes,
+                Self::unix_mode(permissions),
+            ),
         }
     }
 }
 
-fn verify(path: &Path, expected: &[u8], permissions: Option<&fs::Permissions>) -> io::Result<()> {
-    if path.symlink_metadata()?.is_file()
-        && matches!(read_regular_file_bounded(path,expected.len()),Ok((meta,current)) if current==expected && permissions.is_none_or(|p| *p==meta.permissions()))
-    {
-        return Ok(());
+fn verify(
+    path: &Path,
+    expected: &[u8],
+    permissions: Option<&fs::Permissions>,
+    added_mode: Option<u32>,
+) -> io::Result<()> {
+    if path.symlink_metadata()?.is_file() {
+        if let Ok((meta, current)) = read_regular_file_bounded(path, expected.len()) {
+            if current == expected
+                && permissions.is_none_or(|p| *p == meta.permissions())
+                && added_mode
+                    .is_none_or(|mode| Change::unix_mode(&meta.permissions()) == Some(mode))
+            {
+                return Ok(());
+            }
+        }
     }
     Err(io::Error::other(
         "file modified externally; inspect before retrying",
@@ -252,6 +294,27 @@ pub(crate) fn commit(
 mod tests {
     use super::super::common::ReadLedger;
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn moved_mode_is_verified_and_restore_strips_special_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("f");
+        let add = Change::add_with_unix_mode(p.clone(), "f".into(), "x".into(), Some(0o751));
+        add.publish(&mut vec![]).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(add.restore().is_err());
+        fs::remove_file(&p).unwrap();
+        Change::delete(
+            p.clone(),
+            "f".into(),
+            vec![1],
+            fs::Permissions::from_mode(0o7751),
+        )
+        .restore()
+        .unwrap();
+        assert_eq!(p.metadata().unwrap().permissions().mode() & 0o7777, 0o751);
+    }
     #[test]
     fn restores_changed_and_deleted_files_and_removes_created_parents() {
         let tmp = tempfile::tempdir().unwrap();

@@ -215,6 +215,10 @@ pub fn derive_model_compaction_lines(
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextWireProfile {
+    /// Limit a controlled projection to one billable summary, so a second
+    /// response can never mask missing usage from a failed first request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_summary_request: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -236,6 +240,7 @@ impl ContextWireProfile {
     /// Project only the non-secret cache-affecting options from a live [`WireStreamOptions`].
     pub fn from_wire_options(opts: &WireStreamOptions) -> Self {
         Self {
+            single_summary_request: false,
             reasoning_effort: opts.reasoning_effort,
             disable_reasoning: opts.disable_reasoning,
             temperature: opts.temperature,

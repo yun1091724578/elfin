@@ -36,6 +36,7 @@ pub const MAX_EXTRA_READ_ROOTS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceSandbox {
+    lease: Option<std::sync::Arc<crate::workspace_lease::WorkspaceLease>>,
     canonical_root: PathBuf,
     is_git_root: bool,
     extra_read_roots: Vec<PathBuf>,
@@ -78,7 +79,54 @@ fn canonicalize_extra_roots(
     Ok(canonical_extras)
 }
 
+/// Use link metadata so Windows junctions and non-symlink reparse tags also
+/// stay off the ordinary-file fast path.
+pub(crate) fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn slash_components(path: &Path) -> String {
+    let mut result = String::with_capacity(path.as_os_str().len());
+    for component in path.components() {
+        if !result.is_empty() {
+            result.push('/');
+        }
+        result.push_str(&component.as_os_str().to_string_lossy());
+    }
+    result
+}
+
 impl WorkspaceSandbox {
+    pub(crate) fn registered(mut self, private: bool) -> ToolsResult<Self> {
+        self.lease = Some(std::sync::Arc::new(if private {
+            let lease = crate::workspace_lease::WorkspaceLease::exclusive(&self.canonical_root)
+                .map_err(|e| ToolsError::Config(e.to_string()))?;
+            if self
+                .canonical_root
+                .join(".elfin-drive.owner")
+                .try_exists()
+                .unwrap_or(true)
+            {
+                return Err(ToolsError::Config("retained workspace".into()));
+            }
+            lease
+        } else {
+            crate::workspace_lease::WorkspaceLease::ordinary(
+                &self.canonical_root,
+                &self.extra_write_roots,
+                self.host_full_access,
+            )?
+        }));
+        Ok(self)
+    }
     pub fn new(workspace_root: impl AsRef<Path>) -> ToolsResult<Self> {
         Self::with_extra_read_roots(workspace_root, &[])
     }
@@ -115,6 +163,7 @@ impl WorkspaceSandbox {
             canonicalize_extra_roots("extra_write_roots", &canonical, extra_write_roots)?;
         let is_git_root = canonical.join(".git").exists();
         Ok(Self {
+            lease: None,
             canonical_root: canonical,
             is_git_root,
             extra_read_roots: canonical_reads,
@@ -248,11 +297,7 @@ impl WorkspaceSandbox {
         };
         match canonical_path.strip_prefix(root) {
             Ok(rel) if rel.as_os_str().is_empty() => String::new(),
-            Ok(rel) => rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
+            Ok(rel) => slash_components(rel),
             Err(_) => String::new(),
         }
     }
@@ -387,11 +432,7 @@ impl WorkspaceSandbox {
     pub fn display_rel(&self, canonical_path: &Path) -> String {
         match canonical_path.strip_prefix(&self.canonical_root) {
             Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-            Ok(rel) => rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
+            Ok(rel) => slash_components(rel),
             Err(_) => {
                 let raw = canonical_path.to_string_lossy();
                 elfin_fs::strip_verbatim_prefix_str(&raw).replace('\\', "/")

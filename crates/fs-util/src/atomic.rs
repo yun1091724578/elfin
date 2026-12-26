@@ -354,6 +354,27 @@ fn remove_temp_best_effort(tmp_path: &Path) {
 /// Falls back to [`open_private_create_new`] only when the underlying filesystem does not
 /// support hard links (`Unsupported` or `PermissionDenied`).
 pub fn create_exclusive_file_atomic(target: &Path, bytes: &[u8], fsync: bool) -> io::Result<()> {
+    create_exclusive_file_atomic_with_unix_mode(target, bytes, fsync, None)
+}
+
+/// Exclusive creation with optional ordinary Unix permission bits.
+/// Other platforms keep the private creation defaults.
+pub fn create_exclusive_file_atomic_with_unix_mode(
+    target: &Path,
+    bytes: &[u8],
+    fsync: bool,
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let apply_mode = |file: &fs::File| -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = (file, unix_mode);
+        Ok(())
+    };
     if fs::symlink_metadata(target).is_ok() {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
@@ -369,7 +390,7 @@ pub fn create_exclusive_file_atomic(target: &Path, bytes: &[u8], fsync: bool) ->
         if fsync {
             stage.sync_data()?;
         }
-        Ok(())
+        apply_mode(&stage)
     })();
     drop(stage);
 
@@ -403,7 +424,8 @@ pub fn create_exclusive_file_atomic(target: &Path, bytes: &[u8], fsync: bool) ->
                 if fsync {
                     direct.sync_data()?;
                 }
-                Ok(())
+                // Fallback exposes the private file before chmod. Either failure removes it.
+                apply_mode(&direct)
             })();
             drop(direct);
             if let Err(io_err) = direct_res {

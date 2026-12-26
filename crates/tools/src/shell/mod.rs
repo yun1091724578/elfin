@@ -19,7 +19,7 @@
 
 mod bg;
 mod cleanup;
-mod command;
+pub(crate) mod command;
 pub(crate) mod diagnostics;
 mod platform;
 pub(crate) mod sandbox_seam;
@@ -38,8 +38,8 @@ use command::{
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
 use corin_process::ManagedChild;
 use elfin_ir::{
-    SandboxStatusReport, ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind,
-    ToolResultDetails, ToolSpec, ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
+    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolResultDetails, ToolSpec,
+    ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
 };
 use platform::{
     decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams, format_shell_output,
@@ -311,7 +311,6 @@ pub(crate) async fn execute_shell_with_internal_env(
         session_id,
         cancel,
     } = run_ctx;
-    let sandbox_report = shell_sandbox.map(ShellExecutionBoundary::enforcement_report);
     let sink = match mode {
         ShellOutput::Display(sink) => sink,
         ShellOutput::Stdout => None,
@@ -548,15 +547,7 @@ pub(crate) async fn execute_shell_with_internal_env(
                 }
                 let streams =
                     collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
-                return completed_process(
-                    status,
-                    shell_prog,
-                    cwd_rel,
-                    started,
-                    streams,
-                    mode,
-                    sandbox_report.as_ref(),
-                );
+                return completed_process(status, shell_prog, cwd_rel, started, streams, mode);
             }
             Ok(None) => {
                 if let Some(max_temp_bytes) =
@@ -609,7 +600,6 @@ pub(crate) async fn execute_shell_with_internal_env(
                         started,
                         streams,
                         mode,
-                        sandbox_report.as_ref(),
                     );
                 }
                 let (stdout, stderr, _) =
@@ -645,7 +635,6 @@ pub(crate) async fn execute_shell_with_internal_env(
                         started,
                         streams,
                         mode,
-                        sandbox_report.as_ref(),
                     );
                 }
                 if let Some(max_temp_bytes) =
@@ -793,7 +782,6 @@ fn completed_process(
     started: Instant,
     (stdout, stderr, truncated): (String, String, bool),
     mode: ShellOutput<'_>,
-    sandbox_report: Option<&SandboxStatusReport>,
 ) -> ToolExecOutcome {
     let exit_code = status.code();
     let test_signal = diagnostics::observe(&stdout, &stderr);
@@ -812,7 +800,6 @@ fn completed_process(
             &stderr,
             program == "direct",
             test_signal,
-            sandbox_report,
         ),
     };
     let output = if status.success() {

@@ -787,7 +787,17 @@ fn shrink_extreme_messages_strictly_shrinks_medium_text_tool_calls_and_redacted_
             timestamp: 2,
         }),
     ];
+    let mut latest = Message::user_text("project guidance".repeat(500));
+    if let Message::User { content, .. } = &mut latest {
+        content.push(UserContent::text("latest request".repeat(500)));
+    }
+    msgs.push(latest.clone());
+    msgs.push(Message::synthetic_user_text(medium.clone(), 3));
     crate::prune::shrink_extreme_messages(&mut msgs, 1024);
+    assert_eq!(msgs[3], latest);
+    assert!(
+        matches!(&msgs[4],Message::User{content,..} if matches!(&content[0],UserContent::Text{text} if text.len()<medium.len()))
+    );
     if let Message::User { content, .. } = &msgs[0] {
         if let UserContent::Text { text } = &content[0] {
             assert!(
@@ -1043,58 +1053,34 @@ async fn compact_context_preserves_checkpoint_without_magic_run_id() {
     app.close().await;
 }
 
-#[test]
-fn summary_render_preserves_tool_result_head_tail_and_parallel_tool_calls() {
-    let head = "artifact: art_0123456789abcdef\nStarting pytest suite...";
-    let tail = "FAILED tests/test_auth.py::test_token_refresh - AssertionError: expected 200";
-    let big_output = format!("{head}\n{}\n{tail}", "middle log line\n".repeat(200));
-    let mut calls = Vec::new();
-    for i in 1..=5 {
-        let path = format!("crates/mod_{i}/src/file_{i}.rs");
-        calls.push(ContentBlock::ToolCall {
-            id: format!("tc_{i}"),
-            name: "edit_file".to_string(),
-            arguments: serde_json::json!({ "path": path, "old_string": "foo", "new_string": "bar" }),
-            raw_arguments: format!(r#"{{"path":"{path}","old_string":"foo","new_string":"bar"}}"#),
-            parse_error: None,
-            incomplete: false,
-        });
-    }
-    let mut content = vec![ContentBlock::Text {
-        text: "Applying five parallel edits across workspace modules.".to_string(),
-        phase: None,
-        item_id: None,
-        is_refusal: false,
-    }];
-    content.extend(calls);
-    let msgs = vec![
-        Message::Assistant(AssistantMessage {
-            content,
-            api: Api::AnthropicMessages,
-            provider: "anthropic".to_string(),
-            model: "claude".to_string(),
-            usage: Usage::default(),
-            stop_reason: StopReason::ToolUse,
-            error_message: None,
-            response_id: None,
-            timestamp: 1,
-        }),
-        Message::ToolResult(ToolResultMessage::new(
-            "tc_1",
-            "shell",
-            vec![UserContent::text(big_output)],
-            true,
-            2,
-        )),
+#[tokio::test]
+async fn overflow_keeps_current_request_out_of_summary_and_reports_zero_progress() {
+    let app = corin::core::App::new();
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig::default());
+    let cancel = CancelToken::new();
+    let request = Message::user_text("current request".repeat(1000));
+    let messages = vec![
+        Message::user_text("old".repeat(4096)),
+        request.clone(),
+        Message::synthetic_user_text("tail", 3),
     ];
-    let rendered = render_messages_for_summary(&msgs, 48_000);
-    assert!(rendered.contains("art_0123456789abcdef"), "{rendered}");
-    assert!(rendered.contains("test_token_refresh"), "{rendered}");
-    assert!(rendered.contains("B omitted"), "{rendered}");
-    for i in 1..=5 {
-        assert!(
-            rendered.contains(&format!("crates/mod_{i}/src/file_{i}.rs")),
-            "parallel tool call #{i} path dropped: {rendered}"
-        );
-    }
+    let prepared = policy
+        .on_context_overflow(base_view(&messages, &app.root, &cancel), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(prepared.context.messages.contains(&request));
+    assert!(prepared
+        .new_checkpoint
+        .is_none_or(|cp| cp.covered_until <= 1 && !cp.summary.contains("current request")));
+    let only = &messages[1..2];
+    let prepared = policy
+        .on_context_overflow(base_view(only, &app.root, &cancel), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.decision.stage, elfin_ir::CompactionStage::None);
+    assert_eq!(prepared.context.messages, only);
+    assert!(prepared.new_checkpoint.is_none());
+    app.close().await;
 }

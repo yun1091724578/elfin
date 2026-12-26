@@ -20,16 +20,15 @@ use crate::run::state::{FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::run::turn_context::{
     add_partial_usage, assemble_context, attach_ephemeral_turn_hint, emit_turn_withdrawn_if_needed,
-    record_partial_turn_usage, record_turn_usage, retry_context_after_overflow,
+    persist_assistant_if_non_empty, record_turn_usage, retry_context_after_overflow,
     settle_steered_turn, ContextStep, TurnContextEnv,
 };
-use crate::session::{Clock, SessionCoordinator};
-use corin::core::{CallOptions, Ctx};
-use elfin_contracts::ProviderContractClient;
+use crate::session::Clock;
+use corin::core::Ctx;
+
 use elfin_ir::{
     context_request_fingerprint, AgentEvent, AssistantMessage, AssistantMessageEvent,
-    BudgetExceededReason, CompactionStage, Context, ModelRef, ProviderCallRequest,
-    ProviderErrorKind, StopReason, WireStreamOptions,
+    BudgetExceededReason, CompactionStage, Context, ProviderErrorKind, StopReason,
 };
 
 /// Bound the wait for normal close after Done or transport failure after Error.
@@ -41,105 +40,9 @@ const MAX_THINKING_TRUNCATION_RECOVERIES: u32 = 2;
 
 const THINKING_TRUNCATED_RECOVERY_HINT: &str = "<thinking_truncated>Your previous response exhausted the output token limit during internal reasoning before emitting a tool call or visible answer. Keep your reasoning brief and directly emit your next tool call or concise final response.</thinking_truncated>";
 
-pub(crate) struct ProviderFailure {
-    kind: ProviderErrorKind,
-    message: String,
-    status: Option<u16>,
-    provider_code: Option<String>,
-    retry_after_ms: Option<u64>,
-    partial: Option<AssistantMessage>,
-    withdrawn_chars: usize,
-    answer_text_exposed: bool,
-    from_error_event: bool,
-}
-
-pub(crate) enum ProviderStreamOutcome {
-    Done(AssistantMessage),
-    ProviderError(ProviderFailure),
-    Steered {
-        withdrawn_chars: usize,
-        llm_called: bool,
-    },
-    Cancelled {
-        partial: Option<AssistantMessage>,
-        withdrawn_chars: usize,
-    },
-    WallTimeExceeded {
-        withdrawn_chars: usize,
-    },
-}
-
-pub(crate) struct TurnCallParams<'a> {
-    pub(crate) session_id: &'a str,
-    pub(crate) coordinator: &'a SessionCoordinator,
-    pub(crate) model_alias: Option<&'a str>,
-    pub(crate) provider_options: &'a WireStreamOptions,
-    pub(crate) correlation_id: Option<&'a str>,
-    pub(crate) turn: u32,
-}
-
-fn open_provider_stream(
-    ctx: &Ctx,
-    params: &TurnCallParams<'_>,
-    context: &Context,
-    state: &RunState,
-) -> std::result::Result<corin::core::AsyncStream, Box<ProviderStreamOutcome>> {
-    if state.budget.is_cancelled() {
-        return Err(Box::new(ProviderStreamOutcome::Cancelled {
-            partial: None,
-            withdrawn_chars: 0,
-        }));
-    }
-    if state.budget.is_wall_time_expired() {
-        return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded {
-            withdrawn_chars: 0,
-        }));
-    }
-    let mut effective_options = params.provider_options.clone();
-    if effective_options.max_tokens.is_none() {
-        effective_options.max_tokens = state.model_max_output_tokens;
-    }
-    if state.strip_reasoning {
-        effective_options.reasoning_effort = None;
-        effective_options.disable_reasoning = true;
-    }
-    let call_req = ProviderCallRequest {
-        model: params.model_alias.map(|s| ModelRef::Alias(s.to_string())),
-        context: context.clone(),
-        options: effective_options,
-    };
-
-    let mut call_opts = CallOptions::new().with_cancel(state.budget.cancel_token().clone());
-    if let Some(cid) = params.correlation_id {
-        call_opts = call_opts.with_correlation_id(cid);
-    }
-    let open_res = ProviderContractClient::new(ctx)
-        .with_options(call_opts)
-        .stream(call_req);
-    open_res.map_err(|err| {
-        if state.budget.is_cancelled() {
-            return Box::new(ProviderStreamOutcome::Cancelled {
-                partial: None,
-                withdrawn_chars: 0,
-            });
-        }
-        if state.budget.is_wall_time_expired() {
-            return Box::new(ProviderStreamOutcome::WallTimeExceeded { withdrawn_chars: 0 });
-        }
-        let classified = classify_provider_call_error(&err);
-        Box::new(ProviderStreamOutcome::ProviderError(ProviderFailure {
-            kind: classified.kind,
-            message: classified.message,
-            status: classified.status,
-            provider_code: classified.provider_code,
-            retry_after_ms: classified.retry_after_ms,
-            partial: None,
-            withdrawn_chars: 0,
-            answer_text_exposed: false,
-            from_error_event: false,
-        }))
-    })
-}
+use super::provider_stream::{
+    open_provider_stream, ProviderFailure, ProviderStreamOutcome, TurnCallParams,
+};
 
 pub(crate) async fn call_provider_turn(
     ctx: &Ctx,
@@ -265,6 +168,7 @@ pub(crate) async fn call_provider_turn(
                     partial: failure.partial,
                     withdrawn_chars: failure.withdrawn_chars,
                     answer_text_exposed: failure.answer_text_exposed,
+                    tool_calls_observed: failure.tool_calls_observed,
                     from_error_event: false,
                 }),
                 Ok(Some(_)) => ProviderStreamOutcome::ProviderError(ProviderFailure {
@@ -277,6 +181,7 @@ pub(crate) async fn call_provider_turn(
                     partial: failure.partial,
                     withdrawn_chars: failure.withdrawn_chars,
                     answer_text_exposed: failure.answer_text_exposed,
+                    tool_calls_observed: failure.tool_calls_observed,
                     from_error_event: false,
                 }),
             };
@@ -329,6 +234,7 @@ pub(crate) async fn call_provider_turn(
                         partial: acc.snapshot(StopReason::Error, clock),
                         withdrawn_chars,
                         answer_text_exposed: acc.has_exposed_answer_text(),
+                        tool_calls_observed: acc.tool_calls_observed,
                         from_error_event: false,
                     });
                 }
@@ -370,6 +276,7 @@ async fn handle_provider_stream_item(
                         partial,
                         withdrawn_chars: acc.streamed_text_chars(),
                         answer_text_exposed: acc.has_exposed_answer_text(),
+                        tool_calls_observed: acc.tool_calls_observed,
                         from_error_event: false,
                     }));
                 }
@@ -403,18 +310,15 @@ async fn handle_provider_stream_item(
                     partial,
                     ..
                 } => {
-                    let has_usage = partial.usage.prompt_tokens() > 0
-                        || partial.usage.output > 0
-                        || partial.usage.cost.is_some();
-                    if !*usage_recorded && has_usage {
-                        record_partial_turn_usage(state, &partial.usage);
-                        *usage_recorded = true;
-                    }
                     let effective_partial = if partial.content.is_empty() {
                         acc.snapshot(StopReason::Error, clock).or(Some(partial))
                     } else {
                         Some(partial)
                     };
+                    if !*usage_recorded {
+                        add_partial_usage(state, &effective_partial);
+                        *usage_recorded = true;
+                    }
                     Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                         kind: error,
                         message,
@@ -424,6 +328,7 @@ async fn handle_provider_stream_item(
                         partial: effective_partial,
                         withdrawn_chars: acc.streamed_text_chars(),
                         answer_text_exposed: acc.has_exposed_answer_text(),
+                        tool_calls_observed: acc.tool_calls_observed,
                         from_error_event: true,
                     }))
                 }
@@ -441,11 +346,12 @@ async fn handle_provider_stream_item(
                 message: "provider@1 stream ended (EOF) without terminal Done/Error event"
                     .to_string(),
                 status: None,
-                provider_code: None,
+                provider_code: Some(crate::run::recovery::PREMATURE_STREAM_EOF.into()),
                 retry_after_ms: None,
                 partial,
                 withdrawn_chars: acc.streamed_text_chars(),
                 answer_text_exposed: acc.has_exposed_answer_text(),
+                tool_calls_observed: acc.tool_calls_observed,
                 from_error_event: false,
             }))
         }
@@ -459,7 +365,11 @@ async fn handle_provider_stream_item(
             let answer_text_exposed = acc.has_exposed_answer_text();
             let partial = acc.snapshot(stop_reason, clock);
             if !*usage_recorded {
-                add_partial_usage(state, &partial);
+                if partial.is_some()
+                    || corin::core::to_error_payload(err.as_ref()).certainty != "not_executed"
+                {
+                    add_partial_usage(state, &partial);
+                }
                 *usage_recorded = true;
             }
             if state.budget.is_cancelled() {
@@ -478,6 +388,7 @@ async fn handle_provider_stream_item(
                 partial,
                 withdrawn_chars,
                 answer_text_exposed,
+                tool_calls_observed: acc.tool_calls_observed,
                 from_error_event: false,
             }))
         }
@@ -666,6 +577,7 @@ pub(crate) async fn run_one_turn(
                 partial,
                 withdrawn_chars,
                 answer_text_exposed,
+                tool_calls_observed,
                 ..
             }) => {
                 // Recovery would start another request. Do not bypass admission
@@ -691,6 +603,7 @@ pub(crate) async fn run_one_turn(
                         retry_after_ms,
                         partial: partial.as_ref(),
                         answer_text_exposed,
+                        tool_calls_observed,
                         budget_aborted: state.budget.is_aborted(),
                         overflow_attempt,
                         transient_retry_attempt,
@@ -777,7 +690,7 @@ pub(crate) async fn run_one_turn(
                         )
                         .await
                         {
-                            ContextStep::Ready(Some((
+                            ContextStep::Ready(Ok((
                                 prepared,
                                 used_attempt,
                                 next_level,
@@ -847,11 +760,11 @@ pub(crate) async fn run_one_turn(
                                 context = next_ctx;
                                 continue;
                             }
-                            ContextStep::Ready(None) => {
+                            ContextStep::Ready(Err(reason)) => {
                                 return TurnDirective::Failed {
                                     error: EngineError::from_provider(
                                         ProviderErrorKind::ContextLengthExceeded,
-                                        message,
+                                        reason.explain(message),
                                     ),
                                     partial,
                                 };
@@ -1040,7 +953,9 @@ async fn complete_turn(
                 }
             }
         }
-        RouteAction::RecoverTruncatedThinking => {
+        action @ (RouteAction::RecoverTruncatedThinking
+        | RouteAction::RecoverSilentThinkingStop) => {
+            let silent = action == RouteAction::RecoverSilentThinkingStop;
             if state.budget.can_continue_turn()
                 && state.consecutive_thinking_truncations < MAX_THINKING_TRUNCATION_RECOVERIES
             {
@@ -1049,16 +964,41 @@ async fn complete_turn(
                     .content
                     .iter()
                     .map(|b| match b {
-                        elfin_ir::ContentBlock::Thinking { thinking, .. } => thinking.len(),
-                        elfin_ir::ContentBlock::Text { text, .. } => text.len(),
+                        elfin_ir::ContentBlock::Thinking { thinking, .. } => {
+                            thinking.chars().count()
+                        }
+                        elfin_ir::ContentBlock::Text { text, .. } => text.chars().count(),
                         _ => 0,
                     })
                     .sum();
-                emit_turn_withdrawn_if_needed(turn, "thinking_truncated", withdrawn_chars, state)
-                    .await;
-                state.pending_ephemeral_turn_hint =
-                    Some(THINKING_TRUNCATED_RECOVERY_HINT.to_string());
+                emit_turn_withdrawn_if_needed(
+                    turn,
+                    if silent {
+                        "thinking_only_stop"
+                    } else {
+                        "thinking_truncated"
+                    },
+                    withdrawn_chars,
+                    state,
+                )
+                .await;
+                state.pending_ephemeral_turn_hint = Some(if silent {
+                    "Your previous response stopped after internal reasoning. Emit a visible answer or the required tool call now.".to_string()
+                } else {
+                    THINKING_TRUNCATED_RECOVERY_HINT.to_string()
+                });
                 return TurnDirective::Continue;
+            }
+            if silent {
+                return TurnDirective::Failed {
+                    error: EngineError::from_provider(
+                        ProviderErrorKind::EmptyResponse {
+                            reason: elfin_ir::EmptyResponseReason::NoContent,
+                        },
+                        "Provider stopped after reasoning without a visible answer or tool call.",
+                    ),
+                    partial: None,
+                };
             }
             state.consecutive_thinking_truncations = 0;
             match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
@@ -1081,19 +1021,5 @@ async fn complete_turn(
             state.consecutive_thinking_truncations = 0;
             run_tool_phase(env, turn, msg, complete_calls, state).await
         }
-    }
-}
-
-async fn persist_assistant_if_non_empty(
-    journal: &mut crate::run::journal::SessionJournal,
-    msg: &AssistantMessage,
-    budget: &crate::budget::BudgetGuard,
-) -> crate::error::EngineResult<()> {
-    if !msg.content.is_empty() {
-        journal
-            .commit_and_persist_assistant(msg.clone(), budget)
-            .await
-    } else {
-        journal.flush_delta(budget).await
     }
 }
