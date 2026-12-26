@@ -4,6 +4,8 @@
 mod path;
 mod readonly;
 mod shell;
+mod shell_args;
+mod shell_download;
 mod shell_lex;
 #[cfg(test)]
 mod tests;
@@ -31,7 +33,7 @@ use shell::{
     ExtractedShellPayload, MAX_INTERPRETER_NESTING_DEPTH,
 };
 use shell_lex::{
-    extract_shell_argv, is_inert_single_shell_command,
+    extract_effective_direct_argv, extract_shell_argv, is_inert_single_shell_command,
     split_shell_subcommands_with_dialects_checked, strip_trailing_fd_dup, tokenize_shell_segment,
     tokenize_shell_segment_with_dialect, ShellDialect,
 };
@@ -89,36 +91,28 @@ pub fn check_hard_deny_with_workspace(
     }
 
     if matches!(tool_name, "shell" | "proc_start") {
-        match extract_shell_argv(arguments) {
-            Some(Err(msg)) => {
-                return Some(("hard_deny.malformed_argv".to_string(), msg.to_string()));
-            }
-            Some(Ok(argv)) => {
-                if let Some(program) = arguments.get("command").and_then(Value::as_str) {
-                    if let Some(hit) = check_hard_deny_direct_argv(
-                        program,
-                        &argv,
-                        cwd_norm.as_deref(),
-                        extra_deny_paths,
-                        workspace_root,
-                    ) {
-                        return Some(hit);
-                    }
-                }
-            }
-            None => {
-                if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
-                    if let Some(hit) = check_hard_deny_shell_command(
-                        cmd,
-                        cwd_norm.as_deref(),
-                        extra_deny_paths,
-                        workspace_root,
-                    ) {
-                        return Some(hit);
-                    }
-                }
-            }
-        }
+        let has_env_overrides = arguments
+            .get("env")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        return match extract_effective_direct_argv(arguments) {
+            Some(Err(msg)) => Some(("hard_deny.malformed_argv".to_string(), msg.to_string())),
+            Some(Ok(norm)) => check_hard_deny_direct_argv(
+                &norm.program,
+                &norm.argv,
+                cwd_norm.as_deref(),
+                extra_deny_paths,
+                workspace_root,
+                has_env_overrides,
+            ),
+            None => check_hard_deny_shell_command(
+                arguments.get("command")?.as_str()?,
+                cwd_norm.as_deref(),
+                extra_deny_paths,
+                workspace_root,
+                has_env_overrides,
+            ),
+        };
     }
 
     None
@@ -527,15 +521,15 @@ pub fn rule_matches_with_workspace(
         {
             return false;
         }
-        match extract_shell_argv(arguments) {
+        match extract_effective_direct_argv(arguments) {
             Some(Err(_)) => return false,
-            Some(Ok(argv)) => {
-                let Some(program) = arguments.get("command").and_then(Value::as_str) else {
+            Some(Ok(norm)) => {
+                if is_allow && !norm.explicit_command {
                     return false;
-                };
-                let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
-                tokens.push(program.trim());
-                tokens.extend(argv.iter().map(String::as_str));
+                }
+                let mut tokens: Vec<&str> = Vec::with_capacity(1 + norm.argv.len());
+                tokens.push(norm.program.trim());
+                tokens.extend(norm.argv.iter().map(String::as_str));
                 if matches_command_prefix_tokens(&tokens, &want, !is_allow) {
                     return true;
                 }

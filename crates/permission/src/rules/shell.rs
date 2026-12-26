@@ -7,8 +7,10 @@
 use super::path::{
     compose_cwd_path, match_sensitive_path_with_workspace, normalize_path_for_match,
 };
+use super::shell_args::audit_command_sensitive_args;
+use super::shell_download::{check_download_to_interpreter_hard_deny, ShellCommandSegment};
 use super::shell_lex::{
-    extract_shell_redirect_targets_with_forced, split_shell_subcommands_with_dialects_checked,
+    extract_shell_redirect_targets_with_forced, split_shell_subcommands_by_dialect_checked,
     tokenize_shell_segment_with_dialect, ShellDialect,
 };
 
@@ -79,6 +81,19 @@ fn unwrap_launcher_prefix<'a>(tokens: &'a [&'a str]) -> usize {
         break;
     }
     idx
+}
+
+// String-mode only. An operator without an attached target consumes the next word too.
+fn leading_redirect_len(token: &str) -> Option<usize> {
+    let rest = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    let op = rest.strip_prefix('&').unwrap_or(rest);
+    if !op.starts_with(['<', '>']) {
+        return None;
+    }
+    Some(match op {
+        ">" | ">>" | "<" | ">|" | "<>" | ">&" | "<&" | "<<" | "<<-" | "<<<" => 2,
+        _ => 1,
+    })
 }
 
 fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
@@ -260,124 +275,16 @@ fn check_hard_deny_sensitive_args(
     cwd: Option<&str>,
     extra_deny_paths: &[String],
     workspace_root: Option<&str>,
+    allow_cmd_single_quote_unwrap: bool,
 ) -> Option<(String, String)> {
     let idx = unwrap_launcher_prefix(tokens);
-    let &cmd_tok = tokens.get(idx)?;
-    let stem = cmd_stem(cmd_tok);
-    let args = &tokens[idx + 1..];
-
-    if stem == "git" {
-        let mut sub_idx = 0usize;
-        while sub_idx < args.len() && args[sub_idx].starts_with('-') {
-            if matches!(
-                args[sub_idx],
-                "-C" | "-c"
-                    | "--config"
-                    | "--config-env"
-                    | "--exec-path"
-                    | "--git-dir"
-                    | "--work-tree"
-            ) {
-                if let Some(&val) = args.get(sub_idx + 1) {
-                    if let Some(hit) =
-                        match_sensitive_arg_token(val, cwd, extra_deny_paths, workspace_root)
-                    {
-                        return Some(hit);
-                    }
-                }
-                sub_idx += 2;
-            } else {
-                if let Some(hit) =
-                    match_sensitive_arg_token(args[sub_idx], cwd, extra_deny_paths, workspace_root)
-                {
-                    return Some(hit);
-                }
-                sub_idx += 1;
-            }
-        }
-        let is_commit = args.get(sub_idx).is_some_and(|s| *s == "commit");
-        let mut i = sub_idx;
-        while i < args.len() {
-            let tok = args[i];
-            if is_commit && matches!(tok, "-m" | "--message") {
-                i += 2;
-                continue;
-            }
-            if is_commit && tok.starts_with("--message=") {
-                i += 1;
-                continue;
-            }
-            if let Some(hit) = match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
-            {
-                return Some(hit);
-            }
-            i += 1;
-        }
-        return None;
-    }
-
-    if matches!(stem.as_str(), "rg" | "grep" | "findstr") {
-        let mut saw_pattern = false;
-        let mut end_of_flags = false;
-        let mut i = 0usize;
-        while i < args.len() {
-            let tok = args[i];
-            if !end_of_flags && tok == "--" {
-                end_of_flags = true;
-                i += 1;
-                continue;
-            }
-            if !end_of_flags && tok.starts_with('-') {
-                if matches!(tok, "-e" | "--regexp") {
-                    saw_pattern = true;
-                    i += 2;
-                    continue;
-                }
-                if tok.starts_with("--regexp=") {
-                    saw_pattern = true;
-                    i += 1;
-                    continue;
-                }
-                if matches!(tok, "-f" | "--file") {
-                    if let Some(&p) = args.get(i + 1) {
-                        if let Some(hit) =
-                            match_sensitive_arg_token(p, cwd, extra_deny_paths, workspace_root)
-                        {
-                            return Some(hit);
-                        }
-                    }
-                    saw_pattern = true;
-                    i += 2;
-                    continue;
-                }
-                if let Some(hit) =
-                    match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
-                {
-                    return Some(hit);
-                }
-                i += 1;
-                continue;
-            }
-            if !saw_pattern {
-                saw_pattern = true;
-                i += 1;
-                continue;
-            }
-            if let Some(hit) = match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
-            {
-                return Some(hit);
-            }
-            i += 1;
-        }
-        return None;
-    }
-
-    for &tok in args {
-        if let Some(hit) = match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root) {
-            return Some(hit);
-        }
-    }
-    None
+    let stem = cmd_stem(tokens.get(idx)?);
+    audit_command_sensitive_args(
+        &stem,
+        &tokens[idx + 1..],
+        allow_cmd_single_quote_unwrap,
+        &mut |tok| match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root),
+    )
 }
 
 pub(super) fn cmd_stem(raw_tok: &str) -> String {
@@ -623,6 +530,7 @@ pub(crate) fn check_hard_deny_direct_argv(
     cwd: Option<&str>,
     extra_deny_paths: &[String],
     workspace_root: Option<&str>,
+    has_env_overrides: bool,
 ) -> Option<(String, String)> {
     let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
     tokens.push(program);
@@ -631,7 +539,7 @@ pub(crate) fn check_hard_deny_direct_argv(
         return Some(("hard_deny.shell".to_string(), reason));
     }
     if let Some(hit) =
-        check_hard_deny_sensitive_args(&tokens, cwd, extra_deny_paths, workspace_root)
+        check_hard_deny_sensitive_args(&tokens, cwd, extra_deny_paths, workspace_root, false)
     {
         return Some(hit);
     }
@@ -645,6 +553,7 @@ pub(crate) fn check_hard_deny_direct_argv(
                     workspace_root,
                     Some(dialect),
                     0,
+                    has_env_overrides,
                 ) {
                     return Some(hit);
                 }
@@ -665,8 +574,17 @@ pub(crate) fn check_hard_deny_shell_command(
     cwd: Option<&str>,
     extra_deny_paths: &[String],
     workspace_root: Option<&str>,
+    has_env_overrides: bool,
 ) -> Option<(String, String)> {
-    check_hard_deny_shell_payload(command, cwd, extra_deny_paths, workspace_root, None, 0)
+    check_hard_deny_shell_payload(
+        command,
+        cwd,
+        extra_deny_paths,
+        workspace_root,
+        None,
+        0,
+        has_env_overrides,
+    )
 }
 
 fn is_ps_exec_token(raw_lower: &str, head_stem: &str) -> bool {
@@ -709,6 +627,7 @@ fn check_hard_deny_shell_payload(
     workspace_root: Option<&str>,
     forced_dialect: Option<ShellDialect>,
     depth: u8,
+    has_env_overrides: bool,
 ) -> Option<(String, String)> {
     if depth > MAX_INTERPRETER_NESTING_DEPTH {
         return Some((
@@ -718,7 +637,9 @@ fn check_hard_deny_shell_payload(
             ),
         ));
     }
-    for target in extract_shell_redirect_targets_with_forced(command, forced_dialect) {
+    let redirects = extract_shell_redirect_targets_with_forced(command, forced_dialect);
+    let has_file_redirects = !redirects.is_empty();
+    for target in redirects {
         if let Some(hit) =
             match_sensitive_path_with_workspace(&target, extra_deny_paths, workspace_root)
         {
@@ -736,8 +657,8 @@ fn check_hard_deny_shell_payload(
         }
     }
 
-    let (segments, substitution_depth_exceeded) =
-        split_shell_subcommands_with_dialects_checked(command, forced_dialect);
+    let (groups, substitution_depth_exceeded) =
+        split_shell_subcommands_by_dialect_checked(command, forced_dialect);
     if substitution_depth_exceeded {
         return Some((
             "hard_deny.shell".to_string(),
@@ -745,120 +666,118 @@ fn check_hard_deny_shell_payload(
                 .to_string(),
         ));
     }
-    let tokenized: Vec<Vec<String>> = segments
-        .iter()
-        .map(|(dialect, seg)| tokenize_shell_segment_with_dialect(seg, *dialect))
-        .collect();
-    let seg_heads: Vec<(String, String)> = tokenized
-        .iter()
-        .filter_map(|toks| {
-            let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
-            let idx = unwrap_launcher_prefix(&refs);
-            refs.get(idx).map(|t| (t.to_ascii_lowercase(), cmd_stem(t)))
-        })
-        .collect();
-
-    let has_downloader = seg_heads
-        .iter()
-        .any(|(_, stem)| matches!(stem.as_str(), "curl" | "wget") || is_ps_download_head(stem));
-    let has_interpreter_sink = seg_heads
-        .iter()
-        .any(|(_, stem)| is_download_exec_interpreter_sink(stem));
-    if has_downloader && has_interpreter_sink {
-        return Some((
-            "hard_deny.shell".to_string(),
-            "piping remote download directly into a shell or script interpreter is blocked by hard-deny policy"
-                .to_string(),
-        ));
-    }
-
-    let has_ps_exec_seg = seg_heads
-        .iter()
-        .any(|(raw, stem)| is_ps_exec_token(raw, stem));
-    let has_ps_download_seg = seg_heads.iter().any(|(_, stem)| is_ps_download_head(stem));
-    let has_ps_inline_download = tokenized.iter().any(|toks| {
-        let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
-        let idx = unwrap_launcher_prefix(&refs);
-        let Some(&head) = refs.get(idx) else {
-            return false;
-        };
-        let raw_lower = head.to_ascii_lowercase();
-        let stem = cmd_stem(head);
-        is_ps_exec_token(&raw_lower, &stem)
-            && refs[idx..].iter().any(|t| token_contains_ps_download(t))
-    });
-    if (has_ps_exec_seg && has_ps_download_seg) || has_ps_inline_download {
-        return Some((
-            "hard_deny.shell".to_string(),
-            "PowerShell remote download-and-execute (`iex`/`Invoke-Expression`) is blocked by hard-deny policy"
-                .to_string(),
-        ));
-    }
-
-    for toks in &tokenized {
-        let token_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
-        if let Some(reason) = check_hard_deny_tokens(&token_refs) {
-            return Some(("hard_deny.shell".to_string(), reason));
-        }
-        if let Some(hit) =
-            check_hard_deny_sensitive_args(&token_refs, cwd, extra_deny_paths, workspace_root)
-        {
-            return Some(hit);
-        }
-        if let Some(payload) = extract_shell_interpreter_payload_with_dialect(&token_refs) {
-            match payload {
-                ExtractedShellPayload::Inline(inner_dialect, text) => {
-                    if let Some(hit) = check_hard_deny_shell_payload(
-                        text.as_ref(),
-                        cwd,
-                        extra_deny_paths,
-                        workspace_root,
-                        Some(inner_dialect),
-                        depth + 1,
-                    ) {
+    for (dialect, parts) in groups {
+        let tokenized: Vec<_> = parts
+            .iter()
+            .map(|part| tokenize_shell_segment_with_dialect(part, dialect))
+            .collect();
+        let mut refs = Vec::with_capacity(tokenized.len());
+        for (part, tokens) in parts.iter().zip(&tokenized) {
+            let mut tokens: Vec<_> = tokens.iter().map(String::as_str).collect();
+            let mut idx = unwrap_launcher_prefix(&tokens);
+            while let Some(len) = tokens.get(idx).and_then(|tok| leading_redirect_len(tok)) {
+                let end = (idx + len).min(tokens.len());
+                for tok in &tokens[idx..end] {
+                    if let Some(hit) =
+                        match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
+                    {
                         return Some(hit);
                     }
                 }
-                ExtractedShellPayload::UnauditableEncoded(reason) => {
-                    return Some((
-                        "hard_deny.shell".to_string(),
-                        format!("refusing un-auditable encoded shell command: {reason}"),
-                    ));
+                idx = end + unwrap_launcher_prefix(&tokens[end..]);
+            }
+            // Resolve the same executable for download, destructive, argument and nested checks.
+            // Null-device redirects are intentionally absent from the file target list.
+            let Some(head) = tokens.get_mut(idx) else {
+                continue;
+            };
+            *head = head.split(['\0', '<', '>']).next()?;
+            refs.push((part, idx, tokens));
+        }
+        let mut has_ps_download = false;
+        let mut has_ps_exec = false;
+        let mut inline_ps_download = false;
+        let segments: Vec<_> = refs
+            .iter()
+            .filter_map(|(part, idx, tokens)| {
+                let tokens = &tokens[*idx..];
+                let head = tokens[0];
+                let head_stem = cmd_stem(head);
+                has_ps_download |= is_ps_download_head(&head_stem);
+                if is_ps_exec_token(&head.to_ascii_lowercase(), &head_stem) {
+                    has_ps_exec = true;
+                    inline_ps_download |= tokens.iter().any(|t| token_contains_ps_download(t));
+                }
+                // Tokenization removes quotes and escapes. Check the original spelling for bare names.
+                let raw_head = if *idx == 0 {
+                    part.split_whitespace().next()?
+                } else {
+                    head
+                };
+                Some(ShellCommandSegment {
+                    raw_head,
+                    head_stem,
+                    launcher_unwrapped: *idx != 0,
+                    args: &tokens[1..],
+                })
+            })
+            .collect();
+        if let Some(reason) = check_download_to_interpreter_hard_deny(
+            command,
+            dialect,
+            &segments,
+            has_file_redirects,
+            has_env_overrides,
+        ) {
+            return Some(("hard_deny.shell".to_string(), reason));
+        }
+        if (has_ps_exec && has_ps_download) || inline_ps_download {
+            return Some((
+                "hard_deny.shell".to_string(),
+                "PowerShell remote download-and-execute (`iex`/`Invoke-Expression`) is blocked by hard-deny policy"
+                    .to_string(),
+            ));
+        }
+        for (_, idx, tokens) in &refs {
+            let token_refs = &tokens[*idx..];
+            if let Some(reason) = check_hard_deny_tokens(token_refs) {
+                return Some(("hard_deny.shell".to_string(), reason));
+            }
+            if let Some(hit) = check_hard_deny_sensitive_args(
+                token_refs,
+                cwd,
+                extra_deny_paths,
+                workspace_root,
+                dialect == ShellDialect::Cmd,
+            ) {
+                return Some(hit);
+            }
+            if let Some(payload) = extract_shell_interpreter_payload_with_dialect(token_refs) {
+                match payload {
+                    ExtractedShellPayload::Inline(inner_dialect, text) => {
+                        if let Some(hit) = check_hard_deny_shell_payload(
+                            text.as_ref(),
+                            cwd,
+                            extra_deny_paths,
+                            workspace_root,
+                            Some(inner_dialect),
+                            depth + 1,
+                            has_env_overrides,
+                        ) {
+                            return Some(hit);
+                        }
+                    }
+                    ExtractedShellPayload::UnauditableEncoded(reason) => {
+                        return Some((
+                            "hard_deny.shell".to_string(),
+                            format!("refusing un-auditable encoded shell command: {reason}"),
+                        ));
+                    }
                 }
             }
         }
     }
     None
-}
-
-const DOWNLOAD_EXEC_INTERPRETER_SINKS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ash",
-    "ksh",
-    "fish",
-    "pwsh",
-    "powershell",
-    "iex",
-    "invoke-expression",
-    "cmd",
-    "python",
-    "python3",
-    "node",
-    "deno",
-    "bun",
-    "ruby",
-    "perl",
-    "php",
-];
-
-fn is_download_exec_interpreter_sink(stem: &str) -> bool {
-    DOWNLOAD_EXEC_INTERPRETER_SINKS.contains(&stem)
-        || stem
-            .strip_prefix("python3.")
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Unified cross-OS catastrophic recursive-delete target predicate shared by `rm`, `del`/`erase`,

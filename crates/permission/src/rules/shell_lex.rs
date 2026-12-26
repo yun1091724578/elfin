@@ -127,11 +127,9 @@ pub(super) fn split_shell_subcommands_with_dialects_checked(
     command: &str,
     forced: Option<ShellDialect>,
 ) -> (Vec<(ShellDialect, String)>, bool) {
-    let mut out: Vec<(ShellDialect, String)> = Vec::new();
-    let mut depth_exceeded = false;
-    for dialect in active_dialects(command, forced) {
-        let (segs, exceeded) = split_shell_subcommands_with_dialect_bounded(command, dialect, 0);
-        depth_exceeded |= exceeded;
+    let (groups, depth_exceeded) = split_shell_subcommands_by_dialect_checked(command, forced);
+    let mut out = Vec::new();
+    for (dialect, segs) in groups {
         for seg in segs {
             if !out.iter().any(|(d, s)| *d == dialect && s == &seg) {
                 out.push((dialect, seg));
@@ -139,6 +137,22 @@ pub(super) fn split_shell_subcommands_with_dialects_checked(
         }
     }
     (out, depth_exceeded)
+}
+
+/// Preserve order and repeated stages for checks that depend on pipeline structure.
+pub(super) fn split_shell_subcommands_by_dialect_checked(
+    command: &str,
+    forced: Option<ShellDialect>,
+) -> (Vec<(ShellDialect, Vec<String>)>, bool) {
+    let mut groups = Vec::new();
+    let mut depth_exceeded = false;
+    for dialect in active_dialects(command, forced) {
+        let (segments, exceeded) =
+            split_shell_subcommands_with_dialect_bounded(command, dialect, 0);
+        depth_exceeded |= exceeded;
+        groups.push((dialect, segments));
+    }
+    (groups, depth_exceeded)
 }
 
 fn split_shell_subcommands_with_dialect_bounded(
@@ -526,6 +540,7 @@ pub(super) fn tokenize_shell_segment(seg: &str) -> Vec<String> {
 /// inside quotes and stripping benign fd-duplication tokens such as `2>&1` / `1>&2`).
 pub(super) fn tokenize_shell_segment_with_dialect(seg: &str, dialect: ShellDialect) -> Vec<String> {
     let mut tokens = Vec::new();
+    let mut had_quotes = false;
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
@@ -584,18 +599,20 @@ pub(super) fn tokenize_shell_segment_with_dialect(seg: &str, dialect: ShellDiale
             _ => {}
         }
         if dialect != ShellDialect::Cmd && ch == '\'' {
+            had_quotes = true;
             in_single = true;
             i += 1;
             continue;
         }
         if ch == '"' {
+            had_quotes = true;
             in_double = true;
             i += 1;
             continue;
         }
         if ch.is_whitespace() {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
+            if !cur.is_empty() || had_quotes {
+                tokens.push((std::mem::take(&mut cur), std::mem::take(&mut had_quotes)));
             }
             i += 1;
             continue;
@@ -603,11 +620,45 @@ pub(super) fn tokenize_shell_segment_with_dialect(seg: &str, dialect: ShellDiale
         cur.push(ch);
         i += 1;
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
+    if !cur.is_empty() || had_quotes {
+        tokens.push((cur, had_quotes));
     }
-    tokens.retain(|t| !matches!(t.as_str(), "2>&1" | "1>&2" | ">&1" | ">&2"));
     tokens
+        .into_iter()
+        .filter(|(t, quoted)| *quoted || !matches!(t.as_str(), "2>&1" | "1>&2" | ">&1" | ">&2"))
+        .map(|(token, _)| token)
+        .collect()
+}
+
+pub(super) struct NormalizedDirectArgv {
+    pub(super) program: String,
+    pub(super) argv: Vec<String>,
+    pub(super) explicit_command: bool,
+}
+
+/// Mirror the executor's argv[0] promotion without making implicit commands eligible for Allow.
+pub(super) fn extract_effective_direct_argv(
+    arguments: &Value,
+) -> Option<Result<NormalizedDirectArgv, &'static str>> {
+    Some(extract_shell_argv(arguments)?.and_then(|mut argv| {
+        let (program, explicit_command) = match arguments.get("command") {
+            Some(Value::String(cmd)) if !cmd.trim().is_empty() => (cmd.clone(), true),
+            None | Some(Value::Null | Value::String(_)) => {
+                let program = if argv.is_empty() {
+                    String::new()
+                } else {
+                    argv.remove(0)
+                };
+                (program, false)
+            }
+            Some(_) => return Err("malformed shell command must be a string"),
+        };
+        Ok(NormalizedDirectArgv {
+            program,
+            argv,
+            explicit_command,
+        })
+    }))
 }
 
 pub(super) fn extract_shell_argv(arguments: &Value) -> Option<Result<Vec<String>, &'static str>> {

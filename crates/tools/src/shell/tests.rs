@@ -3,6 +3,55 @@ use corin_process::is_allowed_env_name;
 use std::ffi::OsStr;
 
 #[test]
+fn shell_specs_share_file_and_working_directory_guidance() {
+    for (program, marker) in [
+        ("cmd", "cmd.exe"),
+        ("powershell", "PowerShell"),
+        ("pwsh", "PowerShell"),
+        ("bash", "bash -c"),
+        ("sh", "sh -c"),
+    ] {
+        let cfg = ToolsPluginConfig {
+            shell_program: Some(program.to_string()),
+            ..Default::default()
+        };
+        let definition = shell_spec(&cfg, false).definition;
+        let desc = &definition.description;
+        for term in [
+            marker,
+            "list_dir",
+            "search_files",
+            "read_file",
+            "edit_file",
+            "apply_patch",
+            "Shell and outline reads do not register",
+            "read-before-edit ledger",
+            "cwd",
+            "cd <dir> &&",
+            "argv + stdin",
+        ] {
+            assert!(desc.contains(term), "{program} missing {term}: {desc}");
+        }
+        let is_windows_shell = matches!(program, "cmd" | "pwsh" | "powershell");
+        assert_eq!(desc.contains("Set-Location"), is_windows_shell);
+        if is_windows_shell {
+            for term in ["& \"...\"", "<< heredocs", "pagers"] {
+                assert!(desc.contains(term), "{program} missing {term}: {desc}");
+            }
+        } else {
+            assert!(desc.contains("Use cwd instead of cd <dir> &&."));
+        }
+        let cwd = definition.parameters["properties"]["cwd"]["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(cwd.contains("Set-Location"), is_windows_shell);
+        for term in ["root", "cwd", "cd <dir> &&"] {
+            assert!(cwd.contains(term), "{program} missing {term}: {cwd}");
+        }
+    }
+}
+
+#[test]
 fn default_shell_env_allowlist_blocks_secrets_and_allows_safe_vars() {
     let allow = crate::config::default_shell_env_allowlist();
     assert!(is_allowed_env_name(OsStr::new("PATH"), &allow));

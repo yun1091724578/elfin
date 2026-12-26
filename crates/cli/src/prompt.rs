@@ -98,6 +98,27 @@ pub fn build_root_project_guidance_block(
     ))
 }
 
+fn shell_guidance_rule(is_windows: bool) -> &'static str {
+    macro_rules! guidance {
+        ($platform:literal) => {
+            concat!(
+                "Prefer list_dir, search_files, read_file, edit_file and apply_patch over shell for files and searches. ",
+                "Shell and outline reads do not register in edit_file's read-before-edit ledger. ",
+                "Use cwd instead of cd <dir> &&", $platform,
+                " Put the executable in command and arguments in direct argv. ",
+                "Prefer argv + stdin for multi-line scripts. ",
+                "If a timeout moves a command to the background as proc_N, wait with proc_poll without rerunning. ",
+                "Shell pipelines report only the outer exit."
+            )
+        };
+    }
+    if is_windows {
+        guidance!(" or Set-Location. Chain cmd.exe commands with &&.")
+    } else {
+        guidance!(".")
+    }
+}
+
 pub fn build_dynamic_workspace_system_prompt(
     workspace: &str,
     enable_shell: bool,
@@ -206,11 +227,7 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
             "Keep edits minimal and scoped to the user's request without touching unrelated code.",
         );
         if enable_shell {
-            push_unique(if cfg!(windows) {
-                r#"Windows shell: prefer direct argv for single commands (e.g. {"command":"git","argv":["status"]}); use read_file/search_files/edit_file for file ops; reserve {"command":"python","argv":["-B","-"],"stdin":"..."} only for genuine multi-line scripts. Chain cmd.exe with && (not ;). If a foreground shell exceeds its timeout, it continues in the background as proc_N (do not re-run; wait with proc_poll). Shell pipelines report only the outer exit."#
-            } else {
-                "For one process put only its executable in command, flags in argv, and optional input in stdin (reserve stdin scripts for genuine multi-line logic). If a foreground shell exceeds its timeout, it continues in the background as proc_N (do not re-run; wait with proc_poll). Shell pipelines report only the outer exit."
-            });
+            push_unique(shell_guidance_rule(cfg!(windows)));
             push_unique(elfin_tools::CHECK_GUIDANCE);
             if workspace_has_git(&root) {
                 push_unique(elfin_tools::GIT_CHECK_GUIDANCE);
@@ -250,6 +267,46 @@ pub fn build_dynamic_workspace_system_prompt_with_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_guidance_is_stable_and_limited_to_writable_shell_sessions() {
+        for windows in [true, false] {
+            let rule = shell_guidance_rule(windows);
+            for term in [
+                "list_dir",
+                "search_files",
+                "read_file",
+                "edit_file",
+                "apply_patch",
+                "Shell and outline reads do not register",
+                "read-before-edit ledger",
+                "cwd",
+                "cd <dir> &&",
+                "direct argv",
+                "argv + stdin",
+                "background",
+                "proc_N",
+                "proc_poll",
+                "outer exit",
+            ] {
+                assert!(rule.contains(term), "missing {term}: {rule}");
+            }
+            assert_eq!(rule.contains("Set-Location"), windows);
+            assert_eq!(rule.contains("cmd.exe"), windows);
+        }
+        let rule = shell_guidance_rule(cfg!(windows));
+        let enabled = build_dynamic_workspace_system_prompt(".", true, false);
+        assert_eq!(enabled.matches(rule).count(), 1);
+        assert_eq!(
+            enabled,
+            build_dynamic_workspace_system_prompt(".", true, false)
+        );
+        assert!(!build_dynamic_workspace_system_prompt(".", false, false).contains(rule));
+        let read_only = build_dynamic_workspace_system_prompt(".", true, true);
+        for term in ["edit_file", "apply_patch", "proc_poll", "argv + stdin"] {
+            assert!(!read_only.contains(term), "{read_only}");
+        }
+    }
 
     #[test]
     fn dynamic_workspace_system_prompt_is_structured_cache_stable_and_deduplicates_instructions() {

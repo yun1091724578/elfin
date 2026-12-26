@@ -58,12 +58,23 @@ const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -> ToolSpec {
-    let description = match resolve_shell_program(cfg) {
-        "cmd" => "Run a Windows command in workspace (single-line via cmd.exe, multi-line via PowerShell: use & \"...\" for quoted paths, no bash << heredocs or interactive pagers like more; prefer argv + stdin for multi-line scripts, and search_files(glob=...)/read_file/edit_file over dir /s or Unix grep/ls/cat/sed/head).",
-        "pwsh" | "powershell" => "Run a PowerShell command (single-line or multi-line) in workspace with timeout and cancellation.",
-        "bash" => "Run a bash -c command in workspace with timeout and cancellation.",
-        _ => "Run a sh -c command in workspace with timeout and cancellation.",
+    let program = resolve_shell_program(cfg);
+    let shell = match program {
+        "cmd" => "Run single lines in cmd.exe and multi-line commands in PowerShell. In PowerShell invoke quoted paths with & \"...\". Avoid bash << heredocs and interactive pagers like more.",
+        "pwsh" | "powershell" => "Run PowerShell commands. Invoke quoted paths with & \"...\". Avoid bash << heredocs and interactive pagers like more.",
+        "bash" => "Run a bash -c command in the workspace with timeout and cancellation.",
+        _ => "Run a sh -c command in the workspace with timeout and cancellation.",
     };
+    let location = if matches!(program, "cmd" | "pwsh" | "powershell") {
+        " or Set-Location"
+    } else {
+        ""
+    };
+    let description = format!(
+        "{shell} Prefer list_dir, search_files, read_file, edit_file and apply_patch over shell for files and searches. \
+         Shell and outline reads do not register in edit_file's read-before-edit ledger. \
+         Use cwd instead of cd <dir> &&{location}. Prefer argv + stdin for multi-line scripts."
+    );
     // Advertise Git-specific fields only on cached Git repo roots or when `commit_base` is set.
     let expose_git_verification = cfg.commit_base.is_some() || workspace_is_git_root;
     let mut properties = serde_json::Map::new();
@@ -115,7 +126,7 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -
         "cwd".to_string(),
         json!({
             "type": "string",
-            "description": "Workspace working directory (default: root)."
+            "description": format!("Workspace-relative working directory. Defaults to the root. Set cwd instead of using cd <dir> &&{location}.")
         }),
     );
     let max_timeout_ms = cfg
@@ -159,7 +170,7 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig, workspace_is_git_root: bool) -
     );
     ToolSpec::serial(ToolDefinition {
         name: "shell".to_string(),
-        description: description.to_string(),
+        description,
         parameters: json!({
             "type": "object",
             "properties": Value::Object(properties),
