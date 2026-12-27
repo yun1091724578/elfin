@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
+mod remote;
+
 #[derive(Default)]
 struct Io {
     lines: SyncMutex<VecDeque<String>>,
@@ -51,6 +53,14 @@ impl Fixture {
     }
 
     async fn mount(initial: AccessProfile, web: bool) -> Self {
+        Self::mount_with(initial, web, |_| {}).await
+    }
+
+    async fn mount_with(
+        initial: AccessProfile,
+        web: bool,
+        configure: impl FnOnce(&mut CliArgs),
+    ) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let base = std::env::temp_dir().join(format!(
             "elfin_commit_{}_{}",
@@ -77,6 +87,7 @@ impl Fixture {
             ..Default::default()
         };
         args.apply_access_profile(initial, true);
+        configure(&mut args);
         let io = Arc::new(Io::default());
         let app = crate::app::bootstrap_app_with_trust(&args, io.clone(), None)
             .await
@@ -116,8 +127,13 @@ impl Fixture {
     }
 
     fn inject(&self, method: &'static str, hits: &[usize]) -> Arc<Fault> {
+        self.inject_at(method, hits, 1)
+    }
+
+    fn inject_at(&self, method: &'static str, hits: &[usize], hold_at: usize) -> Arc<Fault> {
         let fault = Arc::new(Fault {
             method,
+            hold_at,
             calls: AtomicUsize::new(0),
             reject: hits.to_vec(),
             reached: Arc::new(Notify::new()),
@@ -129,9 +145,10 @@ impl Fixture {
 }
 
 // Exercise the managed call path without test flags in production services.
-// An empty rejection list holds the first RPC until the test releases it.
+// An empty rejection list holds the selected RPC until the test releases it.
 struct Fault {
     method: &'static str,
+    hold_at: usize,
     calls: AtomicUsize,
     reject: Vec<usize>,
     reached: Arc<Notify>,
@@ -166,7 +183,7 @@ impl CallInterceptor for Fault {
                     )))
                 });
             }
-            if self.reject.is_empty() && n == 1 {
+            if self.reject.is_empty() && n == self.hold_at {
                 let release = self.release.clone();
                 self.reached.notify_one();
                 return Box::pin(async move {

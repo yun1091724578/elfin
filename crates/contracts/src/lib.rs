@@ -24,6 +24,7 @@ pub use session_control::{SessionControl, SessionControlClient, SessionControlSe
 pub mod skills;
 pub mod tools;
 pub mod web;
+mod wire;
 
 pub use approval::{
     approval_cancelled_error, ApprovalContract, ApprovalContractClient, ApprovalContractService,
@@ -38,11 +39,4 @@ pub use session::{SessionContract, SessionContractClient, SessionContractService
 pub use skills::{SkillsContract, SkillsContractClient, SkillsContractService};
 pub use tools::{ToolsContract, ToolsContractClient, ToolsContractService};
 pub use web::{WebContract, WebContractClient, WebContractService};
-
-/// Identify malformed wire frames so callers can distinguish them from transport failures.
-pub fn wire_decode_error(error: &corin::core::Error) -> Option<&str> {
-    error
-        .downcast_ref::<corin::core::ErrorPayload>()
-        .filter(|payload| payload.code == "host.stream_deserialization_failed")
-        .map(|payload| payload.error.as_str())
-}
+pub use wire::wire_decode_error;
