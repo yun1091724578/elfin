@@ -61,6 +61,7 @@ fn config_error(err: ToolsError) -> WireErrorPayload {
 #[derive(Default)]
 struct WorkerToolsService {
     service: RwLock<Option<Arc<ToolsService>>>,
+    host_managed_lease: bool,
 }
 
 /// Apply only mappings the host injected at process creation. A command's
@@ -114,7 +115,12 @@ impl WorkerToolsService {
         if let Some(existing) = slot.as_ref() {
             existing.apply_config(parsed).map_err(config_error)?;
         } else {
-            let created = ToolsService::new(parsed).map_err(config_error)?;
+            let created = if self.host_managed_lease {
+                ToolsService::new_with_host_lease(parsed)
+            } else {
+                ToolsService::new(parsed)
+            }
+            .map_err(config_error)?;
             *slot = Some(Arc::new(created));
         }
         Ok(())
@@ -305,7 +311,12 @@ async fn worker_main() -> std::io::Result<()> {
     }));
 
     let max_frame_bytes = parse_max_frame_bytes();
-    let service = Arc::new(WorkerToolsService::default());
+    let service = Arc::new(WorkerToolsService {
+        host_managed_lease: std::env::args()
+            .skip(1)
+            .any(|arg| arg == elfin_tools::remote::HOST_MANAGED_LEASE_FLAG),
+        ..Default::default()
+    });
     let adapter = build_worker_adapter(Arc::clone(&service));
     let cfg = AsyncWorkerConfig {
         protocol_version: WIRE_PROTOCOL_VERSION.to_string(),

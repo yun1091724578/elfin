@@ -8,13 +8,15 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::error::{ToolsError, ToolsResult};
+use crate::sandbox::WorkspaceSandbox;
 use crate::service::{exec_read_artifact_with_ctx, read_artifact_spec, TOOLS_SERVICE_KEY};
 use crate::wire_dispatch::{
     cancel_payload, protocol_payload, send_final_stream_frame, TOOLS_STREAM_WINDOW,
 };
 use corin::core::sync::{Mutex, RwLock};
 use corin::core::{
-    BoxFuture, CallContext, Config, Ctx, ErrorPayload, Plugin, StreamSink, ValidationError,
+    BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, Plugin, StreamSink,
+    ValidationError,
 };
 use corin_process::supervisor::{
     WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
@@ -32,7 +34,7 @@ use elfin_ir::{
     ToolExecutionOutput, ToolExecutionRequest, ToolSpec, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +48,8 @@ pub const ERROR_CODE_PROTOCOL: &str = "tools.protocol";
 pub use crate::config::WORKER_BINARY_NAME;
 pub const ENV_WORKER_BIN: &str = "ELFIN_TOOLS_WORKER_BIN";
 pub const LEGACY_ENV_WORKER_BIN: &str = "CORIN_TOOLS_WORKER_BIN";
+#[doc(hidden)]
+pub const HOST_MANAGED_LEASE_FLAG: &str = "--host-managed-lease";
 
 pub fn tools_wire_error_codes() -> WireErrorCodes {
     WireErrorCodes {
@@ -266,6 +270,11 @@ pub fn validate_remote_config(cfg: &RemoteToolsConfig) -> Result<(), Vec<String>
     }
     let mut expect_frame_val = false;
     for arg in &cfg.worker_args {
+        if arg == HOST_MANAGED_LEASE_FLAG {
+            issues.push(format!(
+                "worker_args must not include internal {HOST_MANAGED_LEASE_FLAG} flag"
+            ));
+        }
         if arg.contains('\0') {
             issues.push("worker_args must not contain NUL bytes".to_string());
         }
@@ -358,13 +367,50 @@ pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
     )))
 }
 
+fn is_builtin_worker(binary: &Path) -> bool {
+    binary
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            if cfg!(windows) {
+                stem.eq_ignore_ascii_case("elfin-tools-worker")
+            } else {
+                stem == "elfin-tools-worker"
+            }
+        })
+}
+
+fn acquire_remote_workspace_lease(cfg: &mut ToolsPluginConfig) -> ToolsResult<WorkspaceSandbox> {
+    let lease = WorkspaceSandbox::from_config(cfg)?.registered(false)?;
+    // The worker starts in the workspace, which may differ from the host's cwd.
+    // Send the canonical directories the host actually admitted, including on restart.
+    let pin = |path: &Path| {
+        strip_windows_verbatim_prefix(path)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| ToolsError::Config("worker root cannot be represented in JSON".into()))
+    };
+    let pin_all = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|p| pin(p))
+            .collect::<ToolsResult<Vec<_>>>()
+    };
+    cfg.workspace_root = Some(pin(lease.root())?);
+    cfg.extra_read_roots = pin_all(lease.extra_read_roots())?;
+    cfg.extra_write_roots = pin_all(lease.extra_write_roots())?;
+    Ok(lease)
+}
+
 /// Host-side proxy exposing the exact `"tools@1"` service contract over a supervised T3 worker
 /// subprocess (`engine@1` sees zero wire difference vs in-process [`crate::ToolsService`]).
 pub struct RemoteToolsService {
     config: RwLock<ToolsPluginConfig>,
     config_update_lock: Mutex<()>,
     access_update: tokio::sync::Mutex<()>,
+    // Drop the supervisor before releasing admission, even outside normal Fiber shutdown.
     supervisor: Arc<WorkerSupervisor>,
+    lease: Arc<RwLock<Option<WorkspaceSandbox>>>,
     host_ctx: Option<Ctx>,
 }
 
@@ -373,8 +419,8 @@ impl RemoteToolsService {
         self.config.read().clone()
     }
 
-    /// Publish the desired config only after Corin has accepted it. A synchronous
-    /// Configure is a queue acknowledgement, not a worker-side execution receipt.
+    /// Ordinary updates require queue acceptance. Changes to workspace admission
+    /// also require confirmation from any live worker before retiring the old lease.
     pub fn apply_tools_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
         let _guard = self.config_update_lock.lock();
         let _access = self
@@ -416,10 +462,14 @@ impl RemoteToolsService {
         // block the runtime thread waiting for an in-flight worker receipt.
         let _guard = self.access_update.lock().await;
         let mut next = self.config();
+        let changing_lease = next.host_full_access != host_full_access;
         next.enable_write = enable_write;
         next.enable_shell = enable_shell;
         next.host_full_access = host_full_access;
         validate_config(&next).map_err(|e| ToolsError::Config(e.join("; ")))?;
+        let next_lease = changing_lease
+            .then(|| acquire_remote_workspace_lease(&mut next))
+            .transpose()?;
         let raw = serde_json::to_value(&next).map_err(|e| ToolsError::Protocol(e.to_string()))?;
         let cancel = corin::core::CancelToken::new();
         // A live-only Configure does not start an idle, lazy supervisor.
@@ -442,12 +492,7 @@ impl RemoteToolsService {
                 ));
             }
         };
-        // Acquire the config lock first, as in commit_config. The supervisor's
-        // commit callback must not take external locks or perform I/O.
-        let mut current = self.config.write();
-        self.supervisor
-            .commit_if_exact(receipt, || *current = next)
-            .map_err(|e| ToolsError::Io(e.to_string()))?;
+        self.publish_config(next, next_lease, Some(receipt))?;
         Ok(receipt)
     }
 
@@ -458,36 +503,115 @@ impl RemoteToolsService {
             .map_err(|e| ToolsError::Io(e.to_string()))
     }
 
-    // Both callers serialize the entire read/modify/publish operation.
-    fn commit_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
+    fn restore_worker_config(&self, current: &ToolsPluginConfig, error: &str) -> ToolsResult<()> {
+        let raw = serde_json::to_value(current).map_err(|e| ToolsError::Protocol(e.to_string()))?;
+        self.supervisor.reconfigure(raw).map_err(|rollback| {
+            ToolsError::Io(format!(
+                "{error}; restoring worker config failed: {}",
+                rollback.message
+            ))
+        })
+    }
+
+    // Take both locks outside commit_if_exact. Swap instead of dropping file
+    // handles inside the supervisor's memory-only callback.
+    fn publish_config(
+        &self,
+        next: ToolsPluginConfig,
+        mut next_lease: Option<WorkspaceSandbox>,
+        receipt: Option<ConfigureReceipt>,
+    ) -> ToolsResult<()> {
         let mut current = self.config.write();
+        let mut lease = self.lease.write();
+        if lease.is_none() {
+            return Err(ToolsError::Io("worker supervisor is draining".into()));
+        }
+        let publish = || {
+            *current = next;
+            if next_lease.is_some() {
+                std::mem::swap(&mut *lease, &mut next_lease);
+            }
+        };
+        if let Some(receipt) = receipt {
+            if let Err(error) = self.supervisor.commit_if_exact(receipt, publish) {
+                // Corin records the restart config at ACK time. A dead worker
+                // must not leave its uncommitted grants available to a successor.
+                if next_lease.is_some() {
+                    self.restore_worker_config(&current, &error.to_string())?;
+                }
+                return Err(ToolsError::Io(error.to_string()));
+            }
+        } else {
+            publish();
+        }
+        Ok(())
+    }
+
+    // Fiber's synchronous hook can run on a current-thread Tokio runtime.
+    // Corin's pipe threads can still deliver the ACK to an independent timer
+    // driver. DesiredOnly preserves lazy startup when there is no live worker.
+    fn confirm_lease_update(&self, raw: serde_json::Value) -> ToolsResult<ConfigureOutcome> {
+        let supervisor = Arc::clone(&self.supervisor);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()?;
+                Ok::<_, std::io::Error>(rt.block_on(supervisor.reconfigure_confirmed(
+                    raw,
+                    ConfigureOptions::default(),
+                    &corin::core::CancelToken::new(),
+                )))
+            })
+            .map_err(|e| ToolsError::Io(e.to_string()))?
+            .join()
+            .map_err(|_| ToolsError::Io("worker Configure thread panicked".into()))?
+            .map_err(|e| ToolsError::Io(e.to_string()))
+    }
+
+    // Both callers serialize the entire read/modify/publish operation.
+    fn commit_config(&self, mut next: ToolsPluginConfig) -> ToolsResult<()> {
+        let current = self.config();
         if next.workspace_root != current.workspace_root {
             return Err(ToolsError::Config(
                 "workspace_root is immutable at runtime".into(),
             ));
         }
         validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
-        let encode = |cfg: &ToolsPluginConfig| {
-            serde_json::to_value(cfg)
-                .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))
-        };
-        if let Err(err) = self.supervisor.reconfigure(encode(&next)?) {
-            // Only a broken writer retains the candidate for restart in Corin
-            // 1.4. Capacity, protocol and draining errors leave it untouched.
-            if err.category == "transport" {
-                self.supervisor
-                    .reconfigure(encode(&current)?)
-                    .map_err(|rollback| {
-                        ToolsError::Io(format!(
-                            "{}; restoring worker config failed: {}",
-                            err.message, rollback.message
-                        ))
-                    })?;
+        let changing_lease = next.host_full_access != current.host_full_access
+            || next.extra_write_roots != current.extra_write_roots
+            || next.extra_read_roots != current.extra_read_roots;
+        let next_lease = changing_lease
+            .then(|| acquire_remote_workspace_lease(&mut next))
+            .transpose()?;
+        let raw = serde_json::to_value(&next)
+            .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))?;
+        let result = if changing_lease {
+            match self.confirm_lease_update(raw)? {
+                ConfigureOutcome::Applied(receipt) => Ok(Some(receipt)),
+                ConfigureOutcome::DesiredOnly { .. } => Ok(None),
+                ConfigureOutcome::Rejected { error, .. }
+                | ConfigureOutcome::Unknown { error, .. } => Err(error),
+                ConfigureOutcome::Queued { .. } => {
+                    return Err(ToolsError::Io(
+                        "live worker did not confirm Configure".into(),
+                    ));
+                }
             }
-            return Err(ToolsError::Io(err.message));
-        }
-        *current = next;
-        Ok(())
+        } else {
+            self.supervisor.reconfigure(raw).map(|()| None)
+        };
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                // A broken writer can retain the candidate for restart.
+                if err.category == "transport" {
+                    self.restore_worker_config(&current, &err.message)?;
+                }
+                return Err(ToolsError::Io(err.message));
+            }
+        };
+        self.publish_config(next, next_lease, receipt)
     }
 
     pub fn worker_pid(&self) -> Option<u32> {
@@ -786,23 +910,17 @@ pub(crate) async fn build_remote_tools_service(
         return Err(format!("invalid elfin-tools-remote config: {}", issues.join("; ")).into());
     }
 
-    let root = parsed
-        .tools
-        .resolve_workspace_root()
-        .map_err(|e| -> corin::core::Error { Box::new(e) })?;
-    let worker_bin = resolve_worker_binary(parsed.worker_path.as_deref())
-        .map_err(|e| -> corin::core::Error { Box::new(e) })?;
-
     let mut tools_cfg = parsed.tools.clone();
-    // Pin resolved workspace_root so worker always uses the exact validated directory.
-    tools_cfg.workspace_root = Some(
-        strip_windows_verbatim_prefix(&root)
-            .to_string_lossy()
-            .into_owned(),
-    );
+    let lease = acquire_remote_workspace_lease(&mut tools_cfg)?;
+    let worker_bin = resolve_worker_binary(parsed.worker_path.as_deref())?;
+    let builtin = is_builtin_worker(&worker_bin);
 
     let sandbox_policy = parsed.sandbox_policy();
-    let mut spec = WorkerSpec::new(worker_bin, root, tools_cfg.shell_env_allowlist.clone());
+    let mut spec = WorkerSpec::new(
+        worker_bin,
+        lease.root().to_path_buf(),
+        tools_cfg.shell_env_allowlist.clone(),
+    );
     spec.protocol_version = WIRE_PROTOCOL_VERSION.to_string();
     spec.error_codes = tools_wire_error_codes();
     let has_max_frame_flag = parsed
@@ -815,6 +933,9 @@ pub(crate) async fn build_remote_tools_service(
     {
         spec.args.push("--max-frame-bytes".to_string());
         spec.args.push(parsed.max_frame_bytes.to_string());
+    }
+    if builtin {
+        spec.args.push(HOST_MANAGED_LEASE_FLAG.to_string());
     }
     spec.inherit_all_env = parsed.worker_inherit_all_env;
     spec.expected_sha256 = parsed.worker_sha256;
@@ -844,6 +965,15 @@ pub(crate) async fn build_remote_tools_service(
         initial_val,
         vec!["release_session".into(), SCOPE_CAPABILITY.into()],
     );
+    // Fiber disposes effects in reverse order. Release only after the supervisor
+    // has shut down, even when a caller retains a control-plane service handle.
+    let lease = Arc::new(RwLock::new(Some(lease)));
+    let cleanup = Arc::clone(&lease);
+    ctx.try_effect(move |_| {
+        Disposable::sync(move || {
+            cleanup.write().take();
+        })
+    })?;
     supervisor.attach_to_fiber(ctx)?;
 
     if parsed.eager_start {
@@ -864,6 +994,7 @@ pub(crate) async fn build_remote_tools_service(
         config_update_lock: Mutex::new(()),
         access_update: tokio::sync::Mutex::new(()),
         supervisor,
+        lease,
         host_ctx: None,
     }))
 }

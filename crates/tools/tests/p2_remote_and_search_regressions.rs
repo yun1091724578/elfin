@@ -4,6 +4,7 @@ use elfin_tools::remote::validate_remote_config;
 use elfin_tools::remote::wire::{read_bounded_line, BoundedLine};
 use elfin_tools::{
     RemoteToolsConfig, RemoteToolsPlugin, ToolExecutionRequest, ToolsPluginConfig, ToolsService,
+    WorkspaceLease,
 };
 use serde_json::json;
 use std::io::Cursor;
@@ -71,6 +72,37 @@ fn p2_remote_config_rejects_nul_and_conflicting_max_frame_bytes_in_worker_args()
         ..RemoteToolsConfig::default()
     };
     assert!(validate_remote_config(&eq_conflict).is_err());
+}
+
+#[tokio::test]
+async fn confirmed_full_access_holds_global_admission_until_downgrade() {
+    let ws = TempWorkspace::new("full_access");
+    let other = TempWorkspace::new("other");
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    app.plugin(
+        plugin.clone(),
+        json!({
+            "workspace_root": ws.path(),
+            "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
+            "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"]
+        }),
+    )
+    .await
+    .unwrap();
+    let svc = plugin.service().unwrap();
+    let full = svc.configure_access(true, false, true).await.unwrap();
+    svc.confirm_receipt(full).unwrap();
+    assert!(svc.config().host_full_access);
+    assert!(WorkspaceLease::exclusive(other.path()).is_err());
+
+    let restricted = svc.configure_access(true, false, false).await.unwrap();
+    svc.confirm_receipt(restricted).unwrap();
+    assert_eq!(full.worker_gen, restricted.worker_gen);
+    assert!(!svc.config().host_full_access);
+    WorkspaceLease::exclusive(other.path()).expect("downgrade retained Full Access lease");
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
+    app.close().await;
 }
 
 #[tokio::test]

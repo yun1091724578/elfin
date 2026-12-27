@@ -1,7 +1,7 @@
 use corin::core::{CallContext, CancelToken, StreamSink};
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{ToolExecutionRequest, ToolStreamFrame};
-use elfin_tools::{ToolsPluginConfig, ToolsService, WIRE_PROTOCOL_VERSION};
+use elfin_tools::{ToolsPluginConfig, ToolsService, WorkspaceLease, WIRE_PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -170,6 +170,15 @@ impl Drop for WorkerProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn standalone_worker_owns_its_ordinary_workspace_lease() {
+    let ws = TempWorkspace::new();
+    let worker = WorkerProcess::start(ws.path());
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
+    drop(worker);
+    WorkspaceLease::exclusive(ws.path()).expect("worker exit should release admission");
 }
 
 fn slow_command_with_marker(marker_name: &str, partial_prefix: Option<&str>) -> String {

@@ -3,8 +3,8 @@ use elfin_ir::MAX_SAFE_TIMEOUT_MS;
 use elfin_tools::remote::supervisor::{WorkerSpec, WorkerSupervisor};
 use elfin_tools::remote::wire::WireErrorCodes;
 use elfin_tools::{
-    RemoteToolsConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ERROR_CODE_DISCONNECTED,
-    ERROR_CODE_UNAVAILABLE, TOOLS_SERVICE_KEY,
+    validate_remote_config, RemoteToolsConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig,
+    WorkspaceLease, ERROR_CODE_DISCONNECTED, ERROR_CODE_UNAVAILABLE, TOOLS_SERVICE_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -81,6 +81,156 @@ fn fake_staged_worker(
         std::fs::write(ws.path().join(&name), body).unwrap();
     }
     staged_worker::command(prefix, stages.len(), exit_after, 0)
+}
+
+#[test]
+fn remote_config_reserves_host_managed_lease_for_the_launcher() {
+    let ws = TempWorkspace::new("reserved_flag");
+    let cfg = RemoteToolsConfig {
+        tools: ToolsPluginConfig::default().with_workspace_root(ws.path_str()),
+        worker_args: vec!["--host-managed-lease".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_remote_config(&cfg).unwrap_err(),
+        ["worker_args must not include internal --host-managed-lease flag"]
+    );
+}
+
+#[tokio::test]
+async fn lazy_mount_rejects_exclusive_workspace_and_overlapping_roots() {
+    let ws = TempWorkspace::new("exclusive");
+    let child = ws.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    for (private, remote) in [
+        (ws.path(), ws.path()),
+        (ws.path(), child.as_path()),
+        (child.as_path(), ws.path()),
+    ] {
+        let _driver = WorkspaceLease::exclusive(private).unwrap();
+        let app = App::new();
+        let err = app
+            .plugin(
+                Arc::new(RemoteToolsPlugin::new()),
+                json!({"workspace_root": remote, "worker_path": WORKER_BIN, "eager_start": false}),
+            )
+            .await
+            .err()
+            .expect("mount admitted an isolated workspace");
+        assert!(
+            err.to_string().contains("workspace admission failed:"),
+            "{err}"
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn lazy_host_lease_survives_start_without_a_worker_home_and_ends_at_close() {
+    let ws = TempWorkspace::new("lazy_lease");
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    app.plugin(
+        plugin.clone(),
+        json!({
+            "workspace_root": ws.path_str(), "worker_path": WORKER_BIN, "eager_start": false,
+            "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"],
+            "enable_write": false, "extra_deny_paths": ["private.txt"]
+        }),
+    )
+    .await
+    .unwrap();
+    let service = plugin.service().unwrap();
+    assert!(service.worker_pid().is_none());
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
+    let client = elfin_contracts::ToolsContractClient::new(&app.root);
+    let specs = client.list().await.unwrap();
+    assert!(!specs
+        .iter()
+        .any(|s| matches!(s.definition.name.as_str(), "write_file" | "shell")));
+    assert!(service.worker_pid().is_some());
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
+    std::fs::write(ws.path().join("private.txt"), "denied").unwrap();
+    let result = app
+        .root
+        .call_iface(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({
+                "tool_call_id": "private", "name": "read_file", "arguments": {"path": "private.txt"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["is_error"], true);
+    app.close().await;
+    assert!(service.worker_pid().is_none());
+    WorkspaceLease::exclusive(ws.path()).expect("closed service handle retained admission");
+}
+
+#[tokio::test]
+async fn remote_grants_require_admission_before_start_and_follow_live_root_changes() {
+    let ws = TempWorkspace::new("grant");
+    let extra = TempWorkspace::new("grant_extra");
+    let driver = WorkspaceLease::exclusive(extra.path()).unwrap();
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    app.plugin(
+        plugin.clone(),
+        json!({
+            "workspace_root": ws.path_str(), "worker_path": WORKER_BIN, "eager_start": false,
+            "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"]
+        }),
+    )
+    .await
+    .unwrap();
+    let service = plugin.service().unwrap();
+    let initial = service.config();
+    let grant = initial
+        .clone()
+        .with_extra_write_roots(vec![extra.path_str()]);
+    for err in [
+        service
+            .configure_access(true, false, true)
+            .await
+            .unwrap_err(),
+        service
+            .apply_tools_config(initial.clone().with_host_full_access(true))
+            .unwrap_err(),
+        service.apply_tools_config(grant.clone()).unwrap_err(),
+    ] {
+        assert!(
+            err.to_string().starts_with("workspace admission failed:"),
+            "{err}"
+        );
+    }
+    assert_eq!(service.config(), initial);
+    assert!(service.worker_pid().is_none());
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
+    drop(driver);
+
+    service.apply_tools_config(grant).unwrap();
+    assert!(service.worker_pid().is_none());
+    assert!(WorkspaceLease::exclusive(extra.path()).is_err());
+    let file = extra.path().join("allowed.txt");
+    std::fs::write(&file, "allowed").unwrap();
+    let read = |id: &str| {
+        app.root.call_iface(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({
+                "tool_call_id": id, "name": "read_file", "arguments": {"path": file}
+            }),
+        )
+    };
+    assert_eq!(read("granted").await.unwrap()["is_error"], false);
+    service.apply_tools_config(initial.clone()).unwrap();
+    assert_eq!(read("revoked").await.unwrap()["is_error"], true);
+    WorkspaceLease::exclusive(extra.path()).expect("revoked grant still leased");
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
+    app.close().await;
 }
 
 #[tokio::test]
@@ -463,6 +613,8 @@ async fn concurrent_apply_volatile_serializes_updates_without_lost_fields() {
 #[tokio::test]
 async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
     let ws = TempWorkspace::new("rejected_access");
+    let original = TempWorkspace::new("original_grant");
+    let candidate = TempWorkspace::new("rejected_grant");
     let (bin, args) = fake_staged_worker(
         &ws,
         "negative_ack",
@@ -476,7 +628,11 @@ async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
                 json!({"type":"res","id":2,"err":{"code":"tools.config","category":"business",
                     "certainty":"not_executed","retry":"never","message":"fixture rejected shell"}}),
             ],
-            vec![json!({"type":"res","id":3,"ok":null})],
+            vec![
+                json!({"type":"res","id":3,"err":{"code":"tools.config","category":"business",
+                    "certainty":"not_executed","retry":"never","message":"fixture rejected roots"}}),
+            ],
+            vec![json!({"type":"res","id":4,"ok":null})],
         ],
         true,
     );
@@ -488,6 +644,7 @@ async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
             json!({
                 "workspace_root": ws.path_str(), "worker_path": bin, "worker_args": args,
                 "enable_shell":false, "eager_start":false,
+                "extra_write_roots": [original.path_str()],
                 "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"]
             }),
         )
@@ -502,6 +659,15 @@ async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
     assert!(err.to_string().contains("fixture rejected shell"), "{err}");
     assert!(!service.config().enable_shell);
     assert_eq!(fiber.resolved()["enable_shell"], false);
+    let before = service.config();
+    let next = before
+        .clone()
+        .with_extra_write_roots(vec![candidate.path_str()]);
+    let err = service.apply_tools_config(next).unwrap_err();
+    assert!(err.to_string().contains("fixture rejected roots"), "{err}");
+    assert_eq!(service.config(), before);
+    assert!(WorkspaceLease::exclusive(original.path()).is_err());
+    WorkspaceLease::exclusive(candidate.path()).expect("rejected lease retained");
     let receipt = service.configure_access(true, false, false).await.unwrap();
     assert!(service.worker_pid().is_some());
     service.confirm_receipt(receipt).unwrap();

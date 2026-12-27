@@ -7,8 +7,8 @@ use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::remote::wire::sha256_file_hex;
 use elfin_tools::{
     resolve_worker_binary, validate_remote_config, RemoteToolsConfig, RemoteToolsPlugin,
-    ToolExecutionOutput, ToolExecutionRequest, ERROR_CODE_DISCONNECTED, ERROR_CODE_PROTOCOL,
-    ERROR_CODE_UNAVAILABLE, MAX_ALLOWED_FRAME_BYTES, TOOLS_SERVICE_KEY,
+    ToolExecutionOutput, ToolExecutionRequest, WorkspaceLease, ERROR_CODE_DISCONNECTED,
+    ERROR_CODE_PROTOCOL, ERROR_CODE_UNAVAILABLE, MAX_ALLOWED_FRAME_BYTES, TOOLS_SERVICE_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -517,6 +517,10 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     );
 
     // Next run lazily spawns a fresh worker process and completes normally.
+    assert!(
+        WorkspaceLease::exclusive(ws.path()).is_err(),
+        "worker death released host admission"
+    );
     let r2 = engine
         .run(RunRequest::user_text("crash-2", "echo again"), None)
         .await
@@ -525,8 +529,10 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     let pid_after = remote_svc.worker_pid().expect("restarted worker pid");
     assert_ne!(pid_after, pid_before);
     assert!(remote_svc.confirm_receipt(receipt).is_err());
+    assert!(WorkspaceLease::exclusive(ws.path()).is_err());
 
     app.close().await;
+    WorkspaceLease::exclusive(ws.path()).expect("host lease leaked after restart and close");
 }
 
 #[tokio::test]

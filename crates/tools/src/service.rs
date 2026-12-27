@@ -25,11 +25,18 @@ type RetryKey = (String, String, String, String);
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+enum LeaseMode {
+    Ordinary,
+    Exclusive,
+    HostManaged,
+}
+
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`], a shared
 /// `ReadLedger`, and a unified `ToolRegistry` covering both built-in and custom tools.
 pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<RwLock<Arc<WorkspaceSandbox>>>,
+    host_managed_lease: bool,
     bg_procs: Arc<BackgroundProcessRegistry>,
     shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
     one_shot_unconfined: Arc<SyncMutex<BTreeSet<RetryKey>>>,
@@ -42,7 +49,14 @@ pub struct ToolsService {
 
 impl ToolsService {
     pub fn new(config: ToolsPluginConfig) -> ToolsResult<Self> {
-        Self::open(config, false)
+        Self::open(config, LeaseMode::Ordinary)
+    }
+
+    /// For the built-in T3 worker only. Its supervisor must already hold admission
+    /// for the configured write roots for the lifetime of the worker.
+    #[doc(hidden)]
+    pub fn new_with_host_lease(config: ToolsPluginConfig) -> ToolsResult<Self> {
+        Self::open(config, LeaseMode::HostManaged)
     }
 
     /// Host-owned private verification root. It may not include other write grants.
@@ -50,20 +64,17 @@ impl ToolsService {
         if config.host_full_access || !config.extra_write_roots.is_empty() {
             return Err(ToolsError::Config("unexpected private write grants".into()));
         }
-        Self::open(config, true)
+        Self::open(config, LeaseMode::Exclusive)
     }
 
-    fn open(config: ToolsPluginConfig, private: bool) -> ToolsResult<Self> {
+    fn open(config: ToolsPluginConfig, mode: LeaseMode) -> ToolsResult<Self> {
         validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
-        let root = config.resolve_workspace_root()?;
-        let sandbox = WorkspaceSandbox::with_roots(
-            root,
-            &config.extra_read_roots,
-            &config.extra_write_roots,
-            config.host_full_access,
-        )?
-        .with_extra_deny_paths(config.extra_deny_paths.clone())
-        .registered(private)?;
+        let sandbox = WorkspaceSandbox::from_config(&config)?;
+        let sandbox = match mode {
+            LeaseMode::Ordinary => sandbox.registered(false)?,
+            LeaseMode::Exclusive => sandbox.registered(true)?,
+            LeaseMode::HostManaged => sandbox,
+        };
         let read_ledger = Arc::new(ReadLedger::default());
         let bg_procs = Arc::new(BackgroundProcessRegistry::default());
         let shell_sandbox = Arc::new(RwLock::new(None));
@@ -86,6 +97,7 @@ impl ToolsService {
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(RwLock::new(Arc::new(sandbox))),
+            host_managed_lease: matches!(mode, LeaseMode::HostManaged),
             bg_procs,
             shell_sandbox,
             one_shot_unconfined,
@@ -256,6 +268,14 @@ impl ToolsService {
         self.bg_procs.has_running()
     }
 
+    fn register_update(&self, sandbox: WorkspaceSandbox) -> ToolsResult<WorkspaceSandbox> {
+        if self.host_managed_lease {
+            Ok(sandbox)
+        } else {
+            sandbox.registered(false)
+        }
+    }
+
     /// Restore a validated project snapshot without resolving paths against a new cwd.
     pub fn restore_access_roots(
         &self,
@@ -264,10 +284,8 @@ impl ToolsService {
         writes: &[String],
     ) -> ToolsResult<()> {
         let mut cfg = self.config.write();
-        let restored = roots
-            .clone()
-            .with_host_full_access(cfg.host_full_access)
-            .registered(false)?;
+        let restored =
+            self.register_update(roots.clone().with_host_full_access(cfg.host_full_access))?;
         cfg.extra_read_roots = reads.to_vec();
         cfg.extra_write_roots = writes.to_vec();
         *self.sandbox.write() = Arc::new(restored);
@@ -289,11 +307,12 @@ impl ToolsService {
         let mut cfg = self.config.write();
         let mut sandbox = self.sandbox.write();
         if cfg.host_full_access != host_full_access {
-            let next = sandbox
-                .as_ref()
-                .clone()
-                .with_host_full_access(host_full_access)
-                .registered(false)?;
+            let next = self.register_update(
+                sandbox
+                    .as_ref()
+                    .clone()
+                    .with_host_full_access(host_full_access),
+            )?;
             *sandbox = Arc::new(next);
         }
         cfg.host_full_access = host_full_access;
@@ -354,15 +373,7 @@ impl ToolsService {
             }
             cfg
         };
-        let root = next_cfg.resolve_workspace_root()?;
-        let rebuilt = WorkspaceSandbox::with_roots(
-            root,
-            &next_cfg.extra_read_roots,
-            &next_cfg.extra_write_roots,
-            next_cfg.host_full_access,
-        )?
-        .with_extra_deny_paths(next_cfg.extra_deny_paths)
-        .registered(false)?;
+        let rebuilt = self.register_update(WorkspaceSandbox::from_config(&next_cfg)?)?;
         Ok((stripped, rebuilt))
     }
 
@@ -402,14 +413,21 @@ impl ToolsService {
             {
                 return Err("stop active background processes before reducing access".into());
             }
-            let host_changed = next.host_full_access != guard.host_full_access;
-            if host_changed {
+            if self.host_managed_lease
+                && (next.extra_read_roots != guard.extra_read_roots
+                    || next.extra_write_roots != guard.extra_write_roots
+                    || next.extra_deny_paths != guard.extra_deny_paths)
+            {
+                // A remote Configure can replace grants as well as toggle Full Access.
+                *self.sandbox.write() = Arc::new(WorkspaceSandbox::from_config(&next)?);
+            } else if next.host_full_access != guard.host_full_access {
                 let mut sandbox = self.sandbox.write();
-                let updated = sandbox
-                    .as_ref()
-                    .clone()
-                    .with_host_full_access(next.host_full_access)
-                    .registered(false)?;
+                let updated = self.register_update(
+                    sandbox
+                        .as_ref()
+                        .clone()
+                        .with_host_full_access(next.host_full_access),
+                )?;
                 *sandbox = Arc::new(updated);
             }
             *guard = next;
