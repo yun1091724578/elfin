@@ -7,14 +7,14 @@
 //! or [`crate::CompositeToolsPlugin`].
 
 use corin_process::sandbox::{
-    launch_managed, DefaultProcessLauncher, LaunchedProcess, ProcessLauncher, SandboxCapabilities,
-    SandboxPolicy,
+    launch_managed_with_stdio, ChildStdio, DefaultProcessLauncher, LaunchedProcess,
+    ManagedSpawnRequest, ProcessLauncher, SandboxCapabilities, SandboxPolicy,
 };
 use corin_process::{JobLimits, ManagedChild};
 use elfin_ir::SandboxStatusReport;
 use std::fs::File;
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 
 /// Explicit stdio file handles handed to [`ShellSandboxLauncher::spawn_shell`].
@@ -45,6 +45,7 @@ impl ShellStdio {
 pub trait ShellSandboxLauncher: ProcessLauncher + Send + Sync {
     /// Spawn `cmd` with explicit `stdio` handles under `policy` and `limits`, returning a
     /// Corin [`ManagedChild`] so process-tree termination and job limits remain unified.
+    /// Treat the prepared command as consumed, even if the launch fails.
     fn spawn_shell(
         &self,
         cmd: &mut Command,
@@ -120,8 +121,7 @@ impl ShellExecutionBoundary {
     }
 }
 
-/// Default unconfined [`ShellSandboxLauncher`] delegating to `corin_process::sandbox::launch_managed`
-/// with [`DefaultProcessLauncher`] (zero raw `.spawn()` calls).
+/// Default unconfined [`ShellSandboxLauncher`] using [`launch_managed_with_stdio`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultShellLauncher;
 
@@ -149,6 +149,26 @@ impl ProcessLauncher for DefaultShellLauncher {
     ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
         DefaultProcessLauncher.spawn_managed(cmd, policy, limits)
     }
+
+    fn spawn_managed_with_stdio(
+        &self,
+        req: ManagedSpawnRequest,
+        limits: &JobLimits,
+        policy: &SandboxPolicy,
+    ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
+        DefaultProcessLauncher.spawn_managed_with_stdio(req, limits, policy)
+    }
+}
+
+fn file_stdio(file: File) -> ChildStdio {
+    #[cfg(windows)]
+    {
+        ChildStdio::OwnedHandle(file.into())
+    }
+    #[cfg(unix)]
+    {
+        ChildStdio::OwnedFd(file.into())
+    }
 }
 
 impl ShellSandboxLauncher for DefaultShellLauncher {
@@ -159,20 +179,23 @@ impl ShellSandboxLauncher for DefaultShellLauncher {
         policy: &SandboxPolicy,
         limits: &JobLimits,
     ) -> io::Result<ManagedChild> {
-        match stdio.stdin {
-            Some(file) => {
-                cmd.stdin(Stdio::from(file));
-            }
-            None => {
-                #[cfg(windows)]
-                cmd.stdin(ShellStdio::empty_input()?);
-                #[cfg(not(windows))]
-                cmd.stdin(Stdio::null());
-            }
-        }
-        cmd.stdout(Stdio::from(stdio.stdout))
-            .stderr(Stdio::from(stdio.stderr));
-        launch_managed(cmd, &DefaultProcessLauncher, policy, *limits).map(|(child, _)| child)
+        let stdin = match stdio.stdin {
+            Some(file) => file_stdio(file),
+            #[cfg(windows)]
+            None => ChildStdio::OwnedHandle(ShellStdio::empty_input()?.into()),
+            #[cfg(unix)]
+            None => ChildStdio::Null,
+        };
+        // Move the prepared command intact, including raw arguments and creation flags
+        // that cannot be reconstructed through Command's getters.
+        let placeholder = Command::new(cmd.get_program());
+        let req = ManagedSpawnRequest {
+            command: std::mem::replace(cmd, placeholder),
+            stdin,
+            stdout: file_stdio(stdio.stdout),
+            stderr: file_stdio(stdio.stderr),
+        };
+        launch_managed_with_stdio(req, self, policy, *limits).map(|(child, _)| child)
     }
 
     fn enforcement_report(&self) -> SandboxStatusReport {

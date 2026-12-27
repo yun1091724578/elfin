@@ -16,7 +16,7 @@ pub use config::{
     DEFAULT_HOOK_TIMEOUT_MS, HOOK_SCHEMA_VERSION,
 };
 pub use plugin::HooksPlugin;
-pub use runner::{execute_hook_rule_sync, SingleHookOutcome};
+pub use runner::{execute_hook_rule, SingleHookOutcome};
 pub use service::HooksService;
 pub use trust::{
     check_project_trust, grant_project_trust, is_project_trusted, normalize_workspace_key,
@@ -27,6 +27,7 @@ pub use trust::{
 mod tests {
     use super::*;
     use corin::core::CancelToken;
+    use corin_process::BoundedReaper;
     use elfin_ir::{HookDecision, HookEvent, HookFailurePolicy, HookRunRequest, HookScope};
     use serde_json::json;
     use std::path::PathBuf;
@@ -81,8 +82,9 @@ mod tests {
         assert!(!is_project_trusted(&trust_file, &ws, "aaa"));
     }
 
-    #[test]
-    fn runner_handles_exit_2_block_and_json_verdict() {
+    #[tokio::test]
+    async fn runner_handles_exit_2_block_and_json_verdict() {
+        let reaper = BoundedReaper::new(Default::default());
         let dir = TempDir::new("runner");
         let block_rule = HookRule {
             event: HookEvent::PreToolUse,
@@ -113,7 +115,14 @@ mod tests {
             stop_reason: None,
             stop_hook_active: false,
         };
-        let out = execute_hook_rule_sync(&block_rule, &req, Some(dir.path()), &CancelToken::new());
+        let out = execute_hook_rule(
+            &block_rule,
+            &req,
+            Some(dir.path()),
+            &reaper,
+            &CancelToken::new(),
+        )
+        .await;
         assert_eq!(out.decision, HookDecision::Block);
         assert!(out
             .reason
@@ -131,7 +140,14 @@ mod tests {
             ),
             ..block_rule
         };
-        let out2 = execute_hook_rule_sync(&allow_rule, &req, Some(dir.path()), &CancelToken::new());
+        let out2 = execute_hook_rule(
+            &allow_rule,
+            &req,
+            Some(dir.path()),
+            &reaper,
+            &CancelToken::new(),
+        )
+        .await;
         assert_eq!(out2.decision, HookDecision::Allow);
         assert_eq!(out2.updated_input, Some(json!({"command": "echo safe"})));
         assert_eq!(out2.additional_context.as_deref(), Some("note"));
@@ -220,8 +236,45 @@ mod tests {
         assert!(cfg.validated_trust_store_path().is_err());
     }
 
-    #[test]
-    fn runner_rejects_non_object_updated_input_under_fail_closed() {
+    #[tokio::test]
+    async fn plugin_disposal_stops_launches_on_retained_service() {
+        let dir = TempDir::new("dispose");
+        let file = dir.path().join("hooks.json");
+        let command = if cfg!(windows) { "exit /b 9" } else { "exit 9" };
+        std::fs::write(
+            &file,
+            json!({"version": 1, "hooks": {"PreToolUse": [{"id":"guard", "command":command}]}})
+                .to_string(),
+        )
+        .unwrap();
+        let app = corin::core::App::new();
+        let plugin = std::sync::Arc::new(HooksPlugin::default());
+        app.plugin(plugin.clone(), json!({"user_hooks_path":file}))
+            .await
+            .unwrap();
+        let service = plugin.service().unwrap();
+        let req: HookRunRequest = serde_json::from_value(json!({
+            "event":"pre_tool_use", "session_id":"s1", "run_id":"r1", "tool_name":"shell"
+        }))
+        .unwrap();
+        let first = service
+            .run_hooks(req.clone(), CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(first.decision, HookDecision::Deny);
+        assert_eq!(first.records[0].status, "error");
+        assert_eq!(first.records[0].exit_code, Some(9));
+
+        app.close().await;
+        let closed = service.run_hooks(req, CancelToken::new()).await.unwrap();
+        assert_eq!(closed.decision, HookDecision::Deny);
+        assert_eq!(closed.records[0].status, "spawn_error");
+        assert!(closed.reason.unwrap().contains("shutting down"));
+    }
+
+    #[tokio::test]
+    async fn runner_rejects_non_object_updated_input_under_fail_closed() {
+        let reaper = BoundedReaper::new(Default::default());
         let dir = TempDir::new("bad-updated-input");
         let rule = HookRule {
             event: HookEvent::PreToolUse,
@@ -252,7 +305,8 @@ mod tests {
             stop_reason: None,
             stop_hook_active: false,
         };
-        let out = execute_hook_rule_sync(&rule, &req, Some(dir.path()), &CancelToken::new());
+        let out =
+            execute_hook_rule(&rule, &req, Some(dir.path()), &reaper, &CancelToken::new()).await;
         assert_eq!(out.decision, HookDecision::Deny);
         assert_eq!(out.record.status, "invalid_updated_input");
     }
@@ -340,8 +394,9 @@ mod tests {
         assert_eq!(err.category, "cancel");
     }
 
-    #[test]
-    fn runner_rejects_updated_input_on_non_pre_tool_use_and_redacts_secrets() {
+    #[tokio::test]
+    async fn runner_rejects_updated_input_on_non_pre_tool_use_and_redacts_secrets() {
+        let reaper = BoundedReaper::new(Default::default());
         let dir = TempDir::new("non-pre-redact");
         let non_pre_rule = HookRule {
             event: HookEvent::PostToolUse,
@@ -372,8 +427,14 @@ mod tests {
             stop_reason: None,
             stop_hook_active: false,
         };
-        let out =
-            execute_hook_rule_sync(&non_pre_rule, &req, Some(dir.path()), &CancelToken::new());
+        let out = execute_hook_rule(
+            &non_pre_rule,
+            &req,
+            Some(dir.path()),
+            &reaper,
+            &CancelToken::new(),
+        )
+        .await;
         assert_eq!(out.record.status, "invalid_updated_input");
 
         let leak_rule = HookRule {
@@ -386,7 +447,14 @@ mod tests {
             ),
             ..non_pre_rule
         };
-        let leak = execute_hook_rule_sync(&leak_rule, &req, Some(dir.path()), &CancelToken::new());
+        let leak = execute_hook_rule(
+            &leak_rule,
+            &req,
+            Some(dir.path()),
+            &reaper,
+            &CancelToken::new(),
+        )
+        .await;
         assert_eq!(leak.decision, HookDecision::Block);
         let reason = leak.reason.unwrap_or_default();
         assert!(!reason.contains("sk-proj-1234567890abcdefghijklmnopqrstuvwx"));

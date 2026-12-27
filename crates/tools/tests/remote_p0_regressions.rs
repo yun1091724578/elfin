@@ -502,7 +502,9 @@ async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
     assert!(err.to_string().contains("fixture rejected shell"), "{err}");
     assert!(!service.config().enable_shell);
     assert_eq!(fiber.resolved()["enable_shell"], false);
-    service.configure_access(true, false, false).await.unwrap();
+    let receipt = service.configure_access(true, false, false).await.unwrap();
+    assert!(service.worker_pid().is_some());
+    service.confirm_receipt(receipt).unwrap();
     app.close().await;
 }
 
@@ -514,8 +516,9 @@ async fn access_update_is_confirmed_by_the_worker_before_the_fiber_commit() {
     let mut cfg = json!({"workspace_root":ws.path_str(), "worker_path":WORKER_BIN, "enable_shell":false, "enable_write":true});
     let fiber = app.plugin(plugin.clone(), cfg.clone()).await.unwrap();
     let svc = plugin.service().unwrap();
-    let pid = svc.configure_access(false, false, false).await.unwrap();
-    assert_eq!(svc.worker_pid(), Some(pid));
+    let receipt = svc.configure_access(false, false, false).await.unwrap();
+    let pid = svc.worker_pid().unwrap();
+    svc.confirm_receipt(receipt).unwrap();
     assert_eq!(fiber.resolved()["enable_write"], true);
     cfg["enable_write"] = json!(false);
     fiber.try_update_volatile(&cfg).await.unwrap().unwrap();
@@ -527,6 +530,33 @@ async fn access_update_is_confirmed_by_the_worker_before_the_fiber_commit() {
     assert!(specs.iter().any(|s| s.definition.name == "read_file"));
     assert!(!specs.iter().any(|s| s.definition.name == "write_file"));
     assert_eq!(svc.worker_pid(), Some(pid));
+    svc.confirm_receipt(receipt).unwrap();
+    app.close().await;
+}
+
+#[tokio::test]
+async fn newer_access_config_invalidates_receipt_on_the_same_worker() {
+    let ws = TempWorkspace::new("stale_access");
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    app.plugin(
+        plugin.clone(),
+        json!({"workspace_root": ws.path_str(), "worker_path": WORKER_BIN, "eager_start": false}),
+    )
+    .await
+    .unwrap();
+    let svc = plugin.service().unwrap();
+    assert!(svc.worker_pid().is_none());
+    let first = svc.configure_access(false, false, false).await.unwrap();
+    let pid = svc.worker_pid().unwrap();
+    svc.confirm_receipt(first).unwrap();
+
+    let second = svc.configure_access(true, false, false).await.unwrap();
+    assert_eq!(svc.worker_pid(), Some(pid));
+    assert_eq!(first.worker_gen, second.worker_gen);
+    assert!(second.config_gen > first.config_gen);
+    assert!(svc.confirm_receipt(first).is_err());
+    svc.confirm_receipt(second).unwrap();
     app.close().await;
 }
 

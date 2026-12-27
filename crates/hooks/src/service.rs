@@ -1,9 +1,12 @@
 //! Corin `hooks@1` service implementation (`HooksService`).
 
 use crate::config::{load_hooks_snapshot, HooksPluginConfig};
-use crate::runner::execute_hook_rule_sync;
+use crate::runner::execute_hook_rule;
 use crate::trust::{check_project_trust, grant_project_trust, revoke_project_trust};
-use corin::core::{run_blocking_io, BoxFuture, CallContext, CancelToken, ErrorPayload};
+use corin::core::{
+    run_blocking_io, BlockingError, BoxFuture, CallContext, CancelToken, ErrorPayload,
+};
+use corin_process::{BoundedReaper, BoundedReaperConfig};
 use elfin_contracts::HookContract;
 use elfin_ir::{
     HookDecision, HookEvent, HookRuleSummary, HookRunOutcome, HookRunRequest, HookScope,
@@ -17,8 +20,20 @@ use std::sync::Arc;
 /// Reloads hooks metadata cleanly on demand (respecting SHA-256 project fingerprint trust) so
 /// `/hooks trust`, `/hooks revoke`, or editing `~/.elfin/hooks.json` takes effect immediately
 /// without restarting the process.
+#[derive(Clone)]
 pub struct HooksService {
     config: Arc<HooksPluginConfig>,
+    reaper: Arc<BoundedReaper>,
+}
+
+fn cancelled(message: impl Into<String>) -> Box<ErrorPayload> {
+    Box::new(
+        ErrorPayload::new(message)
+            .with_code("host_cancel")
+            .with_category("cancel")
+            .with_certainty("not_executed")
+            .with_retry("safe"),
+    )
 }
 
 fn resolve_trust_store_or_err(
@@ -45,7 +60,13 @@ impl HooksService {
     pub fn new(config: HooksPluginConfig) -> Self {
         Self {
             config: Arc::new(config),
+            reaper: BoundedReaper::new(BoundedReaperConfig::default()),
         }
+    }
+
+    pub(crate) fn close_reaper(&self) {
+        // Stop new launches immediately. Corin drains admitted children on its own threads.
+        self.reaper.shutdown(std::time::Duration::ZERO);
     }
 
     pub fn config(&self) -> &HooksPluginConfig {
@@ -70,17 +91,11 @@ impl HooksService {
             return Ok(HookRunOutcome::allow());
         }
         if cancel.is_cancelled() {
-            return Err(Box::new(
-                ErrorPayload::new("hooks@1 execution cancelled")
-                    .with_code("host_cancel")
-                    .with_category("cancel")
-                    .with_certainty("not_executed")
-                    .with_retry("safe"),
-            ));
+            return Err(cancelled("hooks@1 execution cancelled"));
         }
         let cfg = Arc::clone(&self.config);
         let ws = self.workspace_path();
-        let res = run_blocking_io(cancel.clone(), move |task_cancel| {
+        let (rules, project_trusted, ws) = run_blocking_io(cancel.clone(), move |_| {
             let loaded = load_hooks_snapshot(&cfg);
             let project_trusted = match (
                 loaded.project_sha256.as_deref(),
@@ -92,72 +107,73 @@ impl HooksService {
                 }
                 _ => false,
             };
-
-            let mut outcome = HookRunOutcome::allow();
-            let mut active_req = req;
-            for rule in loaded.rules {
-                if task_cancel.is_cancelled() {
-                    return Err(format!("hook execution cancelled before `{}`", rule.id));
-                }
-                if rule.event != active_req.event {
-                    continue;
-                }
-                if rule.scope == HookScope::Project && !project_trusted {
-                    continue;
-                }
-                if matches!(
-                    active_req.event,
-                    HookEvent::PreToolUse | HookEvent::PostToolUse
-                ) && !rule.matches_tool(active_req.tool_name.as_deref())
-                {
-                    continue;
-                }
-                let single = execute_hook_rule_sync(&rule, &active_req, ws.as_deref(), task_cancel);
-                if single.record.status == "cancelled" {
-                    return Err(single
-                        .record
-                        .summary
-                        .unwrap_or_else(|| format!("hook `{}` cancelled", rule.id)));
-                }
-                outcome.records.push(single.record);
-                if let Some(ctx_text) = single.additional_context {
-                    if !ctx_text.trim().is_empty() {
-                        outcome.additional_context.push(ctx_text);
-                    }
-                }
-                if active_req.event == HookEvent::PreToolUse {
-                    if let Some(updated) = single.updated_input {
-                        active_req.tool_input = Some(updated.clone());
-                        outcome.updated_input = Some(updated);
-                    }
-                }
-                if single.decision != HookDecision::Allow {
-                    outcome.decision = single.decision;
-                    outcome.reason = single.reason;
-                    break;
-                }
-            }
-            Ok(outcome)
+            (loaded.rules, project_trusted, ws)
         })
         .await
-        .map_err(|err| {
-            Box::new(
-                ErrorPayload::new(format!("hooks@1 execution aborted: {err}"))
+        .map_err(|err| match err {
+            BlockingError::CancelledBeforeStart(msg) | BlockingError::CancelledInFlight(msg) => {
+                cancelled(msg)
+            }
+            BlockingError::Failed(msg) => Box::new(
+                ErrorPayload::new(format!("hooks@1 execution aborted: {msg}"))
                     .with_code("hooks.aborted")
                     .with_category("internal")
                     .with_certainty("unknown")
                     .with_retry("safe"),
-            )
+            ),
         })?;
-        res.map_err(|msg| {
-            Box::new(
-                ErrorPayload::new(msg)
-                    .with_code("host_cancel")
-                    .with_category("cancel")
-                    .with_certainty("not_executed")
-                    .with_retry("safe"),
-            )
-        })
+
+        let mut outcome = HookRunOutcome::allow();
+        let mut active_req = req;
+        for rule in rules {
+            if cancel.is_cancelled() {
+                return Err(cancelled(format!(
+                    "hook execution cancelled before `{}`",
+                    rule.id
+                )));
+            }
+            if rule.event != active_req.event {
+                continue;
+            }
+            if rule.scope == HookScope::Project && !project_trusted {
+                continue;
+            }
+            if matches!(
+                active_req.event,
+                HookEvent::PreToolUse | HookEvent::PostToolUse
+            ) && !rule.matches_tool(active_req.tool_name.as_deref())
+            {
+                continue;
+            }
+            let single =
+                execute_hook_rule(&rule, &active_req, ws.as_deref(), &self.reaper, &cancel).await;
+            if single.record.status == "cancelled" {
+                return Err(cancelled(
+                    single
+                        .record
+                        .summary
+                        .unwrap_or_else(|| format!("hook `{}` cancelled", rule.id)),
+                ));
+            }
+            outcome.records.push(single.record);
+            if let Some(ctx_text) = single.additional_context {
+                if !ctx_text.trim().is_empty() {
+                    outcome.additional_context.push(ctx_text);
+                }
+            }
+            if active_req.event == HookEvent::PreToolUse {
+                if let Some(updated) = single.updated_input {
+                    active_req.tool_input = Some(updated.clone());
+                    outcome.updated_input = Some(updated);
+                }
+            }
+            if single.decision != HookDecision::Allow {
+                outcome.decision = single.decision;
+                outcome.reason = single.reason;
+                break;
+            }
+        }
+        Ok(outcome)
     }
 
     pub async fn status_snapshot(
@@ -336,33 +352,25 @@ impl HookContract for HooksService {
         req: HookRunRequest,
     ) -> BoxFuture<Result<HookRunOutcome, ErrorPayload>> {
         let cancel = ctx.cancel().clone();
-        let this = Self {
-            config: Arc::clone(&self.config),
-        };
+        let this = self.clone();
         Box::pin(async move { this.run_hooks(req, cancel).await.map_err(|e| *e) })
     }
 
     fn status(&self, ctx: CallContext) -> BoxFuture<Result<HookStatus, ErrorPayload>> {
         let cancel = ctx.cancel().clone();
-        let this = Self {
-            config: Arc::clone(&self.config),
-        };
+        let this = self.clone();
         Box::pin(async move { this.status_snapshot(cancel).await.map_err(|e| *e) })
     }
 
     fn trust_project(&self, ctx: CallContext) -> BoxFuture<Result<HookTrustResult, ErrorPayload>> {
         let cancel = ctx.cancel().clone();
-        let this = Self {
-            config: Arc::clone(&self.config),
-        };
+        let this = self.clone();
         Box::pin(async move { this.trust_current_project(cancel).await.map_err(|e| *e) })
     }
 
     fn revoke_project(&self, ctx: CallContext) -> BoxFuture<Result<HookTrustResult, ErrorPayload>> {
         let cancel = ctx.cancel().clone();
-        let this = Self {
-            config: Arc::clone(&self.config),
-        };
+        let this = self.clone();
         Box::pin(async move { this.revoke_current_project(cancel).await.map_err(|e| *e) })
     }
 }

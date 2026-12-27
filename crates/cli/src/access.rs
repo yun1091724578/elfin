@@ -48,7 +48,7 @@ use corin::core::{run_blocking_io, BoxFuture, CancelToken, Ctx, Disposable, Fibe
 use elfin_contracts::PermissionContractClient;
 use elfin_ir::{AccessProfile, PermissionMode, SandboxModeKind, SandboxStatusReport};
 use elfin_sandbox::{InPlaceSandboxConfig, ToolBoundary};
-use elfin_tools::ToolsService;
+use elfin_tools::{ConfigureReceipt, ToolsService};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -478,7 +478,7 @@ impl AccessController {
         &self,
         next: &EffectiveAccess,
         restore: Option<corin::core::Config>,
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Option<ConfigureReceipt>, String> {
         let host = next.state.profile.allows_host_paths();
         let write = !next.state.read_only;
         let shell = next.shell_enabled();
@@ -523,11 +523,15 @@ impl AccessController {
         Ok(receipt)
     }
 
-    fn confirm_worker(&self, receipt: Option<u32>) -> Result<(), String> {
-        if let Some(pid) = receipt {
-            if self.remote_tools.as_ref().and_then(|w| w.worker_pid()) != Some(pid) {
-                return Err("worker changed before access commit".into());
-            }
+    fn confirm_worker(&self, receipt: Option<ConfigureReceipt>) -> Result<(), String> {
+        if let Some(receipt) = receipt {
+            let worker = self
+                .remote_tools
+                .as_ref()
+                .ok_or("worker missing before access commit")?;
+            worker
+                .confirm_receipt(receipt)
+                .map_err(|e| format!("worker changed before access commit: {e}"))?;
         }
         Ok(())
     }

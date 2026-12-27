@@ -10,8 +10,9 @@
 use crate::config::{HookInvocation, HookRule};
 use corin::core::CancelToken;
 use corin_process::{
-    apply_filtered_env, default_safe_env_allowlist, DefaultProcessLauncher, JobLimits,
-    SandboxPolicy,
+    apply_filtered_env, default_safe_env_allowlist, run_managed_command, BoundedReaper,
+    CommandTermination, DefaultProcessLauncher, JobLimits, ManagedCommandOutput,
+    ManagedCommandRequest, ReapStatus, SandboxPolicy, UnconfirmedResourcePolicy,
 };
 use elfin_ir::{
     redact_secrets_in_text, HookDecision, HookEvent, HookExecutionRecord, HookFailurePolicy,
@@ -19,9 +20,9 @@ use elfin_ir::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_HOOK_STDOUT_BYTES: usize = 256 * 1024;
@@ -120,9 +121,6 @@ fn build_command(rule: &HookRule, cwd: Option<&Path>) -> Command {
             }
         }
     };
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -145,24 +143,6 @@ fn build_command(rule: &HookRule, cwd: Option<&Path>) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
-}
-
-fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while buf.len() < limit {
-        let want = (limit - buf.len()).min(chunk.len());
-        match reader.read(&mut chunk[..want]) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    // Drain any excess bytes without buffering them so the child never blocks on a full pipe.
-    let mut sink = [0u8; 4096];
-    while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
-    buf
 }
 
 fn truncate_summary(raw: &str) -> Option<String> {
@@ -218,11 +198,12 @@ fn failure_outcome(
     }
 }
 
-/// Execute a single hook rule synchronously (MUST run inside `corin::core::run_blocking_io`).
-pub fn execute_hook_rule_sync(
+/// Execute one hook with bounded pipe capture and supervised process-tree cleanup.
+pub async fn execute_hook_rule(
     rule: &HookRule,
     req: &HookRunRequest,
     cwd: Option<&Path>,
+    reaper: &Arc<BoundedReaper>,
     cancel: &CancelToken,
 ) -> SingleHookOutcome {
     let started = Instant::now();
@@ -236,110 +217,67 @@ pub fn execute_hook_rule_sync(
         );
     }
 
-    let mut cmd = build_command(rule, cwd);
-    let launcher = DefaultProcessLauncher;
-    let policy = SandboxPolicy::default();
-    let mut managed = match corin_process::sandbox::launch_managed(
-        &mut cmd,
-        &launcher,
-        &policy,
-        JobLimits::default(),
-    ) {
-        Ok((child, _)) => child,
-        Err(err) => {
-            let elapsed = started.elapsed().as_millis() as u64;
-            return failure_outcome(
-                rule,
-                "spawn_error",
-                elapsed,
-                None,
-                format!("failed to spawn hook `{}`: {err}", rule.id),
-            );
-        }
+    let request = ManagedCommandRequest {
+        command: build_command(rule, cwd),
+        stdin: Some(build_stdin_payload(req, cwd)),
+        limits: JobLimits::default(),
+        policy: SandboxPolicy::default(),
+        // Unix process groups cannot confirm tree emptiness. These commands hold
+        // no sandbox leases, so a normal main exit need not consume a quarantine slot.
+        unconfirmed_policy: if cfg!(unix) {
+            UnconfirmedResourcePolicy::ReleaseAfterMainExit
+        } else {
+            UnconfirmedResourcePolicy::QuarantineUntilShutdown
+        },
+        timeout: Some(Duration::from_millis(rule.timeout_ms)),
+        reap_budget: Duration::from_secs(2),
+        max_stdout_bytes: MAX_HOOK_STDOUT_BYTES,
+        max_stderr_bytes: MAX_HOOK_STDERR_BYTES,
     };
+    let result = run_managed_command(request, &DefaultProcessLauncher, reaper, cancel).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(output) => interpret_output(rule, elapsed_ms, output),
+        Err(err) => failure_outcome(
+            rule,
+            "spawn_error",
+            elapsed_ms,
+            None,
+            format!("failed to run hook `{}`: {err}", rule.id),
+        ),
+    }
+}
 
-    let (stdin, stdout, stderr) = managed.take_stdio();
-    let payload = build_stdin_payload(req, cwd);
-
-    let stdin_handle = stdin.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let _ = pipe.write_all(&payload);
-            let _ = pipe.flush();
-        })
-    });
-    let stdout_handle =
-        stdout.map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_HOOK_STDOUT_BYTES)));
-    let stderr_handle =
-        stderr.map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_HOOK_STDERR_BYTES)));
-
-    let deadline = started + Duration::from_millis(rule.timeout_ms);
-    let exit_status = loop {
-        if cancel.is_cancelled() {
-            managed.terminate_and_reap();
-            join_discard(stdin_handle);
-            join_discard(stdout_handle);
-            join_discard(stderr_handle);
-            let elapsed = started.elapsed().as_millis() as u64;
+fn interpret_output(
+    rule: &HookRule,
+    elapsed_ms: u64,
+    output: ManagedCommandOutput,
+) -> SingleHookOutcome {
+    let code = match output.termination {
+        CommandTermination::Cancelled => {
             return failure_outcome(
                 rule,
                 "cancelled",
-                elapsed,
+                elapsed_ms,
                 None,
                 format!("hook `{}` cancelled while running", rule.id),
             );
         }
-        match managed.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    managed.terminate_and_reap();
-                    join_discard(stdin_handle);
-                    join_discard(stdout_handle);
-                    join_discard(stderr_handle);
-                    let elapsed = started.elapsed().as_millis() as u64;
-                    return failure_outcome(
-                        rule,
-                        "timeout",
-                        elapsed,
-                        None,
-                        format!("hook `{}` timed out after {}ms", rule.id, rule.timeout_ms),
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                managed.terminate_and_reap();
-                join_discard(stdin_handle);
-                join_discard(stdout_handle);
-                join_discard(stderr_handle);
-                let elapsed = started.elapsed().as_millis() as u64;
-                return failure_outcome(
-                    rule,
-                    "wait_error",
-                    elapsed,
-                    None,
-                    format!("failed waiting for hook `{}`: {err}", rule.id),
-                );
-            }
+        CommandTermination::TimedOut => {
+            return failure_outcome(
+                rule,
+                "timeout",
+                elapsed_ms,
+                None,
+                format!("hook `{}` timed out after {}ms", rule.id, rule.timeout_ms),
+            );
         }
+        CommandTermination::Exited(code) => code,
     };
+    let stdout_text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
 
-    // Reap any remaining descendant processes in the Job Object / process group so a detached
-    // grandchild inheriting stdout/stderr can never hang pipe draining indefinitely.
-    managed.terminate_and_reap();
-    join_discard(stdin_handle);
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let code = exit_status.code();
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
-    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-
-    // Exit 2: industry-standard explicit blocking feedback (stderr -> model).
+    // An explicit block takes precedence over a fail-open cleanup error.
     if code == Some(2) {
         let reason = if stderr_text.is_empty() {
             if stdout_text.is_empty() {
@@ -368,6 +306,16 @@ pub fn execute_hook_rule_sync(
         };
     }
 
+    if let ReapStatus::Failed(reason) = output.reap_status {
+        return failure_outcome(
+            rule,
+            "spawn_error",
+            elapsed_ms,
+            code,
+            format!("failed to reap hook `{}`: {reason}", rule.id),
+        );
+    }
+
     // Any other non-zero exit code is treated as an unexpected hook failure.
     if code != Some(0) {
         let msg = if stderr_text.is_empty() {
@@ -382,6 +330,16 @@ pub fn execute_hook_rule_sync(
         return failure_outcome(rule, "error", elapsed_ms, code, msg);
     }
 
+    // Only a complete stream can establish that the verdict was empty or valid JSON.
+    if output.stdout_truncated {
+        return failure_outcome(
+            rule,
+            "invalid_json",
+            elapsed_ms,
+            code,
+            format!("hook `{}` stdout was truncated before EOF", rule.id),
+        );
+    }
     // Exit 0: parse optional JSON verdict from stdout; empty stdout = Allow.
     if stdout_text.is_empty() {
         return SingleHookOutcome {
@@ -489,8 +447,135 @@ pub fn execute_hook_rule_sync(
     }
 }
 
-fn join_discard<T>(handle: Option<std::thread::JoinHandle<T>>) {
-    if let Some(h) = handle {
-        let _ = h.join();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elfin_ir::HookScope;
+
+    fn request() -> HookRunRequest {
+        serde_json::from_value(json!({
+            "event": "post_tool_use", "session_id": "s1", "run_id": "r1",
+            "tool_name": "shell", "tool_input": {"command": "echo hello"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn post_tool_use_keeps_output_at_the_limit_before_json_escaping() {
+        let mut req = request();
+        req.tool_output = Some("\n\"".repeat(MAX_HOOK_TOOL_OUTPUT_BYTES / 2));
+        let payload: Value = serde_json::from_slice(&build_stdin_payload(&req, None)).unwrap();
+        assert_eq!(payload["event"], "PostToolUse");
+        assert_eq!(payload["tool_input"], json!({"command": "echo hello"}));
+        assert_eq!(payload["tool_output"].as_str(), req.tool_output.as_deref());
+    }
+
+    #[tokio::test]
+    async fn large_tool_input_reaches_hook_and_only_tool_output_is_truncated() {
+        let mut req = request();
+        req.event = HookEvent::PreToolUse;
+        req.tool_name = Some("write_file".into());
+        req.tool_input = Some(json!({"content": "x".repeat(MAX_HOOK_TOOL_OUTPUT_BYTES + 1)}));
+        let prefix = "x".repeat(MAX_HOOK_TOOL_OUTPUT_BYTES - 1);
+        req.tool_output = Some(format!("{prefix}雪"));
+
+        // Echo the JSON received on stdin through the PreToolUse verdict.
+        let rule = HookRule {
+            event: req.event,
+            invocation: HookInvocation::Shell(if cfg!(windows) {
+                concat!(
+                    r#"echo {"updated_input": & powershell -NoProfile -NonInteractive -Command "#,
+                    r#""[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())" & echo }"#,
+                )
+                .into()
+            } else {
+                r#"printf '{"updated_input":'; cat; printf '}'"#.into()
+            }),
+            timeout_ms: 5_000,
+            ..test_rule()
+        };
+        let reaper = BoundedReaper::new(Default::default());
+        let outcome = execute_hook_rule(&rule, &req, None, &reaper, &CancelToken::new()).await;
+        assert_eq!(outcome.record.status, "allow", "{:?}", outcome.record);
+        assert_eq!(outcome.record.exit_code, Some(0));
+        let payload = outcome.updated_input.unwrap();
+        assert_eq!(payload.get("tool_input"), req.tool_input.as_ref());
+        assert_eq!(
+            payload["tool_output"],
+            format!("{prefix}\n[truncated at {MAX_HOOK_TOOL_OUTPUT_BYTES} bytes]")
+        );
+    }
+
+    fn test_rule() -> HookRule {
+        HookRule {
+            event: HookEvent::PostToolUse,
+            scope: HookScope::User,
+            id: "test".into(),
+            matcher: None,
+            invocation: HookInvocation::Shell("exit 0".into()),
+            timeout_ms: 250,
+            failure_policy: HookFailurePolicy::FailOpen,
+            env: Default::default(),
+            inherit_all_env: false,
+        }
+    }
+
+    #[test]
+    fn explicit_block_survives_cleanup_failure_and_truncated_allow_is_invalid() {
+        let mut rule = test_rule();
+        let mut output = ManagedCommandOutput {
+            termination: CommandTermination::Exited(Some(2)),
+            reap_status: ReapStatus::Failed("fixture".into()),
+            stdout: b"blocked by policy".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let blocked = interpret_output(&rule, 1, output.clone());
+        assert_eq!(blocked.decision, HookDecision::Block);
+        assert_eq!(blocked.reason.as_deref(), Some("blocked by policy"));
+
+        rule.failure_policy = HookFailurePolicy::FailClosed;
+        output.termination = CommandTermination::Exited(Some(0));
+        assert_eq!(
+            interpret_output(&rule, 1, output.clone()).record.status,
+            "spawn_error"
+        );
+        output.reap_status = ReapStatus::ConfirmedEmpty;
+        output.stdout = br#"{"decision":"allow"}"#.to_vec();
+        output.stdout_truncated = true;
+        let incomplete = interpret_output(&rule, 1, output);
+        assert_eq!(incomplete.decision, HookDecision::Deny);
+        assert_eq!(incomplete.record.status, "invalid_json");
+    }
+
+    #[tokio::test]
+    async fn interrupted_hooks_keep_distinct_status_and_failure_policy() {
+        let reaper = BoundedReaper::new(Default::default());
+        let mut req = request();
+        req.tool_output = Some("x".repeat(MAX_HOOK_TOOL_OUTPUT_BYTES));
+        let mut rule = test_rule();
+        rule.invocation = HookInvocation::Shell(if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul".into()
+        } else {
+            "sleep 30".into()
+        });
+        let timeout = execute_hook_rule(&rule, &req, None, &reaper, &CancelToken::new()).await;
+        assert_eq!(timeout.record.status, "timeout");
+        assert_eq!(timeout.decision, HookDecision::Allow);
+        assert!(timeout.additional_context.unwrap().contains("timed out"));
+
+        rule.timeout_ms = 10_000;
+        rule.failure_policy = HookFailurePolicy::FailClosed;
+        let cancel = CancelToken::new();
+        let (cancelled, ()) = tokio::join!(
+            execute_hook_rule(&rule, &req, None, &reaper, &cancel),
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cancel.cancel();
+            }
+        );
+        assert_eq!(cancelled.record.status, "cancelled");
+        assert_eq!(cancelled.decision, HookDecision::Deny);
     }
 }

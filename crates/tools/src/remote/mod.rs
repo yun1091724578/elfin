@@ -1,7 +1,7 @@
 //! Out-of-process T3 `tools@1` adapter (`RemoteToolsPlugin` / `RemoteToolsService`) built atop
 //! the generic `wire` / `transport` / `supervisor` carrier layer (ADR 0003).
 
-pub use corin_process::{supervisor, wire};
+pub use corin_process::{supervisor, wire, AppliedConfigReceipt as ConfigureReceipt};
 
 use crate::config::{
     apply_volatile_tools_config, tools_config_schema_properties, validate_config,
@@ -24,8 +24,8 @@ use corin_process::supervisor::{
 };
 use corin_process::wire::{WireErrorCodes, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES};
 use corin_process::{
-    strip_windows_verbatim_prefix, JobLimits, ProcessLauncher, SandboxCapabilities,
-    SandboxEnforcement, SandboxPolicy,
+    strip_windows_verbatim_prefix, ConfigureOptions, ConfigureOutcome, JobLimits, ProcessLauncher,
+    SandboxCapabilities, SandboxEnforcement, SandboxPolicy,
 };
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{
@@ -411,7 +411,7 @@ impl RemoteToolsService {
         enable_write: bool,
         enable_shell: bool,
         host_full_access: bool,
-    ) -> ToolsResult<u32> {
+    ) -> ToolsResult<ConfigureReceipt> {
         // Synchronous Fiber updates serialize with each other. They must never
         // block the runtime thread waiting for an in-flight worker receipt.
         let _guard = self.access_update.lock().await;
@@ -422,30 +422,40 @@ impl RemoteToolsService {
         validate_config(&next).map_err(|e| ToolsError::Config(e.join("; ")))?;
         let raw = serde_json::to_value(&next).map_err(|e| ToolsError::Protocol(e.to_string()))?;
         let cancel = corin::core::CancelToken::new();
-        // Corin 1.4 caches desired configuration without a receipt for idle
-        // supervisors. Require the same ready process on both sides of the RPC.
+        // A live-only Configure does not start an idle, lazy supervisor.
         self.supervisor
             .ensure_ready(&cancel)
             .await
             .map_err(|e| ToolsError::Io(e.message))?;
-        let pid = self
-            .worker_pid()
-            .ok_or_else(|| ToolsError::Io("worker not ready".into()))?;
-        self.supervisor
-            .reconfigure_async(raw, &cancel)
+        let receipt = match self
+            .supervisor
+            .reconfigure_confirmed(raw, ConfigureOptions { require_live: true }, &cancel)
             .await
-            .map_err(|e| ToolsError::Io(e.message))?;
-        // A closing worker may still have a PID while its request channel
-        // is already closed. ensure_ready also checks that channel.
+        {
+            ConfigureOutcome::Applied(receipt) => receipt,
+            ConfigureOutcome::Rejected { error, .. } | ConfigureOutcome::Unknown { error, .. } => {
+                return Err(ToolsError::Io(error.message));
+            }
+            ConfigureOutcome::Queued { .. } | ConfigureOutcome::DesiredOnly { .. } => {
+                return Err(ToolsError::Io(
+                    "live worker did not confirm Configure".into(),
+                ));
+            }
+        };
+        // Acquire the config lock first, as in commit_config. The supervisor's
+        // commit callback must not take external locks or perform I/O.
+        let mut current = self.config.write();
         self.supervisor
-            .ensure_ready(&cancel)
-            .await
-            .map_err(|e| ToolsError::Io(e.message))?;
-        if self.worker_pid() != Some(pid) {
-            return Err(ToolsError::Io("worker changed during Configure".into()));
-        }
-        *self.config.write() = next;
-        Ok(pid)
+            .commit_if_exact(receipt, || *current = next)
+            .map_err(|e| ToolsError::Io(e.to_string()))?;
+        Ok(receipt)
+    }
+
+    /// Verify that the same live worker still has exactly this configuration.
+    pub fn confirm_receipt(&self, receipt: ConfigureReceipt) -> ToolsResult<()> {
+        self.supervisor
+            .commit_if_exact(receipt, || ())
+            .map_err(|e| ToolsError::Io(e.to_string()))
     }
 
     // Both callers serialize the entire read/modify/publish operation.

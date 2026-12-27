@@ -77,10 +77,10 @@ pub use remote::wire::{
     WireErrorCodes, DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
 };
 pub use remote::{
-    resolve_worker_binary, tools_wire_error_codes, validate_remote_config, RemoteToolsConfig,
-    RemoteToolsPlugin, RemoteToolsService, ENV_WORKER_BIN, ERROR_CODE_DISCONNECTED,
-    ERROR_CODE_PROTOCOL, ERROR_CODE_UNAVAILABLE, LEGACY_ENV_WORKER_BIN, WIRE_PROTOCOL_VERSION,
-    WORKER_BINARY_NAME,
+    resolve_worker_binary, tools_wire_error_codes, validate_remote_config, ConfigureReceipt,
+    RemoteToolsConfig, RemoteToolsPlugin, RemoteToolsService, ENV_WORKER_BIN,
+    ERROR_CODE_DISCONNECTED, ERROR_CODE_PROTOCOL, ERROR_CODE_UNAVAILABLE, LEGACY_ENV_WORKER_BIN,
+    WIRE_PROTOCOL_VERSION, WORKER_BINARY_NAME,
 };
 pub use sandbox::WorkspaceSandbox;
 pub use service::{ToolsService, TOOLS_SERVICE_KEY};

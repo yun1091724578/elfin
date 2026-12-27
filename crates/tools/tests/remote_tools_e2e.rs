@@ -13,7 +13,7 @@ use elfin_tools::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -148,21 +148,34 @@ fn slow_sleep_cmd() -> &'static str {
 }
 
 fn kill_pid_externally(pid: u32) {
-    if cfg!(windows) {
-        let _ = Command::new("taskkill")
+    let mut command = if cfg!(windows) {
+        if Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        // Restricted Windows hosts may deny taskkill even for our own worker.
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Stop-Process -Id {pid} -Force -ErrorAction Stop"),
+        ]);
+        command
     } else {
-        let _ = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+        let mut command = Command::new("kill");
+        command.args(["-9", &pid.to_string()]);
+        command
+    };
+    let output = command.output().expect("launch worker termination command");
+    assert!(
+        output.status.success(),
+        "failed to terminate worker {pid}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn fake_shell_worker(script: &str) -> (String, Vec<String>) {
@@ -454,6 +467,12 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
 
     let remote_svc = crash_plugin.service().unwrap();
     let pid_before = remote_svc.worker_pid().expect("initial worker pid");
+    let cfg = remote_svc.config();
+    let receipt = remote_svc
+        .configure_access(cfg.enable_write, cfg.enable_shell, cfg.host_full_access)
+        .await
+        .unwrap();
+    remote_svc.confirm_receipt(receipt).unwrap();
     let engine = engine_plugin.service().unwrap();
 
     let mut st = engine
@@ -505,6 +524,7 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     assert_eq!(r2.status, RunStatus::Completed);
     let pid_after = remote_svc.worker_pid().expect("restarted worker pid");
     assert_ne!(pid_after, pid_before);
+    assert!(remote_svc.confirm_receipt(receipt).is_err());
 
     app.close().await;
 }

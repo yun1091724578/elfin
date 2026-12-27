@@ -3,16 +3,21 @@ use crate::config::{ProviderPreset, ResolvedUiMode};
 use crate::editor::FoldInspectEntry;
 use crate::render::Renderer;
 use crate::settings::{CliSettings, ModelProfile, SettingsPatch};
-use corin::core::{run_blocking_io, CancelToken};
+use corin::core::CancelToken;
+use corin_process::{
+    run_managed_command, BoundedReaper, BoundedReaperConfig, CommandTermination,
+    DefaultProcessLauncher, JobLimits, ManagedCommandRequest, ReapStatus, SandboxPolicy,
+    UnconfirmedResourcePolicy,
+};
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
-const CLIPBOARD_WRITE_CHUNK_BYTES: usize = 8192;
+static CLIPBOARD_REAPER: LazyLock<Arc<BoundedReaper>> =
+    LazyLock::new(|| BoundedReaper::new(BoundedReaperConfig::default()));
 
 /// Outcome of the interactive `/model` selector (supports saved profiles, models, and adding new
 /// profiles).
@@ -574,10 +579,7 @@ impl CliService {
     }
 }
 
-/// Stream UTF-8 text directly into a clipboard command's stdin inside a single governed blocking
-/// task using `corin_process::ManagedChild` (zero raw `Command::spawn`, zero temp files, zero
-/// 2-slot blocking-pool deadlock, and `Stdio::null()` on stdout/stderr so forked X11 clipboard
-/// daemons like `xclip`/`xsel` exit immediately without hanging).
+/// Corin drains the pipes independently so a full stdin cannot stall cancellation.
 async fn pipe_text_to_command(
     bin: &'static str,
     args: &'static [&'static str],
@@ -594,95 +596,53 @@ async fn pipe_text_to_command_with_timeout(
     cancel: CancelToken,
     timeout: Duration,
 ) -> Result<(), String> {
-    let join_res = run_blocking_io(cancel, move |task_cancel| -> Result<(), String> {
-        if task_cancel.is_cancelled() {
-            return Err(format!("{bin} cancelled"));
+    if cancel.is_cancelled() {
+        return Err(format!("{bin} cancelled"));
+    }
+    let mut command = Command::new(bin);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        if bin.eq_ignore_ascii_case("powershell") || bin.eq_ignore_ascii_case("pwsh") {
+            // Only built-in modules are needed for Set-Clipboard.
+            command.env("PSModulePath", "");
         }
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if bin.eq_ignore_ascii_case("powershell") || bin.eq_ignore_ascii_case("pwsh") {
-                // Prevent PowerShell from scanning machine/user module trees when only built-in
-                // `$PSHOME\Modules` (`Set-Clipboard` / `[Console]::In`) is needed.
-                cmd.env("PSModulePath", "");
-            }
-        }
-
-        let (mut child, _) = corin_process::sandbox::launch_managed(
-            &mut cmd,
-            &corin_process::DefaultProcessLauncher,
-            &corin_process::SandboxPolicy::default(),
-            corin_process::JobLimits::default(),
-        )
+    }
+    let req = ManagedCommandRequest {
+        command,
+        stdin: Some(text.as_bytes().to_vec()),
+        limits: JobLimits::default(),
+        policy: SandboxPolicy::default(),
+        // Unix clipboard helpers can leave a background owner after the main process exits.
+        unconfirmed_policy: if cfg!(unix) {
+            UnconfirmedResourcePolicy::ReleaseAfterMainExit
+        } else {
+            UnconfirmedResourcePolicy::QuarantineUntilShutdown
+        },
+        timeout: Some(timeout),
+        reap_budget: Duration::from_secs(2),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 4096,
+    };
+    let output = run_managed_command(req, &DefaultProcessLauncher, &CLIPBOARD_REAPER, &cancel)
+        .await
         .map_err(|e| format!("invoke {bin}: {e}"))?;
-
-        let deadline = Instant::now() + timeout;
-        let (mut stdin_opt, _, _) = child.take_stdio();
-        let mut write_err: Option<std::io::Error> = None;
-        if let Some(mut stdin) = stdin_opt.take() {
-            for chunk in text.as_bytes().chunks(CLIPBOARD_WRITE_CHUNK_BYTES) {
-                if task_cancel.is_cancelled() {
-                    drop(stdin);
-                    child.terminate_and_reap();
-                    return Err(format!("{bin} cancelled"));
-                }
-                if Instant::now() >= deadline {
-                    drop(stdin);
-                    child.terminate_and_reap();
-                    return Err(format!("{bin} timed out after {}s", timeout.as_secs()));
-                }
-                if let Err(err) = stdin.write_all(chunk) {
-                    write_err = Some(err);
-                    break;
-                }
-            }
-            drop(stdin);
+    match output.termination {
+        CommandTermination::Cancelled => Err(format!("{bin} cancelled")),
+        CommandTermination::TimedOut => {
+            Err(format!("{bin} timed out after {}s", timeout.as_secs_f64()))
         }
-
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if status.success() {
-                        if let Some(err) = write_err {
-                            return Err(format!("write stdin to {bin}: {err}"));
-                        }
-                        return Ok(());
-                    }
-                    if let Some(err) = write_err {
-                        return Err(format!("{bin} failed with status {status} ({err})"));
-                    }
-                    return Err(format!("{bin} failed with status {status}"));
-                }
-                Ok(None) => {
-                    if task_cancel.is_cancelled() {
-                        child.terminate_and_reap();
-                        return Err(format!("{bin} cancelled"));
-                    }
-                    if Instant::now() >= deadline {
-                        child.terminate_and_reap();
-                        return Err(format!("{bin} timed out after {}s", timeout.as_secs()));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    child.terminate_and_reap();
-                    return Err(format!("wait for {bin}: {err}"));
-                }
-            }
+        CommandTermination::Exited(Some(0)) => match output.reap_status {
+            ReapStatus::Failed(reason) => Err(format!("reap {bin}: {reason}")),
+            _ => Ok(()),
+        },
+        CommandTermination::Exited(code) => {
+            let status = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+            Err(format!("{bin} failed with status {status}"))
         }
-    })
-    .await;
-
-    match join_res {
-        Ok(res) => res,
-        Err(err) => Err(format!("clipboard worker cancelled: {err}")),
     }
 }
 
@@ -709,19 +669,22 @@ async fn copy_to_clipboard_piped(text: Arc<str>, cancel: CancelToken) -> Result<
 
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn copy_to_clipboard_piped(text: Arc<str>, cancel: CancelToken) -> Result<(), String> {
+    let mut failures = Vec::new();
     for (bin, args) in [
         ("wl-copy", &[][..]),
         ("xclip", &["-selection", "clipboard"][..]),
         ("xsel", &["--clipboard", "--input"][..]),
     ] {
-        if pipe_text_to_command(bin, args, Arc::clone(&text), cancel.clone())
-            .await
-            .is_ok()
-        {
-            return Ok(());
+        match pipe_text_to_command(bin, args, Arc::clone(&text), cancel.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(err) if cancel.is_cancelled() => return Err(err),
+            Err(err) => failures.push(err),
         }
     }
-    Err("no clipboard tool found (install wl-copy, xclip, or xsel)".to_string())
+    Err(format!(
+        "no clipboard tool succeeded (install wl-copy, xclip, or xsel): {}",
+        failures.join("; ")
+    ))
 }
 
 #[cfg(test)]
@@ -766,6 +729,76 @@ mod tests {
             before, after,
             "clipboard piping must create zero temp files"
         );
+    }
+
+    #[tokio::test]
+    async fn clipboard_reports_missing_command_and_nonzero_exit() {
+        let missing = "elfin-missing-clipboard-test-command";
+        let err = pipe_text_to_command(missing, &[], Arc::from("test"), CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(missing) && err.contains("managed spawn failed"),
+            "{err}"
+        );
+        #[cfg(windows)]
+        let (bin, args) = ("cmd.exe", &["/D", "/C", "exit", "7"][..]);
+        #[cfg(not(windows))]
+        let (bin, args) = ("sh", &["-c", "exit 7"][..]);
+        let err = pipe_text_to_command(bin, args, Arc::from("test"), CancelToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err, format!("{bin} failed with status 7"));
+    }
+
+    #[tokio::test]
+    async fn full_clipboard_stdin_cannot_block_timeout_or_cancellation() {
+        #[cfg(windows)]
+        let (bin, args) = (
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ][..],
+        );
+        #[cfg(not(windows))]
+        let (bin, args) = ("sleep", &["30"][..]);
+        let payload: Arc<str> = Arc::from("x".repeat(256 * 1024));
+        let delay = Duration::from_millis(350);
+        for cancel_mid_write in [false, true] {
+            let cancel = CancelToken::new();
+            let timeout = if cancel_mid_write {
+                CLIPBOARD_TIMEOUT
+            } else {
+                delay
+            };
+            let write = pipe_text_to_command_with_timeout(
+                bin,
+                args,
+                Arc::clone(&payload),
+                cancel.clone(),
+                timeout,
+            );
+            let interrupt = async {
+                if cancel_mid_write {
+                    tokio::time::sleep(delay).await;
+                    cancel.cancel();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(write, interrupt)
+            })
+            .await
+            .expect("full stdin stalled clipboard command cleanup");
+            let err = result.unwrap_err();
+            if cancel_mid_write {
+                assert_eq!(err, format!("{bin} cancelled"));
+            } else {
+                assert_eq!(err, format!("{bin} timed out after 0.35s"));
+            }
+        }
     }
 
     #[tokio::test]

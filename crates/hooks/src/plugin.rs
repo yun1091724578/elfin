@@ -2,7 +2,7 @@
 
 use crate::config::HooksPluginConfig;
 use crate::service::HooksService;
-use corin::core::{BoxFuture, Config, Ctx, Plugin};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin};
 use elfin_contracts::HookContractService;
 use elfin_ir::HOOKS_SERVICE_KEY;
 use std::sync::Arc;
@@ -61,7 +61,8 @@ impl Plugin for HooksPlugin {
             };
             let service = Arc::new(HooksService::new(effective));
             HookContractService::provide(&ctx, Arc::clone(&service))?;
-            mounted.publish(&ctx, service)?;
+            mounted.publish(&ctx, Arc::clone(&service))?;
+            ctx.effect(move |_| Disposable::sync(move || service.close_reaper()));
             Ok(())
         })
     }

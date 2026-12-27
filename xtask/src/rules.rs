@@ -28,13 +28,6 @@ pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         count: 1,
         boundary: "std::process::Command::spawn for bounded eval subprocesses; reaped by ManagedChild Job Object / process-tree kill on wall-clock timeout",
     },
-    SpawnAllowEntry {
-        file: "crates/hooks/src/runner.rs",
-        enclosing_fn: "execute_hook_rule_sync",
-        call_kind: "std::thread::spawn()",
-        count: 3,
-        boundary: "Bounded stdin writer and stdout/stderr pipe-drainer threads for a single ManagedChild hook invocation; all three JoinHandles are joined before execute_hook_rule_sync returns",
-    },
 ];
 
 #[derive(Debug, Clone, Copy)]
