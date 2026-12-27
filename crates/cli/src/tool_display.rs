@@ -771,6 +771,10 @@ pub(crate) fn sanitize_line(s: &str) -> String {
         .collect()
 }
 
+pub fn allows_error_excerpt(name: &str) -> bool {
+    matches!(name, "shell" | "proc_start" | "proc_poll")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,8 +1028,4 @@ mod tests {
         );
         assert!(preview.contains("more diff line(s)"), "{preview}");
     }
-}
-
-pub fn allows_error_excerpt(name: &str) -> bool {
-    matches!(name, "shell" | "proc_start" | "proc_poll")
 }

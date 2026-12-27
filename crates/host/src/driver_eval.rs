@@ -409,19 +409,49 @@ mod tests {
     #[ignore = "requires Full sandbox and native offline Rust"]
     async fn matched_budget_matrix_separates_run_from_delivery() {
         let report = benchmark().await.unwrap();
+        assert_eq!(report["schema"], "elfin.driver.benchmark.v1");
         let rows = report["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
-        for (i, row) in rows.iter().enumerate() {
+        for (row, (strategy, successes, unit_cost, retry, stalled)) in rows.iter().zip([
+            (
+                "engine",
+                1,
+                100.0,
+                ("RunCompleted", 1, 25),
+                ("RunCompleted", 1, 25),
+            ),
+            ("single", 1, 100.0, ("Paused", 1, 25), ("Paused", 1, 25)),
+            ("bounded", 2, 87.5, ("Completed", 2, 75), ("Paused", 2, 50)),
+        ]) {
+            assert_eq!(row["strategy"], strategy);
+            assert_eq!(row["delivery_rate"], f64::from(successes) / 3.0);
+            assert_eq!(row["interventions_required"], 3 - successes);
+            assert_eq!(row["cost_per_success_microusd"], unit_cost);
             assert_eq!(row["false_completions"], 0);
             assert_eq!(row["duplicate_writes"], 0);
-            assert_eq!(row["interventions_required"], if i == 2 { 1 } else { 2 });
-            assert_eq!(row["samples"][0]["writes"], 1);
-            assert_eq!(row["samples"][1]["delivered"], i == 2);
-            assert_eq!(row["samples"][2]["delivered"], false);
-            assert!(row["cost_per_success_microusd"].as_f64().unwrap() > 0.0);
+            let first = if strategy == "engine" {
+                "RunCompleted"
+            } else {
+                "Completed"
+            };
+            let samples = row["samples"].as_array().unwrap();
+            assert_eq!(samples.len(), 3);
+            for (sample, (case, delivered, (state, rounds, cost))) in samples.iter().zip([
+                ("repair_immediately", true, (first, 1, 50)),
+                ("repair_on_retry", strategy == "bounded", retry),
+                ("no_progress", false, stalled),
+            ]) {
+                let writes = u32::from(delivered);
+                assert_eq!(
+                    sample,
+                    &json!({
+                        "case": case, "delivered": delivered, "writes": writes,
+                        "false_completion": false, "duplicate_writes": 0,
+                        "outcome": {"state": state, "rounds": rounds, "cost_microusd": cost, "tools": writes}
+                    }),
+                    "{strategy}/{case}"
+                );
+            }
         }
-        assert_eq!(rows[0]["samples"][1]["outcome"]["state"], "RunCompleted");
-        assert_eq!(rows[2]["samples"][1]["outcome"]["rounds"], 2);
-        assert_eq!(rows[2]["samples"][1]["outcome"]["state"], "Completed");
     }
 }

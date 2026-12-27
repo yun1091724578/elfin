@@ -1,0 +1,161 @@
+{
+  "limits": {
+    "active_ms": 120000,
+    "no_progress": 2,
+    "rounds": 2,
+    "total_cost_microusd": 1000,
+    "total_tools": 2,
+    "total_turns": 4
+  },
+  "model": "offline-script-v1",
+  "rows": [
+    {
+      "cost_per_success_microusd": 100.0,
+      "delivery_rate": 0.3333333333333333,
+      "duplicate_writes": 0,
+      "false_completions": 0,
+      "interventions_required": 2,
+      "samples": [
+        {
+          "case": "repair_immediately",
+          "delivered": true,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 50,
+            "rounds": 1,
+            "state": "RunCompleted",
+            "tools": 1
+          },
+          "writes": 1
+        },
+        {
+          "case": "repair_on_retry",
+          "delivered": false,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 25,
+            "rounds": 1,
+            "state": "RunCompleted",
+            "tools": 0
+          },
+          "writes": 0
+        },
+        {
+          "case": "no_progress",
+          "delivered": false,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 25,
+            "rounds": 1,
+            "state": "RunCompleted",
+            "tools": 0
+          },
+          "writes": 0
+        }
+      ],
+      "strategy": "engine"
+    },
+    {
+      "cost_per_success_microusd": 100.0,
+      "delivery_rate": 0.3333333333333333,
+      "duplicate_writes": 0,
+      "false_completions": 0,
+      "interventions_required": 2,
+      "samples": [
+        {
+          "case": "repair_immediately",
+          "delivered": true,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 50,
+            "rounds": 1,
+            "state": "Completed",
+            "tools": 1
+          },
+          "writes": 1
+        },
+        {
+          "case": "repair_on_retry",
+          "delivered": false,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 25,
+            "rounds": 1,
+            "state": "Paused",
+            "tools": 0
+          },
+          "writes": 0
+        },
+        {
+          "case": "no_progress",
+          "delivered": false,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 25,
+            "rounds": 1,
+            "state": "Paused",
+            "tools": 0
+          },
+          "writes": 0
+        }
+      ],
+      "strategy": "single"
+    },
+    {
+      "cost_per_success_microusd": 87.5,
+      "delivery_rate": 0.6666666666666666,
+      "duplicate_writes": 0,
+      "false_completions": 0,
+      "interventions_required": 1,
+      "samples": [
+        {
+          "case": "repair_immediately",
+          "delivered": true,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 50,
+            "rounds": 1,
+            "state": "Completed",
+            "tools": 1
+          },
+          "writes": 1
+        },
+        {
+          "case": "repair_on_retry",
+          "delivered": true,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 75,
+            "rounds": 2,
+            "state": "Completed",
+            "tools": 1
+          },
+          "writes": 1
+        },
+        {
+          "case": "no_progress",
+          "delivered": false,
+          "duplicate_writes": 0,
+          "false_completion": false,
+          "outcome": {
+            "cost_microusd": 50,
+            "rounds": 2,
+            "state": "Paused",
+            "tools": 0
+          },
+          "writes": 0
+        }
+      ],
+      "strategy": "bounded"
+    }
+  ],
+  "schema": "elfin.driver.benchmark.v1"
+}
