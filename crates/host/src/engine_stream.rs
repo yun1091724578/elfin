@@ -80,7 +80,8 @@ mod tests {
             serde_json::from_value,
             "host.stream_deserialization_failed",
         )
-        .await;
+        .await
+        .unwrap();
         let failure = next_engine_event(&mut stream, || panic!("malformed terminal"))
             .await
             .unwrap_err();

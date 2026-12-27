@@ -9,7 +9,7 @@ use crate::session::{
 };
 use crate::tools::TOOLS_SERVICE_KEY;
 use corin::core::{BoxFuture, Config, Ctx, Inject, Plugin, ValidationError};
-use elfin_contracts::EngineContractService;
+use elfin_contracts::{EngineContractService, EngineControlService};
 use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, PERMISSION_SERVICE_KEY};
 use std::sync::Arc;
 
@@ -303,21 +303,11 @@ impl Plugin for EnginePlugin {
             .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
             engine.run_prompt = run_prompt;
             let service = Arc::new(engine);
-            elfin_contracts::provide_streaming(
-                &ctx,
-                EngineContractService::KEY,
-                EngineContractService::adapter,
-                service.clone(),
-            )?;
+            EngineContractService::provide(&ctx, service.clone())?;
             if service.is_persistent_session_store()
                 && ctx.get(elfin_ir::goal::SERVICE_KEY).is_some()
             {
-                elfin_contracts::provide_streaming(
-                    &ctx,
-                    elfin_contracts::EngineControlService::KEY,
-                    elfin_contracts::EngineControlService::adapter,
-                    service.clone(),
-                )?;
+                EngineControlService::provide(&ctx, service.clone())?;
             }
             mounted.publish(&ctx, service)?;
             Ok(())
