@@ -104,11 +104,3 @@ lto = "off"
 strip = true
 lto = "thin"
 codegen-units = 1
-
-[patch.crates-io]
-corin = { path = "../corin/crates/sdk" }
-corin-core = { path = "../corin/crates/core" }
-corin-exec = { path = "../corin/crates/exec" }
-corin-macros = { path = "../corin/crates/macros" }
-corin-process = { path = "../corin/crates/process" }
-corin-sandbox = { path = "../corin/crates/sandbox" }

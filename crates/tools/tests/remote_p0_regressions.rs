@@ -663,7 +663,10 @@ async fn access_update_waits_for_worker_rejection_even_on_lazy_start() {
     let next = before
         .clone()
         .with_extra_write_roots(vec![candidate.path_str()]);
-    let err = service.apply_tools_config(next).unwrap_err();
+    let err = service
+        .apply_tools_config_confirmed(next)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("fixture rejected roots"), "{err}");
     assert_eq!(service.config(), before);
     assert!(WorkspaceLease::exclusive(original.path()).is_err());

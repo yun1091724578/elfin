@@ -381,7 +381,7 @@ fn is_builtin_worker(binary: &Path) -> bool {
 }
 
 fn acquire_remote_workspace_lease(cfg: &mut ToolsPluginConfig) -> ToolsResult<WorkspaceSandbox> {
-    let lease = WorkspaceSandbox::from_config(cfg)?.registered(false)?;
+    let lease = crate::config::sandbox_from_config(cfg)?.registered(false)?;
     // The worker starts in the workspace, which may differ from the host's cwd.
     // Send the canonical directories the host actually admitted, including on restart.
     let pin = |path: &Path| {
@@ -547,26 +547,50 @@ impl RemoteToolsService {
         Ok(())
     }
 
-    // Fiber's synchronous hook can run on a current-thread Tokio runtime.
-    // Corin's pipe threads can still deliver the ACK to an independent timer
-    // driver. DesiredOnly preserves lazy startup when there is no live worker.
-    fn confirm_lease_update(&self, raw: serde_json::Value) -> ToolsResult<ConfigureOutcome> {
-        let supervisor = Arc::clone(&self.supervisor);
-        std::thread::Builder::new()
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()?;
-                Ok::<_, std::io::Error>(rt.block_on(supervisor.reconfigure_confirmed(
-                    raw,
-                    ConfigureOptions::default(),
-                    &corin::core::CancelToken::new(),
-                )))
-            })
-            .map_err(|e| ToolsError::Io(e.to_string()))?
-            .join()
-            .map_err(|_| ToolsError::Io("worker Configure thread panicked".into()))?
-            .map_err(|e| ToolsError::Io(e.to_string()))
+    /// Apply a full configuration update and wait for confirmation from any live
+    /// worker before publishing the updated config and host workspace lease.
+    pub async fn apply_tools_config_confirmed(
+        &self,
+        mut next: ToolsPluginConfig,
+    ) -> ToolsResult<Option<ConfigureReceipt>> {
+        let _guard = self.access_update.lock().await;
+        let current = self.config();
+        if next.workspace_root != current.workspace_root {
+            return Err(ToolsError::Config(
+                "workspace_root is immutable at runtime".into(),
+            ));
+        }
+        validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
+        let changing_lease = next.host_full_access != current.host_full_access
+            || next.extra_write_roots != current.extra_write_roots
+            || next.extra_read_roots != current.extra_read_roots;
+        let next_lease = changing_lease
+            .then(|| acquire_remote_workspace_lease(&mut next))
+            .transpose()?;
+        let raw = serde_json::to_value(&next)
+            .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))?;
+        let cancel = corin::core::CancelToken::new();
+        let outcome = self
+            .supervisor
+            .reconfigure_confirmed(raw, ConfigureOptions::default(), &cancel)
+            .await;
+        let receipt = match outcome {
+            ConfigureOutcome::Applied(receipt) => Some(receipt),
+            ConfigureOutcome::DesiredOnly { .. } => None,
+            ConfigureOutcome::Rejected { error, .. } | ConfigureOutcome::Unknown { error, .. } => {
+                if error.category == "transport" {
+                    self.restore_worker_config(&current, &error.message)?;
+                }
+                return Err(ToolsError::Io(error.message));
+            }
+            ConfigureOutcome::Queued { .. } => {
+                return Err(ToolsError::Io(
+                    "live worker did not confirm Configure".into(),
+                ));
+            }
+        };
+        self.publish_config(next, next_lease, receipt)?;
+        Ok(receipt)
     }
 
     // Both callers serialize the entire read/modify/publish operation.
@@ -586,32 +610,14 @@ impl RemoteToolsService {
             .transpose()?;
         let raw = serde_json::to_value(&next)
             .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))?;
-        let result = if changing_lease {
-            match self.confirm_lease_update(raw)? {
-                ConfigureOutcome::Applied(receipt) => Ok(Some(receipt)),
-                ConfigureOutcome::DesiredOnly { .. } => Ok(None),
-                ConfigureOutcome::Rejected { error, .. }
-                | ConfigureOutcome::Unknown { error, .. } => Err(error),
-                ConfigureOutcome::Queued { .. } => {
-                    return Err(ToolsError::Io(
-                        "live worker did not confirm Configure".into(),
-                    ));
-                }
+        if let Err(err) = self.supervisor.reconfigure(raw) {
+            // A broken writer can retain the candidate for restart.
+            if err.category == "transport" {
+                self.restore_worker_config(&current, &err.message)?;
             }
-        } else {
-            self.supervisor.reconfigure(raw).map(|()| None)
-        };
-        let receipt = match result {
-            Ok(receipt) => receipt,
-            Err(err) => {
-                // A broken writer can retain the candidate for restart.
-                if err.category == "transport" {
-                    self.restore_worker_config(&current, &err.message)?;
-                }
-                return Err(ToolsError::Io(err.message));
-            }
-        };
-        self.publish_config(next, next_lease, receipt)
+            return Err(ToolsError::Io(err.message));
+        }
+        self.publish_config(next, next_lease, None)
     }
 
     pub fn worker_pid(&self) -> Option<u32> {

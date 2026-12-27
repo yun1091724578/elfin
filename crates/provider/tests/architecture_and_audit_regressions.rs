@@ -197,8 +197,7 @@ async fn d2_d3_d4_corin_stream_window_precheck_and_t1_tracing() {
                 "context": { "messages": [{ "role": "user", "content": [{ "type": "text", "text": "should not execute" }] }] }
             }),
         )
-        .err()
-        .expect("disposed caller fiber must fail closed");
+        .expect_err("disposed caller fiber must fail closed");
     assert!(!err.to_string().is_empty());
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -521,8 +520,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
     let bus_err = app
         .root
         .call_iface_stream("provider@1", 1, "does_not_exist", json!({}))
-        .err()
-        .expect("unknown bus stream method must fail");
+        .expect_err("unknown bus stream method must fail");
     assert!(
         bus_err.to_string().contains("does_not_exist"),
         "unexpected bus stream error: {bus_err}"
@@ -1315,8 +1313,7 @@ async fn new_base_trace_preserves_provider_error_codes_and_call_options_cancels_
                 "context": { "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }] }
             }),
         )
-        .err()
-        .expect("missing model alias must fail synchronously on call_iface_stream");
+        .expect_err("missing model alias must fail synchronously on call_iface_stream");
     assert_eq!(
         err_missing.downcast_ref::<ErrorPayload>().unwrap().code,
         "provider.model_not_found"

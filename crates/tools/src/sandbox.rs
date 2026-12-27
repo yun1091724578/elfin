@@ -105,18 +105,6 @@ fn slash_components(path: &Path) -> String {
 }
 
 impl WorkspaceSandbox {
-    /// Build the same canonical path policy on the host and in the worker.
-    /// Cross-process admission is a separate, host-only step for remote tools.
-    pub(crate) fn from_config(cfg: &crate::ToolsPluginConfig) -> ToolsResult<Self> {
-        Ok(Self::with_roots(
-            cfg.resolve_workspace_root()?,
-            &cfg.extra_read_roots,
-            &cfg.extra_write_roots,
-            cfg.host_full_access,
-        )?
-        .with_extra_deny_paths(cfg.extra_deny_paths.clone()))
-    }
-
     pub(crate) fn registered(mut self, private: bool) -> ToolsResult<Self> {
         self.lease = Some(std::sync::Arc::new(if private {
             let lease = crate::workspace_lease::WorkspaceLease::exclusive(&self.canonical_root)

@@ -353,8 +353,7 @@ async fn permission_gate_verifies_final_tool_arguments_and_honors_cancel() {
     assert_eq!(to_error_payload(err.as_ref()).code, "permission.hard_deny");
     let err = tools
         .execute_stream(req)
-        .err()
-        .expect("Hard Deny must reject before opening a tool stream");
+        .expect_err("Hard Deny must reject before opening a tool stream");
     assert_eq!(to_error_payload(err.as_ref()).code, "permission.hard_deny");
     app.close().await;
 }

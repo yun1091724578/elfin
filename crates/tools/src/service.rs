@@ -69,7 +69,7 @@ impl ToolsService {
 
     fn open(config: ToolsPluginConfig, mode: LeaseMode) -> ToolsResult<Self> {
         validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
-        let sandbox = WorkspaceSandbox::from_config(&config)?;
+        let sandbox = crate::config::sandbox_from_config(&config)?;
         let sandbox = match mode {
             LeaseMode::Ordinary => sandbox.registered(false)?,
             LeaseMode::Exclusive => sandbox.registered(true)?,
@@ -373,7 +373,7 @@ impl ToolsService {
             }
             cfg
         };
-        let rebuilt = self.register_update(WorkspaceSandbox::from_config(&next_cfg)?)?;
+        let rebuilt = self.register_update(crate::config::sandbox_from_config(&next_cfg)?)?;
         Ok((stripped, rebuilt))
     }
 
@@ -419,7 +419,7 @@ impl ToolsService {
                     || next.extra_deny_paths != guard.extra_deny_paths)
             {
                 // A remote Configure can replace grants as well as toggle Full Access.
-                *self.sandbox.write() = Arc::new(WorkspaceSandbox::from_config(&next)?);
+                *self.sandbox.write() = Arc::new(crate::config::sandbox_from_config(&next)?);
             } else if next.host_full_access != guard.host_full_access {
                 let mut sandbox = self.sandbox.write();
                 let updated = self.register_update(

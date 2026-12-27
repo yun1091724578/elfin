@@ -66,11 +66,11 @@ pub async fn next_engine_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corin::core::{to_error_payload, StreamSink, TypedStreamSink};
+    use corin::core::{to_error_payload, TypedStreamSink};
 
     #[tokio::test]
     async fn malformed_wire_frame_keeps_the_engine_protocol_error() {
-        let (input, wire) = StreamSink::new(1);
+        let (input, wire) = TypedStreamSink::new(1);
         input.close_with(serde_json::json!({"not_an_event": true}));
         let (sink, mut stream) = TypedStreamSink::new(1);
         sink.bridge_from(

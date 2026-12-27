@@ -96,8 +96,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     let bad_stream_err = app
         .root
         .call_iface_stream(PROVIDER_SERVICE_KEY, 1, "stream", bad_timeout_args)
-        .err()
-        .expect("stream with out-of-range timeout must fail synchronously");
+        .expect_err("stream with out-of-range timeout must fail synchronously");
     let bad_stream_payload = bad_stream_err
         .downcast_ref::<corin::core::ErrorPayload>()
         .expect("stream timeout validation failure must carry ErrorPayload");

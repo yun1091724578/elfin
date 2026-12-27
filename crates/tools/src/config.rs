@@ -1,6 +1,19 @@
 use crate::error::{ToolsError, ToolsResult};
+use crate::sandbox::WorkspaceSandbox;
 use elfin_ir::MAX_SAFE_TIMEOUT_MS;
 pub use elfin_ir::WORKER_BINARY_NAME;
+
+/// Build the same canonical path policy on the host and in the worker.
+/// Cross-process admission is a separate, host-only step for remote tools.
+pub(crate) fn sandbox_from_config(cfg: &ToolsPluginConfig) -> ToolsResult<WorkspaceSandbox> {
+    Ok(WorkspaceSandbox::with_roots(
+        cfg.resolve_workspace_root()?,
+        &cfg.extra_read_roots,
+        &cfg.extra_write_roots,
+        cfg.host_full_access,
+    )?
+    .with_extra_deny_paths(cfg.extra_deny_paths.clone()))
+}
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;

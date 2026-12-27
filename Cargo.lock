@@ -90,6 +90,8 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 [[package]]
 name = "corin"
 version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d33f7d44b73858bed196849edfb7e32b080e728ca91f2d99dca5cfac7c9098e"
 dependencies = [
  "corin-core",
  "corin-macros",
@@ -100,6 +102,8 @@ dependencies = [
 [[package]]
 name = "corin-core"
 version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3534976be2b2bace482206abd503f2e2c35823294eab162f3f3ba40fcdb22f1"
 dependencies = [
  "serde",
  "serde_json",
@@ -109,10 +113,14 @@ dependencies = [
 [[package]]
 name = "corin-exec"
 version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf339794c8b227c19bb8d80f5250f0985716b07bdd43f1aeef56ab3d9a2adba"
 
 [[package]]
 name = "corin-macros"
 version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2389fef337d9e67791cd663065ffba6620eb95b1179e05bf1695d051fc07d157"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -123,6 +131,8 @@ dependencies = [
 [[package]]
 name = "corin-process"
 version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbd32b23ddc0463c6e02b80d23fd26e58ffd1a7d4bc65b8a0e1cef94be780bd9"
 dependencies = [
  "corin-core",
  "corin-exec",
@@ -134,6 +144,8 @@ dependencies = [
 [[package]]
 name = "corin-sandbox"
 version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a3e122333142f8ab8c7d33c92394b596921c43004fa6cc958af8e6f8f569f23"
 dependencies = [
  "corin-exec",
  "libc",
