@@ -1,7 +1,12 @@
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{goal::*, SessionAppendResponse, SessionLoadRequest};
 
-#[corin::service(name = "session_control", version = 1, envelope = "object")]
+#[corin::service(
+    name = "session_control",
+    version = 1,
+    envelope = "object",
+    native = true
+)]
 pub trait SessionControl {
     async fn goal_load(
         &self,

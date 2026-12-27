@@ -64,9 +64,9 @@ elfin-sandbox = { path = "crates/sandbox" }
 elfin-engine = { path = "crates/engine" }
 elfin-driver = { path = "crates/driver" }
 elfin-host = { path = "crates/host" }
-corin = "1.5.0"
-corin-process = "1.5.0"
-corin-sandbox = "1.5.0"
+corin = "1.8.0"
+corin-process = "1.8.0"
+corin-sandbox = "1.8.0"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -104,3 +104,11 @@ lto = "off"
 strip = true
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+corin = { path = "../corin/crates/sdk" }
+corin-core = { path = "../corin/crates/core" }
+corin-exec = { path = "../corin/crates/exec" }
+corin-macros = { path = "../corin/crates/macros" }
+corin-process = { path = "../corin/crates/process" }
+corin-sandbox = { path = "../corin/crates/sandbox" }

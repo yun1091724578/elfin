@@ -2,7 +2,13 @@ use corin::core::StreamSink;
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 
-#[corin::service(name = "tools", version = 1, envelope = "object", stream_window = 32)]
+#[corin::service(
+    name = "tools",
+    version = 1,
+    envelope = "object",
+    native = true,
+    stream_window = 32
+)]
 pub trait ToolsContract {
     /// Release session-owned resources while Engine holds the maintenance guard.
     /// Idempotent. A successful return acknowledges cleanup, even for an empty session.

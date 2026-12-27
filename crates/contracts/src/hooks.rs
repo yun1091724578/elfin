@@ -1,7 +1,7 @@
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{HookRunOutcome, HookRunRequest, HookStatus, HookTrustResult};
 
-#[corin::service(name = "hooks", version = 1, envelope = "object")]
+#[corin::service(name = "hooks", version = 1, envelope = "object", native = true)]
 pub trait HookContract {
     async fn run(
         &self,

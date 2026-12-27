@@ -394,7 +394,7 @@ pub(crate) async fn execute_shell_with_internal_env(
     }
     let stdin_arg = parsed.stdin;
     enum SpawnOutcome {
-        Spawned(ManagedChild, TempOutputFiles, String),
+        Spawned(Box<ManagedChild>, TempOutputFiles, String),
         Cancelled {
             certainty: &'static str,
             message: String,
@@ -474,14 +474,14 @@ pub(crate) async fn execute_shell_with_internal_env(
         }
         timing::stamp(trace.as_deref(), "spawned");
         // Return `guard` before `temp_files` so any future drop terminates the child before unlinking.
-        SpawnOutcome::Spawned(guard, temp_files, cwd_rel)
+        SpawnOutcome::Spawned(Box::new(guard), temp_files, cwd_rel)
     })
     .await;
 
     // Bind `temp_files` before `guard` so reverse local drop order terminates the child BEFORE
     // unlinking temp files (avoiding Windows sharing-violation `.tmp` leaks on future drop).
     let (temp_files, mut guard, cwd_rel) = match spawned {
-        Ok(SpawnOutcome::Spawned(guard, temp_files, cwd_rel)) => (temp_files, guard, cwd_rel),
+        Ok(SpawnOutcome::Spawned(guard, temp_files, cwd_rel)) => (temp_files, *guard, cwd_rel),
         Ok(SpawnOutcome::Cancelled { certainty, message }) => {
             return ToolExecOutcome::Cancelled { certainty, message };
         }

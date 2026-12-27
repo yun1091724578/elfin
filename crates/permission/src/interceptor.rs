@@ -1,10 +1,13 @@
 //! Host-level L1 (`MethodAllowList`) and L2 (`PermissionCallInterceptor`) enforcement adapters
 //! built atop `corin 1.2.0` (ADR 0005).
 
+use crate::policy::cancel_payload;
+use crate::rules::check_hard_deny_with_workspace;
 use crate::service::{PermissionService, PermissionServiceHandle};
 use corin::core::{
-    BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, ErrorPayload,
-    InterceptDecision, MethodAllowList,
+    run_blocking_io, ArgsAccess, ArgsView, BlockingError, BoxFuture, CallInterceptor,
+    CallInvocation, CancelToken, Config, ErrorPayload, InterceptDecision, InterceptFilter,
+    InterceptPhase, MethodAllowList, SyncInterceptResult,
 };
 use elfin_ir::{
     APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, HOOKS_SERVICE_KEY,
@@ -158,142 +161,201 @@ impl CallInterceptor for PermissionCallInterceptor {
         "elfin-permission-l2"
     }
 
+    fn filter(&self) -> InterceptFilter {
+        InterceptFilter::Methods(&[
+            (TOOLS_SERVICE_KEY, "execute"),
+            (TOOLS_SERVICE_KEY, "execute_stream"),
+            (TOOLS_SERVICE_KEY, "release_session"),
+        ])
+    }
+
+    fn args_access(&self) -> ArgsAccess {
+        ArgsAccess::ReadOnly
+    }
+
+    fn phase(&self) -> InterceptPhase {
+        InterceptPhase::Verify
+    }
+
+    fn before_call_sync(
+        &self,
+        call: &CallInvocation,
+        args: &ArgsView<'_>,
+        cancel: &CancelToken,
+    ) -> SyncInterceptResult {
+        self.intercept(call, || args.as_config().unwrap_or(&Config::Null), cancel)
+    }
+
     fn before_call(
         &self,
         call: CallInvocation,
         args: Config,
         cancel: CancelToken,
-    ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
-        if call.service.as_ref() != TOOLS_SERVICE_KEY
-            || !matches!(
-                call.method.as_ref(),
-                "execute" | "execute_stream" | "release_session"
-            )
-        {
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
+    ) -> BoxFuture<Result<InterceptDecision, ErrorPayload>> {
+        match self.intercept(&call, || &args, &cancel) {
+            SyncInterceptResult::Decision(result) => Box::pin(std::future::ready(result)),
+            SyncInterceptResult::DeferAsync(check) => check,
+            SyncInterceptResult::FallbackLegacy => {
+                unreachable!("permission always decides or defers")
+            }
         }
+    }
+}
 
+impl PermissionCallInterceptor {
+    fn intercept<'a>(
+        &self,
+        call: &CallInvocation,
+        args: impl FnOnce() -> &'a Config,
+        cancel: &CancelToken,
+    ) -> SyncInterceptResult {
+        use SyncInterceptResult::Decision;
+        if !self.filter().matches(&call.service, &call.method) {
+            return Decision(Ok(InterceptDecision::Allow));
+        }
         if cancel.is_cancelled() {
-            return Box::pin(std::future::ready(Err(ErrorPayload::new(
-                "permission interceptor cancelled",
-            )
-            .with_code("host_cancel")
-            .with_category("cancel")
-            .with_certainty("not_executed")
-            .with_retry("safe"))));
+            return Decision(Err(cancel_payload("permission interceptor cancelled")));
         }
 
-        // 1. Unforgeable CallerIdentity check (never trust caller_meta for identity).
-        if !(call.caller.is_root || call.caller.plugin == "elfin-engine") {
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
-                deny_payload(
-                    "permission.unauthorized_caller",
-                    format!(
-                        "caller `{}` is not authorized to invoke tools@1::{}",
-                        call.caller.plugin, call.method
-                    ),
+        // Only Corin's caller identity can authorize lifecycle and execution calls.
+        let is_root = call.caller.is_root;
+        if !(is_root || call.caller.plugin == "elfin-engine") {
+            return Decision(Ok(InterceptDecision::Deny(deny_payload(
+                "permission.unauthorized_caller",
+                format!(
+                    "caller `{}` is not authorized to invoke tools@1::{}",
+                    call.caller.plugin, call.method
                 ),
             ))));
         }
-
-        // Lifecycle operations require a trusted caller, but have no model arguments.
         if call.method.as_ref() == "release_session" {
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
+            return Decision(Ok(InterceptDecision::Allow));
         }
-
         let Some(service) = self.handle.current() else {
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
-                deny_payload(
-                    "permission.service_unavailable",
-                    "permission@1 service is not currently mounted (fail-closed)".to_string(),
-                ),
+            return Decision(Ok(InterceptDecision::Deny(deny_payload(
+                "permission.service_unavailable",
+                "permission@1 service is not currently mounted (fail-closed)".to_string(),
             ))));
         };
 
-        let tool_name = args
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let tool_args = args
-            .get("arguments")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let session_id = args
-            .get("session_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
+        let args = args();
+        let name = args.get("name").and_then(Config::as_str).unwrap_or("");
+        let arguments = args.get("arguments").unwrap_or(&Config::Null);
+        let session_id = args.get("session_id").and_then(Config::as_str);
         let token = call
             .caller_meta
             .as_ref()
             .and_then(|m| m.get(PERMISSION_TOKEN_META_KEY))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let is_root = call.caller.is_root;
+            .and_then(Config::as_str);
+        let (workspace, paths) = service.hard_deny_config();
 
-        Box::pin(async move {
-            // 2. Always enforce non-bypassable Hard Deny directly on wire arguments.
-            if let Some((_, reason)) = service
-                .check_hard_deny_only_async(&tool_name, &tool_args, &cancel)
-                .await
-                .map_err(|e| *e)?
+        // No filesystem work: check borrowed arguments before spending a token.
+        if workspace.is_none() {
+            if let Some((_, reason)) = check_hard_deny_with_workspace(name, arguments, &paths, None)
             {
-                return Ok(InterceptDecision::Deny(deny_payload(
-                    "permission.hard_deny",
-                    reason,
-                )));
+                return Decision(Ok(hard_deny(reason)));
             }
-
-            // 3. Verify and consume single-use argument-bound decision token if attached.
-            if let Some(tok) = token.as_deref() {
-                if service.consume_decision_token(
-                    tok,
-                    session_id.as_deref(),
-                    &tool_name,
-                    &tool_args,
-                ) {
-                    return Ok(InterceptDecision::Allow);
-                }
-                return Ok(InterceptDecision::Deny(deny_payload(
-                    "permission.invalid_token",
-                    format!(
-                        "invalid, expired, or argument-mismatched permission token for `{tool_name}`"
-                    ),
-                )));
+            if let Some(decision) =
+                token_or_root(&service, token, is_root, session_id, name, arguments)
+            {
+                return Decision(Ok(decision));
             }
+        }
 
-            // 4. Root host calls without a token still obey Hard Deny (above); non-root engine calls
-            // without a token fall back to non-interactive policy evaluation (fail-closed).
-            if is_root {
-                if let Some(sid) = session_id.as_deref() {
-                    if !matches!(
-                        tool_name.as_str(),
-                        "read_file"
-                            | "read_image"
-                            | "list_dir"
-                            | "search_files"
-                            | "read_artifact"
-                            | "skill"
-                    ) {
-                        service.invalidate_classifier_cache(sid);
+        // Only the fields used after suspension need to outlive the borrowed view.
+        let (name, arguments) = (name.to_owned(), arguments.clone());
+        let session_id = session_id.map(str::to_owned);
+        let token = token.map(str::to_owned);
+        let cancel = cancel.clone();
+        SyncInterceptResult::DeferAsync(Box::pin(async move {
+            let session_id = session_id.as_deref();
+            let (name, arguments) = if let Some(root) = workspace {
+                // Move the arguments back from the blocking worker for token/policy checks.
+                let result = run_blocking_io(cancel.clone(), move |_| {
+                    let hit =
+                        check_hard_deny_with_workspace(&name, &arguments, &paths, Some(&root));
+                    (name, arguments, hit)
+                })
+                .await;
+                let (name, arguments) = match result {
+                    Ok((_, _, Some((_, reason)))) => return Ok(hard_deny(reason)),
+                    Ok((name, arguments, None)) => (name, arguments),
+                    Err(
+                        BlockingError::CancelledBeforeStart(_)
+                        | BlockingError::CancelledInFlight(_),
+                    ) => {
+                        return Err(cancel_payload("permission interceptor cancelled"));
                     }
+                    Err(BlockingError::Failed(msg)) => {
+                        return Ok(hard_deny(format!(
+                            "workspace path verification failed (fail-closed): {msg}"
+                        )))
+                    }
+                };
+                if let Some(decision) = token_or_root(
+                    &service,
+                    token.as_deref(),
+                    is_root,
+                    session_id,
+                    &name,
+                    &arguments,
+                ) {
+                    return Ok(decision);
                 }
-                return Ok(InterceptDecision::Allow);
-            }
+                (name, arguments)
+            } else {
+                (name, arguments)
+            };
 
             match service
-                .evaluate_non_interactive_async(
-                    session_id.as_deref(),
-                    &tool_name,
-                    &tool_args,
-                    &cancel,
-                )
+                .evaluate_non_interactive_async(session_id, &name, &arguments, &cancel)
                 .await
                 .map_err(|e| *e)?
             {
                 Ok(()) => Ok(InterceptDecision::Allow),
                 Err((code, reason)) => Ok(InterceptDecision::Deny(deny_payload(&code, reason))),
             }
-        })
+        }))
     }
+}
+
+fn hard_deny(reason: String) -> InterceptDecision {
+    InterceptDecision::Deny(deny_payload("permission.hard_deny", reason))
+}
+
+/// Called only after Hard Deny. An engine call without a token still needs policy evaluation.
+fn token_or_root(
+    service: &PermissionService,
+    token: Option<&str>,
+    is_root: bool,
+    session_id: Option<&str>,
+    name: &str,
+    arguments: &Config,
+) -> Option<InterceptDecision> {
+    if let Some(token) = token {
+        return Some(
+            if service.consume_decision_token(token, session_id, name, arguments) {
+                InterceptDecision::Allow
+            } else {
+                InterceptDecision::Deny(deny_payload(
+                    "permission.invalid_token",
+                    format!(
+                        "invalid, expired, or argument-mismatched permission token for `{name}`"
+                    ),
+                ))
+            },
+        );
+    }
+    if !is_root {
+        return None;
+    }
+    if let Some(sid) = session_id {
+        if !matches!(
+            name,
+            "read_file" | "read_image" | "list_dir" | "search_files" | "read_artifact" | "skill"
+        ) {
+            service.invalidate_classifier_cache(sid);
+        }
+    }
+    Some(InterceptDecision::Allow)
 }

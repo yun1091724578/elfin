@@ -25,6 +25,77 @@ use common::*;
 // ============================================================================
 
 #[tokio::test]
+async fn typed_provider_and_engine_streams_still_deliver_json_to_wire_callers() {
+    let app = App::new();
+    let tape = TapeReplayTransport::new(vec![
+        openai_text_tape("provider reply", "stop", 10, 5),
+        openai_text_tape("engine reply", "stop", 10, 5),
+    ]);
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(tape))),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    mount_allow_all_engine(&app).await;
+
+    let mut provider = app
+        .root
+        .call_iface_stream(
+            elfin_ir::PROVIDER_SERVICE_KEY,
+            1,
+            "stream",
+            json!({"context":{"messages":[Message::user_text("hi")]}}),
+        )
+        .unwrap();
+    let mut text = String::new();
+    let mut done = false;
+    while let Some(frame) = provider.next().await.unwrap() {
+        assert!(!done, "frame after provider terminal");
+        match serde_json::from_value::<AssistantMessageEvent>(frame).unwrap() {
+            AssistantMessageEvent::TextDelta { delta, .. } => text.push_str(&delta),
+            AssistantMessageEvent::Done { message, .. } => {
+                assert_eq!(message.text(), "provider reply");
+                done = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(done);
+    assert_eq!(text, "provider reply");
+
+    let mut engine = app
+        .root
+        .call_iface_stream(
+            ENGINE_SERVICE_KEY,
+            1,
+            "run_stream",
+            json!(RunRequest::user_text("wire", "hi")),
+        )
+        .unwrap();
+    let mut completed = false;
+    let mut seq = 0;
+    while let Some(frame) = engine.next().await.unwrap() {
+        assert!(!completed, "frame after engine terminal");
+        let event: AgentEventEnvelope = serde_json::from_value(frame).unwrap();
+        assert_eq!(event.v, AGENT_EVENT_SCHEMA_VERSION);
+        assert_eq!(event.session_id, "wire");
+        assert!(event.seq > seq);
+        seq = event.seq;
+        if let Some(result) = event.terminal_result() {
+            assert_eq!(result.status, RunStatus::Completed);
+            assert_eq!(
+                result.final_message.as_ref().unwrap().text(),
+                "engine reply"
+            );
+            completed = true;
+        }
+    }
+    assert!(completed);
+    app.close().await;
+}
+
+#[tokio::test]
 async fn missing_resume_does_not_evict_idle_history() {
     check_missing_resume_at_capacity("lru_idle").await;
 }

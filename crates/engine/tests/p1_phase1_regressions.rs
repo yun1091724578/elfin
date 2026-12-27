@@ -1270,7 +1270,7 @@ async fn p2_compact_observer_order_reasoning_false_and_lru_eviction_cleanup() {
             &self,
             _call_ctx: corin::CallContext,
             _req: elfin_ir::ProviderCallRequest,
-            sink: corin::core::StreamSink,
+            sink: corin::core::TypedStreamSink<elfin_ir::AssistantMessageEvent>,
         ) -> Result<(), corin::core::ErrorPayload> {
             let msg = AssistantMessage {
                 content: vec![ContentBlock::Text {
@@ -1294,13 +1294,10 @@ async fn p2_compact_observer_order_reasoning_false_and_lru_eviction_cleanup() {
                 timestamp: 1,
             };
             let _ = sink
-                .send(
-                    serde_json::to_value(elfin_ir::AssistantMessageEvent::Done {
-                        reason: StopReason::Stop,
-                        message: msg,
-                    })
-                    .unwrap(),
-                )
+                .send(elfin_ir::AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: msg,
+                })
                 .await;
             sink.close();
             Ok(())
@@ -1590,7 +1587,7 @@ async fn p2_transient_list_models_failure_preserves_recovery_and_usage_checkpoin
             &self,
             _call_ctx: corin::CallContext,
             req: elfin_ir::ProviderCallRequest,
-            sink: corin::core::StreamSink,
+            sink: corin::core::TypedStreamSink<elfin_ir::AssistantMessageEvent>,
         ) -> Result<(), corin::core::ErrorPayload> {
             let has_image = req.context.messages.iter().any(|m| match m {
                 Message::User { content, .. } => {
@@ -1621,13 +1618,10 @@ async fn p2_transient_list_models_failure_preserves_recovery_and_usage_checkpoin
                 timestamp: 1,
             };
             let _ = sink
-                .send(
-                    serde_json::to_value(elfin_ir::AssistantMessageEvent::Done {
-                        reason: StopReason::Stop,
-                        message: msg,
-                    })
-                    .unwrap(),
-                )
+                .send(elfin_ir::AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: msg,
+                })
                 .await;
             sink.close();
             Ok(())

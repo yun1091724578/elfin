@@ -125,6 +125,16 @@ async fn mount_scenario(
     extra: bool,
     tools: Option<Arc<LostTool>>,
 ) -> (App, EngineControlClient, Arc<Gate>) {
+    let (app, driver, gate) = mount_driver_ctx(dir, fail, extra, tools).await;
+    (app, EngineControlClient::new(&driver), gate)
+}
+
+async fn mount_driver_ctx(
+    dir: &TempDir,
+    fail: bool,
+    extra: bool,
+    tools: Option<Arc<LostTool>>,
+) -> (App, Ctx, Arc<Gate>) {
     let app = App::new();
     if let Some(t) = &tools {
         elfin_contracts::ToolsContractService::provide(&app.root, t.clone()).unwrap();
@@ -175,7 +185,7 @@ async fn mount_scenario(
     app.plugin(Arc::new(Driver(slot.clone())), Config::Null)
         .await
         .unwrap();
-    (app, EngineControlClient::new(slot.get().unwrap()), gate)
+    (app, slot.get().unwrap().clone(), gate)
 }
 fn request(p: &Goal) -> ControlledRun {
     ControlledRun {
@@ -184,11 +194,10 @@ fn request(p: &Goal) -> ControlledRun {
         request: RunRequest::user_text(ID, p.definition().objective.clone()),
     }
 }
-async fn terminal(mut stream: corin::core::AsyncStream) -> ControlledEvent {
+async fn terminal(mut stream: corin::core::TypedAsyncStream<ControlledEvent>) -> ControlledEvent {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let raw = stream.next().await.unwrap().unwrap();
-            let event: ControlledEvent = serde_json::from_value(raw).unwrap();
+            let event = stream.next().await.unwrap().unwrap();
             if let ControlledEvent::Event(ref ordinary) = event {
                 assert!(!ordinary.is_terminal());
                 continue;
@@ -199,6 +208,59 @@ async fn terminal(mut stream: corin::core::AsyncStream) -> ControlledEvent {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn controlled_wire_stream_preserves_refusals_and_terminal_evidence() {
+    for cancelled in [true, false] {
+        let (dir, _, db, g) = setup();
+        let p = begin(&db, &g);
+        let (app, driver, gate) = mount_driver_ctx(&dir, false, false, None).await;
+        if cancelled {
+            apply(
+                &db,
+                &p,
+                stop(&p, Stop::Cancel),
+                Change::Stop(StopIntent::Cancel),
+            );
+        }
+        gate.release.notify_one();
+        let mut stream = driver
+            .call_iface_stream(ENGINE_CONTROL_KEY, 1, "run_stream", json!(request(&p)))
+            .unwrap();
+        let mut started = false;
+        loop {
+            let frame = stream.next().await.unwrap().unwrap();
+            match serde_json::from_value::<ControlledEvent>(frame).unwrap() {
+                ControlledEvent::Event(event) => {
+                    assert!(!cancelled && !event.is_terminal());
+                    started = true;
+                }
+                ControlledEvent::Refused {
+                    owner: actual,
+                    reason,
+                } => {
+                    assert!(cancelled && !started);
+                    assert_eq!(actual, owner(&p));
+                    assert!(matches!(reason, AdmissionRefusal::CancelledBeforeStart));
+                    break;
+                }
+                ControlledEvent::Terminal { event, evidence } => {
+                    assert!(!cancelled && started);
+                    assert_eq!(
+                        event.terminal_result().unwrap().status,
+                        RunStatus::Completed
+                    );
+                    assert_eq!(evidence.owner, owner(&p));
+                    assert!(matches!(evidence.commit, CommitOutcome::Confirmed { .. }));
+                    break;
+                }
+            }
+        }
+        assert!(stream.next().await.unwrap().is_none());
+        assert_eq!(gate.count.load(Ordering::SeqCst), u64::from(!cancelled));
+        app.close().await;
+    }
 }
 
 #[tokio::test]
@@ -446,10 +508,7 @@ async fn rpc_cancel_is_not_a_business_terminal() {
         loop {
             match stream.next().await {
                 Err(_) => break,
-                Ok(Some(v)) => assert!(matches!(
-                    serde_json::from_value::<ControlledEvent>(v).unwrap(),
-                    ControlledEvent::Event(_)
-                )),
+                Ok(Some(v)) => assert!(matches!(v, ControlledEvent::Event(_))),
                 Ok(None) => panic!("cancelled transport closed successfully"),
             }
         }

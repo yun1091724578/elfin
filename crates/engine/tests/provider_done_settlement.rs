@@ -1,7 +1,7 @@
 mod common;
 
 use common::{mount_allow_all_engine, tool_def, MockToolsPlugin, MockToolsService};
-use corin::core::{App, CallContext, ErrorPayload, StreamSink};
+use corin::core::{App, CallContext, ErrorPayload, TypedStreamSink};
 use elfin_contracts::{ProviderContract, ProviderContractService};
 use elfin_engine::{
     ProviderErrorKind, RunRequest, RunStatus, ToolExecutionOutput, ToolSpec, TurnBudget,
@@ -38,7 +38,7 @@ impl ProviderContract for Tail {
         &self,
         ctx: CallContext,
         _req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> Result<(), ErrorPayload> {
         let message = AssistantMessage {
             content: vec![ContentBlock::ToolCall {
@@ -63,10 +63,10 @@ impl ProviderContract for Tail {
             response_id: None,
             timestamp: 1,
         };
-        let done = json!(AssistantMessageEvent::Done {
+        let done = AssistantMessageEvent::Done {
             reason: message.stop_reason,
-            message
-        });
+            message,
+        };
         let _ = sink.send(done.clone()).await;
         match self {
             Tail::Close | Tail::Duplicate => {

@@ -1,10 +1,12 @@
-//! Cancel-safe `EngineEventStream` handle and Corin `StreamSink` contract bridge
+//! Cancel-safe `EngineEventStream` handle and Corin `TypedStreamSink` contract bridge
 //! (drop cancellation, panic/abort fail-closed settlement, and missing-terminal fallback).
 
 use crate::error::{EngineError, EngineErrorExt, EngineResult};
 use crate::event::TerminalEventBundle;
 use crate::session::Clock;
-use corin::core::{CancelToken, ErrorPayload, ManagedStreamSink, PushOutcome, StreamSink};
+use corin::core::{
+    CancelToken, ErrorPayload, ManagedTypedStreamSink, PushOutcome, TypedStreamSink,
+};
 use elfin_ir::{
     AgentEvent, AgentEventEnvelope, RunResult, RunStatus, Usage, AGENT_EVENT_SCHEMA_VERSION,
 };
@@ -112,7 +114,9 @@ impl Drop for EngineEventStream {
     }
 }
 
-pub(crate) fn engine_producer(sink: StreamSink) -> ManagedStreamSink {
+pub(crate) fn engine_producer<T: Send + 'static>(
+    sink: TypedStreamSink<T>,
+) -> ManagedTypedStreamSink<T> {
     sink.into_managed(
         EngineError::cancelled("engine run stream task aborted").to_abi_error_payload(),
     )
@@ -127,7 +131,7 @@ pub(crate) fn engine_producer(sink: StreamSink) -> ManagedStreamSink {
 
 pub(crate) async fn drive_engine_contract_stream(
     mut stream: EngineEventStream,
-    sink: ManagedStreamSink,
+    sink: ManagedTypedStreamSink<AgentEventEnvelope>,
     fallback_session_id: String,
     fallback_client_run_id: Option<String>,
     fallback_parent_run_id: Option<String>,
@@ -136,17 +140,7 @@ pub(crate) async fn drive_engine_contract_stream(
     let mut saw_terminal = false;
     while let Some(event) = stream.next().await {
         saw_terminal |= event.is_terminal();
-        let value = match serde_json::to_value(&event) {
-            Ok(value) => value,
-            Err(err) => {
-                let payload =
-                    EngineError::protocol(format!("failed to serialize agent event: {err}"))
-                        .to_abi_error_payload();
-                sink.fail_after_drain_payload(payload);
-                return;
-            }
-        };
-        if sink.send(value).await != PushOutcome::Sent {
+        if sink.send(event).await != PushOutcome::Sent {
             return;
         }
     }
@@ -181,18 +175,7 @@ pub(crate) async fn drive_engine_contract_stream(
                 },
             },
         };
-        let value = match serde_json::to_value(&fallback) {
-            Ok(value) => value,
-            Err(err) => {
-                let ser_payload = EngineError::protocol(format!(
-                    "failed to serialize terminal fallback event: {err}"
-                ))
-                .to_abi_error_payload();
-                sink.fail_after_drain_payload(ser_payload);
-                return;
-            }
-        };
-        sink.fail_with_trailing_payload(value, payload);
+        sink.fail_with_trailing_payload(fallback, payload);
         return;
     }
     sink.close();
@@ -213,8 +196,16 @@ mod tests {
         drop(res_tx);
 
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
-        let (sink, mut outbound) = StreamSink::new(1);
-        assert_eq!(sink.push(serde_json::json!("accepted")), PushOutcome::Sent);
+        let (sink, mut outbound) = TypedStreamSink::new(1);
+        let accepted = AgentEventEnvelope {
+            v: AGENT_EVENT_SCHEMA_VERSION,
+            seq: 1,
+            ts_ms: 1,
+            session_id: "s-proto".into(),
+            run_id: "r".into(),
+            event: AgentEvent::TurnStarted { turn: 1 },
+        };
+        assert_eq!(sink.push(accepted.clone()), PushOutcome::Sent);
         let sink = engine_producer(sink);
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -230,16 +221,12 @@ mod tests {
         .await
         .expect("terminal fallback cannot wait for another credit");
 
-        assert_eq!(
-            outbound.next().await.unwrap(),
-            Some(serde_json::json!("accepted"))
-        );
-        let fallback_val = outbound
+        assert_eq!(outbound.next().await.unwrap(), Some(accepted));
+        let env = outbound
             .next()
             .await
             .unwrap()
             .expect("fallback RunFailed event must drain before transport failure");
-        let env: AgentEventEnvelope = serde_json::from_value(fallback_val).unwrap();
         assert!(matches!(env.event, AgentEvent::RunFailed { .. }));
 
         let terminal_err = outbound
@@ -259,7 +246,7 @@ mod tests {
         let (_term_tx, term_rx) = oneshot::channel();
         let (_res_tx, res_rx) = oneshot::channel();
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
-        let (sink, mut outbound) = StreamSink::new(2);
+        let (sink, mut outbound) = TypedStreamSink::new(2);
         let sink = engine_producer(sink);
         let handle = tokio::spawn(async move {
             drive_engine_contract_stream(
@@ -293,7 +280,7 @@ mod tests {
         let (_term_tx, term_rx) = oneshot::channel();
         let (_res_tx, res_rx) = oneshot::channel();
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
-        let (sink, mut outbound) = StreamSink::new(2);
+        let (sink, mut outbound) = TypedStreamSink::new(2);
         let sink = engine_producer(sink);
         let unpolled = drive_engine_contract_stream(
             inner,
@@ -323,7 +310,7 @@ mod tests {
         let (_term_tx, term_rx) = oneshot::channel();
         let (_res_tx, res_rx) = oneshot::channel();
         let inner = EngineEventStream::new(ev_rx, term_rx, res_rx, CancelToken::new());
-        let (sink, mut outbound) = StreamSink::new(2);
+        let (sink, mut outbound) = TypedStreamSink::new(2);
         let scoped_cancel = CancelToken::new();
         scoped_cancel.cancel();
 

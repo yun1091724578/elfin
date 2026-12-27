@@ -57,7 +57,7 @@ impl ProviderContract for FakeProvider {
         &self,
         _call_ctx: CallContext,
         _req: ProviderCallRequest,
-        sink: corin::core::StreamSink,
+        sink: corin::core::TypedStreamSink<elfin_ir::AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload> {
         sink.close();
         Ok(())

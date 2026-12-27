@@ -2,7 +2,7 @@
 //! governance over `skills@1` mounted through `mount_host_stack`.
 
 use corin::core::{
-    App, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, Plugin, StreamSink,
+    App, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, Plugin, TypedStreamSink,
 };
 use elfin_cli::commands::{parse_slash_command, SlashCommand};
 use elfin_cli::{
@@ -160,7 +160,7 @@ impl ProviderContract for RecordingProvider {
         &self,
         _ctx: CallContext,
         req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload> {
         self.seen_requests.lock().unwrap().push(req);
         let msg = AssistantMessage {
@@ -187,13 +187,10 @@ impl ProviderContract for RecordingProvider {
             timestamp: elfin_ir::now_ms(),
         };
         let _ = sink
-            .send(
-                serde_json::to_value(AssistantMessageEvent::Done {
-                    reason: StopReason::Stop,
-                    message: msg,
-                })
-                .expect("serialize done"),
-            )
+            .send(AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message: msg,
+            })
             .await;
         sink.close();
         Ok(())

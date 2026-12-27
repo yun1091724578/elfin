@@ -8,7 +8,7 @@ use elfin_ir::{
     SessionRepairResponse, SessionResetRequest, SessionResetResponse,
 };
 
-#[corin::service(name = "session", version = 1, envelope = "object")]
+#[corin::service(name = "session", version = 1, envelope = "object", native = true)]
 pub trait SessionContract {
     async fn load(
         &self,

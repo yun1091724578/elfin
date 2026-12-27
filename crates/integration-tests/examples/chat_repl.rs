@@ -223,18 +223,11 @@ async fn run_request(engine: &EngineContractClient, model: &str, mut req: RunReq
     let mut printed_text = false;
     let mut terminal_result = None;
     loop {
-        let value = match stream.next().await {
+        let envelope = match stream.next().await {
             Ok(Some(value)) => value,
             Ok(None) => break,
             Err(err) => {
                 eprintln!("\n  [engine stream error] {err}");
-                return;
-            }
-        };
-        let envelope = match serde_json::from_value::<elfin_engine::AgentEventEnvelope>(value) {
-            Ok(envelope) => envelope,
-            Err(err) => {
-                eprintln!("\n  [engine protocol error] {err}");
                 return;
             }
         };

@@ -22,6 +22,8 @@ pub mod session;
 pub mod session_control;
 pub use session_control::{SessionControl, SessionControlClient, SessionControlService};
 pub mod skills;
+mod stream_open;
+pub use stream_open::{provide_streaming, wire_decode_error};
 pub mod tools;
 pub mod web;
 

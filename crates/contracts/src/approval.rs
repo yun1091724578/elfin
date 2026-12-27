@@ -107,7 +107,7 @@ pub trait ApprovalProvider: Send + Sync {
     ) -> BoxFuture<std::result::Result<ApprovalDecision, ErrorPayload>>;
 }
 
-#[corin::service(name = "approval", version = 1, envelope = "object")]
+#[corin::service(name = "approval", version = 1, envelope = "object", native = true)]
 pub trait ApprovalContract {
     async fn decide(
         &self,

@@ -1,4 +1,4 @@
-use corin::core::StreamSink;
+use corin::core::TypedStreamSink;
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{goal::*, CancelOutcome, SessionAppendResponse};
 
@@ -6,6 +6,7 @@ use elfin_ir::{goal::*, CancelOutcome, SessionAppendResponse};
     name = "engine_control",
     version = 1,
     envelope = "object",
+    native = true,
     stream_window = 64
 )]
 pub trait EngineControl {
@@ -24,11 +25,12 @@ pub trait EngineControl {
         ctx: CallContext,
         #[flatten] req: ConfirmEffect,
     ) -> std::result::Result<SessionAppendResponse, ErrorPayload>;
-    #[stream]
+    /// Refusals and terminal evidence are part of the controlled wire protocol.
+    #[stream(item = ControlledEvent)]
     async fn run_stream(
         &self,
         ctx: CallContext,
         #[flatten] req: ControlledRun,
-        sink: StreamSink,
+        sink: TypedStreamSink<ControlledEvent>,
     ) -> std::result::Result<(), ErrorPayload>;
 }

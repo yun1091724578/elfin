@@ -1,12 +1,18 @@
-use corin::core::StreamSink;
+use corin::core::TypedStreamSink;
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
-    CancelOutcome, CancelRequest, RunRequest, RunResult, SessionDeleteRequest,
+    AgentEventEnvelope, CancelOutcome, CancelRequest, RunRequest, RunResult, SessionDeleteRequest,
     SessionDeleteResponse, SessionForkRequest, SessionForkResponse, SessionListResponse,
     SessionRequest, SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest,
 };
 
-#[corin::service(name = "engine", version = 1, envelope = "object", stream_window = 64)]
+#[corin::service(
+    name = "engine",
+    version = 1,
+    envelope = "object",
+    native = true,
+    stream_window = 64
+)]
 pub trait EngineContract {
     async fn run(
         &self,
@@ -61,11 +67,11 @@ pub trait EngineContract {
         #[flatten] req: SessionRequest,
     ) -> std::result::Result<String, ErrorPayload>;
 
-    #[stream]
+    #[stream(item = AgentEventEnvelope)]
     async fn run_stream(
         &self,
         ctx: CallContext,
         #[flatten] req: RunRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AgentEventEnvelope>,
     ) -> std::result::Result<(), ErrorPayload>;
 }

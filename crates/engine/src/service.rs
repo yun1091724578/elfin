@@ -17,7 +17,7 @@ use crate::stream_bridge::{drive_engine_contract_stream, engine_producer};
 use corin::core::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
     current_correlation_id, CallContext, CancelToken, Ctx, ErrorPayload, Fiber, SpawnScopedError,
-    StreamSink,
+    TypedStreamSink,
 };
 use elfin_contracts::EngineContract;
 use elfin_ir::{
@@ -869,7 +869,7 @@ impl EngineContract for EngineService {
         &self,
         call_ctx: CallContext,
         req: RunRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AgentEventEnvelope>,
     ) -> std::result::Result<(), ErrorPayload> {
         let fallback_session_id = req.session_id.clone();
         let fallback_client_run_id = req.client_run_id.clone();
@@ -959,7 +959,7 @@ impl EngineControl for EngineService {
         &self,
         ctx: CallContext,
         req: ControlledRun,
-        sink: StreamSink,
+        sink: TypedStreamSink<ControlledEvent>,
     ) -> Result<(), ErrorPayload> {
         let result = self
             .start_controlled(ctx, req, sink.clone())
@@ -986,7 +986,7 @@ impl EngineService {
         &self,
         ctx: CallContext,
         req: ControlledRun,
-        sink: StreamSink,
+        sink: TypedStreamSink<ControlledEvent>,
     ) -> Result<(), Box<ErrorPayload>> {
         authorize(&ctx, false)?;
         if req.owner.session_id != req.request.session_id {

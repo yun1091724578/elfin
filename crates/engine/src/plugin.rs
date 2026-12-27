@@ -303,11 +303,21 @@ impl Plugin for EnginePlugin {
             .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
             engine.run_prompt = run_prompt;
             let service = Arc::new(engine);
-            EngineContractService::provide(&ctx, Arc::clone(&service))?;
+            elfin_contracts::provide_streaming(
+                &ctx,
+                EngineContractService::KEY,
+                EngineContractService::adapter,
+                service.clone(),
+            )?;
             if service.is_persistent_session_store()
                 && ctx.get(elfin_ir::goal::SERVICE_KEY).is_some()
             {
-                elfin_contracts::EngineControlService::provide(&ctx, Arc::clone(&service))?;
+                elfin_contracts::provide_streaming(
+                    &ctx,
+                    elfin_contracts::EngineControlService::KEY,
+                    elfin_contracts::EngineControlService::adapter,
+                    service.clone(),
+                )?;
             }
             mounted.publish(&ctx, service)?;
             Ok(())

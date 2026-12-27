@@ -195,7 +195,12 @@ impl Plugin for ProviderPlugin {
                 active_cfg = parsed;
             }
 
-            ProviderContractService::provide(&ctx, Arc::clone(&service))?;
+            elfin_contracts::provide_streaming(
+                &ctx,
+                ProviderContractService::KEY,
+                ProviderContractService::adapter,
+                service.clone(),
+            )?;
             *last_config.write() = active_cfg;
             mounted.publish(&ctx, service)?;
             Ok(())

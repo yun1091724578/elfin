@@ -6,7 +6,7 @@
 //!    `provider@1::stream`, `tools@1::execute`, `skills@1::load`, `hooks@1::run`).
 
 use corin::core::{
-    App, BoxFuture, CallContext, CallerIdentity, Config, Ctx, ErrorPayload, Plugin, StreamSink,
+    App, BoxFuture, CallContext, CallerIdentity, Config, Ctx, ErrorPayload, Plugin, TypedStreamSink,
 };
 use elfin_context::ContextPlugin;
 use elfin_contracts::{ContextContractClient, ProviderContract, ProviderContractService};
@@ -98,7 +98,7 @@ impl ProviderContract for RecordingProvider {
         &self,
         _ctx: CallContext,
         _req: ProviderCallRequest,
-        _sink: StreamSink,
+        _sink: TypedStreamSink<elfin_ir::AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload> {
         Err(ErrorPayload::new(
             "stream not expected in context compaction test",

@@ -9,7 +9,9 @@
 //!   parity with `--isolate-tools` worker)
 
 use corin::core::sync::Mutex as SyncMutex;
-use corin::core::{App, BoxFuture, CallContext, Config, Ctx, ErrorPayload, Plugin, StreamSink};
+use corin::core::{
+    App, BoxFuture, CallContext, Config, Ctx, ErrorPayload, Plugin, TypedStreamSink,
+};
 use elfin_context::{
     estimate_context_tokens, ContextPolicy, ContextPolicyConfig, ContextView, DefaultContextPolicy,
 };
@@ -175,7 +177,7 @@ impl ProviderContract for ScriptedProvider {
         &self,
         _ctx: CallContext,
         req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload> {
         self.recorded.lock().push(req.context);
         let msg = self.responses.lock().pop_front().unwrap_or_else(|| {
@@ -193,9 +195,7 @@ impl ProviderContract for ScriptedProvider {
             reason: msg.stop_reason,
             message: msg,
         };
-        let _ = sink
-            .send(serde_json::to_value(ev).expect("serialize done"))
-            .await;
+        let _ = sink.send(ev).await;
         sink.close();
         Ok(())
     }

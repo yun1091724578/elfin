@@ -90,9 +90,7 @@ async fn rpc_cancel_and_internal_cancel_have_distinct_delivery_contracts() {
             let mut terminals = 0;
             loop {
                 match stream.next().await {
-                    Ok(Some(raw)) => {
-                        let env: elfin_engine::AgentEventEnvelope =
-                            serde_json::from_value(raw).unwrap();
+                    Ok(Some(env)) => {
                         if env.event.is_terminal() {
                             assert!(matches!(env.event, AgentEvent::RunCancelled { .. }));
                             terminals += 1;

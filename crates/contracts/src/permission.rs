@@ -4,7 +4,7 @@ use elfin_ir::{
     PermissionDecision, PermissionMode, PermissionRuleSummary,
 };
 
-#[corin::service(name = "permission", version = 1, envelope = "object")]
+#[corin::service(name = "permission", version = 1, envelope = "object", native = true)]
 pub trait PermissionContract {
     async fn evaluate(
         &self,

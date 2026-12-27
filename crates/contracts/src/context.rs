@@ -94,7 +94,7 @@ impl<'a> ContextView<'a> {
     }
 }
 
-#[corin::service(name = "context", version = 1, envelope = "object")]
+#[corin::service(name = "context", version = 1, envelope = "object", native = true)]
 pub trait ContextContract {
     async fn prepare(
         &self,

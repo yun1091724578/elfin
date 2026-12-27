@@ -8,7 +8,7 @@
 mod common;
 
 use common::{mount_allow_all_engine, openai_text_tape, sse_tape_entry};
-use corin::core::{App, CallContext, ErrorPayload, StreamSink};
+use corin::core::{App, CallContext, ErrorPayload, TypedStreamSink};
 use elfin_contracts::{ProviderContract, ProviderContractService};
 use elfin_engine::{
     AgentEvent, EngineErrorKind, ProviderErrorKind, RunRequest, RunStatus, StopReason,
@@ -234,7 +234,7 @@ impl ProviderContract for EmptyPartialErrorProvider {
         &self,
         _ctx: CallContext,
         _req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> Result<(), ErrorPayload> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
         let base = AssistantMessage {
@@ -250,18 +250,18 @@ impl ProviderContract for EmptyPartialErrorProvider {
         };
         if attempt == 0 {
             let _ = sink
-                .send(json!(AssistantMessageEvent::Start {
+                .send(AssistantMessageEvent::Start {
                     partial: base.clone(),
-                }))
+                })
                 .await;
             let _ = sink
-                .send(json!(AssistantMessageEvent::TextDelta {
+                .send(AssistantMessageEvent::TextDelta {
                     content_index: 0,
                     delta: "already displayed to user".into(),
-                }))
+                })
                 .await;
             let _ = sink
-                .send(json!(AssistantMessageEvent::Error {
+                .send(AssistantMessageEvent::Error {
                     reason: StopReason::Error,
                     error: self.error_kind.clone(),
                     message: "invalid signature in thinking block".into(),
@@ -270,7 +270,7 @@ impl ProviderContract for EmptyPartialErrorProvider {
                     retry_after_ms: None,
                     // Empty partial reproduces `emit_missing_terminal_fallback`.
                     partial: base,
-                }))
+                })
                 .await;
             sink.fail_after_drain_payload(
                 ErrorPayload::new("provider fallback error")
@@ -288,10 +288,10 @@ impl ProviderContract for EmptyPartialErrorProvider {
             is_refusal: false,
         }];
         let _ = sink
-            .send(json!(AssistantMessageEvent::Done {
+            .send(AssistantMessageEvent::Done {
                 reason: StopReason::Stop,
                 message: ok,
-            }))
+            })
             .await;
         sink.close();
         Ok(())

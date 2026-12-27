@@ -4,12 +4,15 @@
 mod binding;
 mod checker;
 mod repair;
+#[cfg(all(test, feature = "driver-experiment"))]
+mod tests;
 use crate::{build_default_method_allow_list, close_on_error, HostStackError};
 pub use binding::{Binding, Handoff};
 pub use checker::{SCOPE, TARGET};
 use corin::core::{
-    run_blocking_io, App, BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, Ctx,
-    ErrorPayload, Inject, InterceptDecision, Plugin,
+    run_blocking_io, App, ArgsAccess, ArgsView, BoxFuture, CallInterceptor, CallInvocation,
+    CancelToken, Config, Ctx, ErrorPayload, Inject, InterceptDecision, InterceptFilter,
+    InterceptPhase, Plugin, SyncInterceptResult,
 };
 use elfin_driver::{
     api::*,
@@ -20,6 +23,7 @@ use elfin_engine::EnginePlugin;
 use elfin_ir::goal::{ControlledRun, ENGINE_CONTROL_KEY};
 use elfin_provider::ProviderPlugin;
 use elfin_session::{JsonlSessionStore, SessionPlugin};
+use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
@@ -197,12 +201,73 @@ impl CallInterceptor for Gate {
     fn name(&self) -> &str {
         "isolated-driver"
     }
+    fn filter(&self) -> InterceptFilter {
+        InterceptFilter::Services(&[
+            elfin_ir::ENGINE_SERVICE_KEY,
+            elfin_ir::TOOLS_SERVICE_KEY,
+            ENGINE_CONTROL_KEY,
+            elfin_ir::PROVIDER_SERVICE_KEY,
+            DRIVER_SERVICE_KEY,
+            elfin_ir::goal::SERVICE_KEY,
+        ])
+    }
+
+    fn args_access(&self) -> ArgsAccess {
+        ArgsAccess::ReadOnly
+    }
+
+    fn phase(&self) -> InterceptPhase {
+        InterceptPhase::Verify
+    }
+
+    fn before_call_sync(
+        &self,
+        call: &CallInvocation,
+        args: &ArgsView<'_>,
+        cancel: &CancelToken,
+    ) -> SyncInterceptResult {
+        // Keep provider and tool requests native, even when denying a call.
+        let cfg = match (call.service.as_ref(), call.method.as_ref()) {
+            (elfin_ir::ENGINE_SERVICE_KEY, "run")
+            | (ENGINE_CONTROL_KEY, "run_stream")
+            | (DRIVER_SERVICE_KEY, _)
+            | (elfin_ir::goal::SERVICE_KEY, "goal_cas") => {
+                args.as_config().unwrap_or(&Config::Null)
+            }
+            _ => &Config::Null,
+        };
+        self.intercept(call, cfg, cancel)
+    }
+
     fn before_call(
         &self,
         call: CallInvocation,
         args: Config,
         cancel: CancelToken,
     ) -> BoxFuture<Result<InterceptDecision, ErrorPayload>> {
+        match self.intercept(&call, &args, &cancel) {
+            SyncInterceptResult::Decision(result) => Box::pin(std::future::ready(result)),
+            SyncInterceptResult::DeferAsync(check) => check,
+            SyncInterceptResult::FallbackLegacy => unreachable!("gate always decides or defers"),
+        }
+    }
+}
+
+fn drive_closed_error() -> ErrorPayload {
+    ErrorPayload::new("outside isolated drive binding")
+        .with_code("host.drive_closed")
+        .with_category("permission")
+        .with_certainty("not_executed")
+        .with_retry("never")
+}
+
+impl Gate {
+    fn intercept(
+        &self,
+        call: &CallInvocation,
+        args: &Config,
+        cancel: &CancelToken,
+    ) -> SyncInterceptResult {
         let inspect = match (call.service.as_ref(), call.method.as_ref()) {
             (elfin_ir::ENGINE_SERVICE_KEY, "run")
             | (ENGINE_CONTROL_KEY, "run_stream")
@@ -213,8 +278,6 @@ impl CallInterceptor for Gate {
             }
             _ => false,
         };
-        let checker = self.checker.clone();
-        let revoked = self.revoked.clone();
         let allow = match (call.service.as_ref(), call.method.as_ref()) {
             (elfin_ir::ENGINE_SERVICE_KEY, method) => {
                 self.mode.ordinary()
@@ -234,7 +297,8 @@ impl CallInterceptor for Gate {
                 !self.mode.ordinary()
                     && self.valid()
                     && self.occupied.load(Ordering::Acquire)
-                    && serde_json::from_value::<ControlledRun>(args).is_ok_and(|r| {
+                    // Validate the full wire schema, including unknown fields.
+                    && ControlledRun::deserialize(args).is_ok_and(|r| {
                         r.owner.session_id == self.binding.session_id
                             && r.owner.instance == self.binding.instance
                     })
@@ -253,21 +317,26 @@ impl CallInterceptor for Gate {
             }
             _ => true,
         };
-        Box::pin(async move {
-            let ok =
-                allow && (!inspect || (checker.current(cancel).await && !revoked.is_cancelled()));
-            Ok(if ok {
-                InterceptDecision::Allow
-            } else {
-                InterceptDecision::Deny(
-                    ErrorPayload::new("outside isolated drive binding")
-                        .with_code("host.drive_closed")
-                        .with_category("permission")
-                        .with_certainty("not_executed")
-                        .with_retry("never"),
-                )
-            })
-        })
+        if !allow {
+            return SyncInterceptResult::Decision(Ok(
+                InterceptDecision::Deny(drive_closed_error()),
+            ));
+        }
+        if !inspect {
+            return SyncInterceptResult::Decision(Ok(InterceptDecision::Allow));
+        }
+        let checker = self.checker.clone();
+        let revoked = self.revoked.clone();
+        let cancel = cancel.clone();
+        SyncInterceptResult::DeferAsync(Box::pin(async move {
+            Ok(
+                if checker.current(cancel).await && !revoked.is_cancelled() {
+                    InterceptDecision::Allow
+                } else {
+                    InterceptDecision::Deny(drive_closed_error())
+                },
+            )
+        }))
     }
 }
 

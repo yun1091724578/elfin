@@ -465,7 +465,7 @@ async fn top02_auto_classifier_cache_invalidates_after_mutating_tool_calls() {
             &self,
             _ctx: corin::CallContext,
             _req: ProviderCallRequest,
-            _sink: corin::core::StreamSink,
+            _sink: corin::core::TypedStreamSink<elfin_ir::AssistantMessageEvent>,
         ) -> std::result::Result<(), ErrorPayload> {
             Ok(())
         }

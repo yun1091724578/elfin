@@ -5,7 +5,7 @@ use crate::session::classify_session_call_error;
 use crate::session::{SessionCoordinator, SessionStore, StoreCallCtx};
 use crate::stream_bridge::EngineEventStream;
 use corin::core::{CallContext, CancelToken, Ctx, ErrorPayload};
-use corin::core::{ManagedStreamSink, PushOutcome};
+use corin::core::{ManagedTypedStreamSink, PushOutcome};
 use elfin_contracts::SessionControlClient;
 use elfin_ir::goal::*;
 use elfin_ir::RunRequest;
@@ -203,18 +203,15 @@ impl Access<'_> {
         })
     }
 }
-async fn send(sink: &ManagedStreamSink, event: ControlledEvent) -> bool {
-    match serde_json::to_value(event) {
-        Ok(v) => sink.send(v).await == PushOutcome::Sent,
-        Err(_) => false,
-    }
+async fn send(sink: &ManagedTypedStreamSink<ControlledEvent>, event: ControlledEvent) -> bool {
+    sink.send(event).await == PushOutcome::Sent
 }
 
 pub(super) async fn forward(
     opened: Result<EngineEventStream, AdmissionRefusal>,
     owner: Owner,
     rx: oneshot::Receiver<RunEvidence>,
-    sink: ManagedStreamSink,
+    sink: ManagedTypedStreamSink<ControlledEvent>,
 ) {
     let mut stream = match opened {
         Ok(stream) => stream,

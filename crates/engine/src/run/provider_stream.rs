@@ -5,7 +5,8 @@ use crate::{
 use corin::core::{CallOptions, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
-    AssistantMessage, Context, ModelRef, ProviderCallRequest, ProviderErrorKind, WireStreamOptions,
+    AssistantMessage, AssistantMessageEvent, Context, ModelRef, ProviderCallRequest,
+    ProviderErrorKind, WireStreamOptions,
 };
 pub(crate) struct ProviderFailure {
     pub(super) kind: ProviderErrorKind,
@@ -50,7 +51,10 @@ pub(super) fn open_provider_stream(
     params: &TurnCallParams<'_>,
     context: &Context,
     state: &RunState,
-) -> std::result::Result<corin::core::AsyncStream, Box<ProviderStreamOutcome>> {
+) -> std::result::Result<
+    corin::core::TypedAsyncStream<AssistantMessageEvent>,
+    Box<ProviderStreamOutcome>,
+> {
     if state.budget.is_cancelled() {
         return Err(Box::new(ProviderStreamOutcome::Cancelled {
             partial: None,

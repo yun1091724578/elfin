@@ -3,7 +3,8 @@
 use crate::api::DriverEvent;
 use crate::domain::{Caps, Check, Commit, Facts, Halt, Input, Report, Run, Usage};
 use crate::runtime::{fault, remote, Calls, Result};
-use corin::core::{AsyncStream, ManagedStreamSink, PushOutcome};
+use corin::core::{ManagedStreamSink, PushOutcome, TypedAsyncStream};
+use elfin_contracts::wire_decode_error;
 use elfin_ir::{goal::*, AgentEvent, AgentEventEnvelope, RunStatus, StopReason};
 use std::time::Duration;
 use tokio::time::{timeout, timeout_at, Instant};
@@ -175,7 +176,7 @@ impl Decoder {
 }
 
 async fn drain(
-    stream: &mut AsyncStream,
+    stream: &mut TypedAsyncStream<ControlledEvent>,
     owner: &Owner,
     version: u64,
     sink: &ManagedStreamSink,
@@ -185,16 +186,18 @@ async fn drain(
 ) -> Result<Observation> {
     let mut unconsumed = Vec::new();
     let (mut report, refusal) = loop {
-        let raw = match stream.next().await.map_err(remote) {
-            Ok(Some(raw)) => raw,
+        let frame = match stream.next().await {
+            Ok(Some(frame)) => frame,
             Ok(None) => return Err(fault("missing_terminal")),
-            Err(error) if decoder.run.is_none() && error.certainty == "not_executed" => {
-                return Ok(Observation::rejected(owner, version, error))
+            Err(err) if wire_decode_error(&err).is_some() => return Err(fault("invalid_frame")),
+            Err(err) => {
+                let error = remote(err);
+                if decoder.run.is_none() && error.certainty == "not_executed" {
+                    return Ok(Observation::rejected(owner, version, error));
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
-        let frame: ControlledEvent =
-            serde_json::from_value(raw).map_err(|_| fault("invalid_frame"))?;
         match frame {
             ControlledEvent::Refused { owner: id, reason }
                 if id == *owner && decoder.run.is_none() =>
@@ -231,7 +234,7 @@ async fn drain(
     };
     let error = match timeout(Duration::from_secs(1), stream.next()).await {
         Ok(Ok(None)) => None,
-        Ok(Err(err)) => Some(remote(err)),
+        Ok(Err(err)) if wire_decode_error(&err).is_none() => Some(remote(err)),
         _ => Some(fault("invalid_tail")),
     };
     let broken_tail = error.is_some();
@@ -256,7 +259,7 @@ async fn drain(
 
 pub async fn receive(
     calls: &Calls,
-    mut stream: AsyncStream,
+    mut stream: TypedAsyncStream<ControlledEvent>,
     owner: &Owner,
     version: u64,
     sink: &ManagedStreamSink,

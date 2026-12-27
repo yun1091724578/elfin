@@ -1,9 +1,12 @@
 //! Host interceptor for the lifetime of a managed access transition.
 use corin::core::{
-    sync::Mutex, BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, ErrorPayload,
-    InterceptDecision, Outcome,
+    sync::Mutex, ArgsAccess, ArgsView, BoxFuture, CallInterceptor, CallInvocation, CancelToken,
+    Config, ErrorPayload, InterceptDecision, InterceptFilter, InterceptPhase, Outcome,
+    SyncInterceptResult,
 };
-use elfin_ir::{ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY, TOOLS_SERVICE_KEY};
+use elfin_ir::{
+    goal::ENGINE_CONTROL_KEY, ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
+};
 
 #[derive(Default)]
 pub(crate) struct AccessGate(Mutex<State>);
@@ -74,6 +77,19 @@ impl AccessGate {
         self.0.lock().failure.is_some()
     }
 
+    fn decision(&self, call: &CallInvocation) -> InterceptDecision {
+        match self.admit(call) {
+            Ok(()) => InterceptDecision::Allow,
+            Err(reason) => InterceptDecision::Deny(
+                ErrorPayload::new(reason)
+                    .with_code("access.unavailable")
+                    .with_category("permission")
+                    .with_certainty("not_executed")
+                    .with_retry("never"),
+            ),
+        }
+    }
+
     fn admit(&self, call: &CallInvocation) -> Result<(), String> {
         let mut state = self.0.lock();
         match (call.service.as_ref(), call.method.as_ref()) {
@@ -93,7 +109,7 @@ impl AccessGate {
                 state.check()?;
                 state.active_calls.insert(call.call_id);
             }
-            (elfin_ir::goal::ENGINE_CONTROL_KEY, "run_stream")
+            (ENGINE_CONTROL_KEY, "run_stream")
             | ("driver@1", "drive_stream" | "create" | "reconcile" | "abandon")
             | (ENGINE_SERVICE_KEY, "run" | "run_stream")
             | (PERMISSION_SERVICE_KEY, "evaluate") => state.check()?,
@@ -111,23 +127,40 @@ impl CallInterceptor for AccessGate {
         "elfin-access-transition"
     }
 
+    fn filter(&self) -> InterceptFilter {
+        InterceptFilter::Services(&[
+            PERMISSION_SERVICE_KEY,
+            TOOLS_SERVICE_KEY,
+            ENGINE_SERVICE_KEY,
+            ENGINE_CONTROL_KEY,
+            "driver@1",
+        ])
+    }
+
+    fn args_access(&self) -> ArgsAccess {
+        ArgsAccess::None
+    }
+
+    fn phase(&self) -> InterceptPhase {
+        InterceptPhase::Verify
+    }
+
+    fn before_call_sync(
+        &self,
+        call: &CallInvocation,
+        _args: &ArgsView<'_>,
+        _cancel: &CancelToken,
+    ) -> SyncInterceptResult {
+        SyncInterceptResult::Decision(Ok(self.decision(call)))
+    }
+
     fn before_call(
         &self,
         call: CallInvocation,
         _: Config,
         _: CancelToken,
     ) -> BoxFuture<Result<InterceptDecision, ErrorPayload>> {
-        let decision = match self.admit(&call) {
-            Ok(()) => InterceptDecision::Allow,
-            Err(reason) => InterceptDecision::Deny(
-                ErrorPayload::new(reason)
-                    .with_code("access.unavailable")
-                    .with_category("permission")
-                    .with_certainty("not_executed")
-                    .with_retry("never"),
-            ),
-        };
-        Box::pin(std::future::ready(Ok(decision)))
+        Box::pin(std::future::ready(Ok(self.decision(&call))))
     }
 
     fn after_call(&self, call: &CallInvocation, _: &Outcome, _: std::time::Duration) {

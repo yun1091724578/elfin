@@ -3,7 +3,7 @@ use elfin_ir::{
     WebCapabilities, WebFetchRequest, WebFetchResponse, WebSearchRequest, WebSearchResponse,
 };
 
-#[corin::service(name = "web", version = 1, envelope = "object")]
+#[corin::service(name = "web", version = 1, envelope = "object", native = true)]
 pub trait WebContract {
     /// Inspect active search/fetch enablement, configured provider origins (secret-free),
     /// limits, and egress proxy summary.

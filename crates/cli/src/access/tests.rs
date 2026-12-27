@@ -142,6 +142,10 @@ impl CallInterceptor for Fault {
     fn name(&self) -> &str {
         "access-fault"
     }
+    // Hold the call after AccessGate has recorded it as active.
+    fn phase(&self) -> corin::core::InterceptPhase {
+        corin::core::InterceptPhase::Verify
+    }
     fn before_call(
         &self,
         call: CallInvocation,
@@ -411,6 +415,48 @@ async fn unexpected_shell_state_cannot_be_reported_as_a_successful_transition() 
         .unwrap_err();
     assert!(error.contains("shell sandbox"), "{error}");
     assert!(f.ctrl.checked_snapshot().await.is_err());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn access_gate_verifies_only_scoped_calls_and_releases_cancelled_reads() {
+    use corin::core::{to_error_payload, ArgsAccess, CallOptions, InterceptFilter, InterceptPhase};
+    let f = Fixture::new(AccessProfile::Standard).await;
+    let gate = &f.ctrl.gate;
+    assert_eq!(
+        gate.filter(),
+        InterceptFilter::Services(&[
+            "permission@1",
+            "tools@1",
+            "engine@1",
+            "engine_control@1",
+            "driver@1",
+        ])
+    );
+    assert_eq!(gate.args_access(), ArgsAccess::None);
+    assert_eq!(gate.phase(), InterceptPhase::Verify);
+
+    let client = ToolsContractClient::new(&f.app.root);
+    gate.begin().unwrap();
+    let err = client.list().await.unwrap_err();
+    assert_eq!(to_error_payload(err.as_ref()).code, "access.unavailable");
+    gate.finish();
+    client.list().await.unwrap();
+
+    let fault = f.inject("list", &[]);
+    let cancel = CancelToken::new();
+    let pending = client.list_with(CallOptions::new().with_cancel(cancel.clone()));
+    tokio::pin!(pending);
+    tokio::select! {
+        reply = &mut pending => panic!("unexpected reply: {reply:?}"),
+        _ = fault.reached.notified() => {}
+    }
+    assert!(gate.begin().is_err());
+    cancel.cancel();
+    let err = pending.await.unwrap_err();
+    assert_eq!(to_error_payload(err.as_ref()).code, "host_cancel");
+    gate.begin().unwrap();
+    gate.finish();
     f.close().await;
 }
 

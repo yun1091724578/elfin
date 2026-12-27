@@ -67,7 +67,7 @@ fn limits() -> Limits {
         total_cost_microusd: Some(1000),
     }
 }
-fn setup() -> Result<(Binding, tempfile::TempDir), String> {
+pub(super) fn setup() -> Result<(Binding, tempfile::TempDir), String> {
     let root = tempfile::tempdir().map_err(err)?;
     let session_dir = root.path().join("session");
     let build_root = root.path().join("build");

@@ -280,6 +280,121 @@ async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
 }
 
 #[tokio::test]
+async fn permission_gate_verifies_final_tool_arguments_and_honors_cancel() {
+    use corin::core::{
+        to_error_payload, ArgsAccess, CallInterceptor, CallInvocation, CallOptions, CancelToken,
+        InterceptDecision, InterceptFilter, InterceptPhase,
+    };
+    struct Rewrite;
+    impl CallInterceptor for Rewrite {
+        fn name(&self) -> &str {
+            "rewrite-path"
+        }
+        fn filter(&self) -> InterceptFilter {
+            InterceptFilter::Methods(&[("tools@1", "execute"), ("tools@1", "execute_stream")])
+        }
+        fn before_call(
+            &self,
+            _: CallInvocation,
+            mut args: Config,
+            _: CancelToken,
+        ) -> BoxFuture<Result<InterceptDecision, ErrorPayload>> {
+            args["arguments"]["path"] = json!(".env");
+            Box::pin(std::future::ready(Ok(InterceptDecision::AllowWithArgs(
+                args,
+            ))))
+        }
+    }
+
+    let app = App::new();
+    let plugin = Arc::new(PermissionPlugin::new());
+    let gate = Arc::new(PermissionCallInterceptor::from_handle(
+        plugin.service_handle(),
+    ));
+    assert_eq!(
+        gate.filter(),
+        InterceptFilter::Methods(&[
+            ("tools@1", "execute"),
+            ("tools@1", "execute_stream"),
+            ("tools@1", "release_session"),
+        ])
+    );
+    assert_eq!(gate.args_access(), ArgsAccess::ReadOnly);
+    assert_eq!(gate.phase(), InterceptPhase::Verify);
+    let _gate = app.add_call_interceptor(gate);
+    app.plugin(Arc::new(EchoToolsPlugin), Config::Null)
+        .await
+        .unwrap();
+    let tools = ToolsContractClient::new(&app.root);
+    let req: ToolExecutionRequest = serde_json::from_value(json!({
+        "tool_call_id":"t", "name":"read_file", "arguments":{"path":"public.txt"}
+    }))
+    .unwrap();
+    tools.release_session("s".into()).await.unwrap();
+    let err = tools.execute(req.clone()).await.unwrap_err();
+    assert_eq!(
+        to_error_payload(err.as_ref()).code,
+        "permission.service_unavailable"
+    );
+    app.plugin(plugin, json!({})).await.unwrap();
+    tools.execute(req.clone()).await.unwrap();
+    let err = tools
+        .execute_with(
+            req.clone(),
+            CallOptions::new().with_cancel(CancelToken::already_cancelled()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(to_error_payload(err.as_ref()).code, "host_cancel");
+
+    // Even a mutator installed later must run before permission verification.
+    let _rewrite = app.add_call_interceptor(Arc::new(Rewrite));
+    let err = tools.execute(req.clone()).await.unwrap_err();
+    assert_eq!(to_error_payload(err.as_ref()).code, "permission.hard_deny");
+    let err = tools
+        .execute_stream(req)
+        .err()
+        .expect("Hard Deny must reject before opening a tool stream");
+    assert_eq!(to_error_payload(err.as_ref()).code, "permission.hard_deny");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn permission_gate_checks_workspace_paths_before_allowing_root_calls() {
+    let app = App::new();
+    let plugin = Arc::new(PermissionPlugin::new());
+    let _gate = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::from_handle(
+        plugin.service_handle(),
+    )));
+    app.plugin(
+        plugin,
+        json!({"workspace_root": env!("CARGO_MANIFEST_DIR")}),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(EchoToolsPlugin), Config::Null)
+        .await
+        .unwrap();
+    let tools = ToolsContractClient::new(&app.root);
+    let read = |path: &str| ToolExecutionRequest {
+        name: "read_file".into(),
+        arguments: json!({"path": path}),
+        tool_call_id: "t".into(),
+        session_id: Some("s".into()),
+        run_id: None,
+        timeout_ms: None,
+        scope: None,
+    };
+    tools.execute(read("Cargo.toml")).await.unwrap();
+    let err = tools.execute(read(".env")).await.unwrap_err();
+    assert_eq!(
+        corin::core::to_error_payload(err.as_ref()).code,
+        "permission.hard_deny"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
 async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_use_tokens() {
     let app = App::new();
     set_method_allow_list_for(&app, Some(build_core_method_allow_list()));
@@ -1108,7 +1223,7 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
             &self,
             _ctx: corin::CallContext,
             _req: ProviderCallRequest,
-            _sink: corin::core::StreamSink,
+            _sink: corin::core::TypedStreamSink<elfin_ir::AssistantMessageEvent>,
         ) -> std::result::Result<(), corin::ErrorPayload> {
             Ok(())
         }

@@ -874,9 +874,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         let mut saw_cancelled_err = false;
         loop {
             match retained_stream.next().await {
-                Ok(Some(raw)) => {
-                    let env: elfin_engine::AgentEventEnvelope =
-                        serde_json::from_value(raw).expect("valid AgentEventEnvelope");
+                Ok(Some(env)) => {
                     saw_terminal_event |= env.event.is_terminal();
                 }
                 Ok(None) => break,

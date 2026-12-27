@@ -4,7 +4,7 @@ use crate::io::TerminalIo;
 use crate::render::{Renderer, TurnRenderer, TurnStats};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
-    to_error_payload, AsyncStream, BoxFuture, CallOptions, CancelToken, Ctx, ResolveError,
+    to_error_payload, BoxFuture, CallOptions, CancelToken, Ctx, ResolveError, TypedAsyncStream,
 };
 use elfin_contracts::{
     EngineContractClient, HookContractClient, PermissionContractClient, ProviderContractClient,
@@ -73,7 +73,7 @@ async fn recv_steer_feedback(
 }
 
 async fn consume_engine_stream(
-    stream: &mut AsyncStream,
+    stream: &mut TypedAsyncStream<elfin_ir::AgentEventEnvelope>,
     renderer: &mut TurnRenderer<'_>,
     watch_stop: Option<&AtomicBool>,
     live_steer: Option<&Arc<crate::editor::LiveSteerState>>,
@@ -863,7 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn engine_stream_only_publishes_a_confirmed_terminal() {
-        use corin::core::{ErrorPayload, StreamSink};
+        use corin::core::{ErrorPayload, TypedStreamSink};
         use elfin_ir::{AgentEvent, AgentEventEnvelope};
         let mut bad = Vec::new();
         for case in [
@@ -876,7 +876,7 @@ mod tests {
             "cancelled failure",
             "stalled",
         ] {
-            let (sink, mut stream) = StreamSink::new(4);
+            let (sink, mut stream) = TypedStreamSink::new(4);
             let mut result: RunResult = serde_json::from_value(serde_json::json!({
                 "session_id":"s", "run_id":"r", "status":"completed", "turns":2,
                 "tool_calls":0, "usage":{"input":10}, "event_seq_end":1
@@ -903,14 +903,14 @@ mod tests {
                 event,
             };
             if case != "missing" {
-                let _ = sink.send(serde_json::json!(env)).await;
+                let _ = sink.send(env.clone()).await;
             }
             if matches!(case, "duplicate" | "late event") {
                 env.seq += 1;
                 if case == "late event" {
                     env.event = AgentEvent::TurnStarted { turn: 3 };
                 }
-                let _ = sink.send(serde_json::json!(env)).await;
+                let _ = sink.send(env).await;
             }
             if case.ends_with("failure") {
                 sink.fail_after_drain_payload(ErrorPayload::new("lost transport"));

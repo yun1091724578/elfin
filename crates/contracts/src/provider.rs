@@ -1,11 +1,12 @@
-use corin::core::StreamSink;
+use corin::core::TypedStreamSink;
 use corin::{CallContext, ErrorPayload};
-use elfin_ir::{AssistantMessage, ProviderCallRequest, WireModelSummary};
+use elfin_ir::{AssistantMessage, AssistantMessageEvent, ProviderCallRequest, WireModelSummary};
 
 #[corin::service(
     name = "provider",
     version = 1,
     envelope = "object",
+    native = true,
     stream_window = 64
 )]
 pub trait ProviderContract {
@@ -20,11 +21,11 @@ pub trait ProviderContract {
         #[flatten] req: ProviderCallRequest,
     ) -> std::result::Result<AssistantMessage, ErrorPayload>;
 
-    #[stream]
+    #[stream(item = AssistantMessageEvent)]
     async fn stream(
         &self,
         ctx: CallContext,
         #[flatten] req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload>;
 }

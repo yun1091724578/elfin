@@ -12,12 +12,13 @@ use crate::secret::SecretString;
 use crate::stream::AssistantMessageEventStream;
 use crate::transport::{HttpTransport, ReqwestTransport};
 use crate::types::{
-    AssistantMessage, Context, Model, ModelRef, RetryConfig, StreamOptions, TimeoutConfig,
+    AssistantMessage, AssistantMessageEvent, Context, Model, ModelRef, RetryConfig, StreamOptions,
+    TimeoutConfig,
 };
 use corin::core::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
     App as CorinApp, CancelToken, Ctx, ErrorPayload, Fiber, PushOutcome, SpawnScopedError,
-    StreamSink,
+    TypedStreamSink,
 };
 use corin::CallContext;
 use elfin_contracts::ProviderContract;
@@ -69,8 +70,8 @@ struct RegistryState {
 ///
 /// ## Wire Error Contract (ADR 0004 / ADR 0013 / ADR 0015)
 /// On failure, `ProviderContract` returns [`corin::core::ErrorPayload`] on both `call_iface` and
-/// `call_iface_stream` (via [`StreamSink::fail_error_payload`] /
-/// [`StreamSink::fail_after_drain_payload`]), carrying plain human-readable text in
+/// `call_iface_stream` (via [`TypedStreamSink::fail_error_payload`] /
+/// [`TypedStreamSink::fail_after_drain_payload`]), carrying plain human-readable text in
 /// `ErrorPayload.error` and structured `code`, `category`, `certainty`, `retry`, and `detail`
 /// fields (recognized end-to-end by `to_error_payload`, `AsyncStream::next`, and `TraceSink`).
 ///
@@ -707,7 +708,7 @@ impl ProviderContract for ProviderService {
         &self,
         call_ctx: CallContext,
         req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload> {
         let (model_ref, context, mut options) = match resolve_wire_request(req, self) {
             Ok(parsed) => parsed,
@@ -729,7 +730,7 @@ async fn drive_provider_stream(
     model_ref: ModelRef,
     context: Context,
     options: StreamOptions,
-    sink: StreamSink,
+    sink: TypedStreamSink<AssistantMessageEvent>,
 ) -> std::result::Result<(), Box<ErrorPayload>> {
     let fallback_model = match &model_ref {
         ModelRef::Alias(alias) => read_state(&svc.state)
@@ -748,30 +749,13 @@ async fn drive_provider_stream(
     };
     let mut saw_terminal = false;
     while let Some(ev) = stream.next().await {
-        if matches!(
-            ev,
-            crate::types::AssistantMessageEvent::Done { .. }
-                | crate::types::AssistantMessageEvent::Error { .. }
-        ) {
-            saw_terminal = true;
-        }
-        let val = match serde_json::to_value(&ev) {
-            Ok(v) => v,
-            Err(err) => {
-                let payload = ProviderError::new(
-                    ProviderErrorKind::Protocol,
-                    format!("failed to serialize stream event: {err}"),
-                )
-                .to_abi_error_payload();
-                sink.fail_after_drain_payload(payload.clone());
-                return Err(Box::new(payload));
-            }
-        };
-        if sink.send(val).await != PushOutcome::Sent {
+        let is_error = matches!(ev, AssistantMessageEvent::Error { .. });
+        saw_terminal |= is_error || matches!(ev, AssistantMessageEvent::Done { .. });
+        if sink.send(ev).await != PushOutcome::Sent {
             // Consumer dropped the stream; `stream` drops immediately and cancels upstream.
             return Ok(());
         }
-        if matches!(ev, crate::types::AssistantMessageEvent::Error { .. }) {
+        if is_error {
             let payload = match stream.result().await {
                 Err(err) => err.to_abi_error_payload(),
                 Ok(_) => ProviderError::new(
@@ -793,7 +777,7 @@ async fn drive_provider_stream(
 
 fn emit_missing_terminal_fallback(
     fallback_model: Option<&Model>,
-    sink: &StreamSink,
+    sink: &TypedStreamSink<AssistantMessageEvent>,
 ) -> std::result::Result<(), Box<ErrorPayload>> {
     let mut partial = match fallback_model {
         Some(m) => crate::types::AssistantMessage::empty_for(m),
@@ -812,7 +796,7 @@ fn emit_missing_terminal_fallback(
     let message = "provider stream ended without a terminal Done/Error event";
     partial.stop_reason = crate::types::StopReason::Error;
     partial.error_message = Some(message.to_string());
-    let fallback = crate::types::AssistantMessageEvent::Error {
+    let fallback = AssistantMessageEvent::Error {
         reason: crate::types::StopReason::Error,
         error: ProviderErrorKind::Protocol,
         message: message.to_string(),
@@ -821,25 +805,11 @@ fn emit_missing_terminal_fallback(
         retry_after_ms: None,
         partial,
     };
-    match serde_json::to_value(&fallback) {
-        Ok(v) => {
-            let payload =
-                ProviderError::new(ProviderErrorKind::Protocol, message).to_abi_error_payload();
-            if sink.fail_with_trailing_payload(v, payload.clone()) == PushOutcome::Gone {
-                return Ok(());
-            }
-            Err(Box::new(payload))
-        }
-        Err(err) => {
-            let payload = ProviderError::new(
-                ProviderErrorKind::Protocol,
-                format!("failed to serialize terminal fallback event: {err}"),
-            )
-            .to_abi_error_payload();
-            sink.fail_after_drain_payload(payload.clone());
-            Err(Box::new(payload))
-        }
+    let payload = ProviderError::new(ProviderErrorKind::Protocol, message).to_abi_error_payload();
+    if sink.fail_with_trailing_payload(fallback, payload.clone()) == PushOutcome::Gone {
+        return Ok(());
     }
+    Err(Box::new(payload))
 }
 
 fn resolve_wire_request(
@@ -928,8 +898,9 @@ mod tests {
 
     #[tokio::test]
     async fn missing_terminal_fallback_delivers_error_then_structured_failure() {
-        let (sink, mut outbound) = StreamSink::new(1);
-        assert_eq!(sink.push(serde_json::json!("queued")), PushOutcome::Sent);
+        let (sink, mut outbound) = TypedStreamSink::new(1);
+        let queued = AssistantMessageEvent::TextStart { content_index: 0 };
+        assert_eq!(sink.push(queued.clone()), PushOutcome::Sent);
         let returned = emit_missing_terminal_fallback(None, &sink)
             .expect_err("missing terminal must fail the provider stream");
         assert_eq!(returned.code, "provider.protocol");
@@ -938,17 +909,20 @@ mod tests {
         assert_eq!(returned.retry, "unknown");
         assert_eq!(returned.detail["kind"]["kind"], "protocol");
 
-        assert_eq!(
-            outbound.next().await.unwrap(),
-            Some(serde_json::json!("queued"))
-        );
+        assert_eq!(outbound.next().await.unwrap(), Some(queued));
         let event = outbound
             .next()
             .await
             .unwrap()
             .expect("fallback Error event must drain before the transport failure");
-        assert_eq!(event["type"], "error");
-        assert_eq!(event["error"]["kind"], "protocol");
+        assert!(matches!(
+            event,
+            AssistantMessageEvent::Error {
+                error: ProviderErrorKind::Protocol,
+                reason: crate::types::StopReason::Error,
+                ..
+            }
+        ));
         let terminal = outbound.next().await.unwrap_err();
         let payload = terminal
             .downcast_ref::<ErrorPayload>()
@@ -959,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_terminal_fallback_consumer_abandon_is_not_provider_failure() {
-        let (sink, outbound) = StreamSink::new(1);
+        let (sink, outbound) = TypedStreamSink::new(1);
         drop(outbound);
         assert!(emit_missing_terminal_fallback(None, &sink).is_ok());
     }

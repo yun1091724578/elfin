@@ -9,12 +9,11 @@ use crate::policy::{
     cancel_payload, evaluate_policy, resolve_workspace_policy_facts, PolicyInput, PolicyVerdict,
     WorkspacePolicyFacts,
 };
-use crate::rules::check_hard_deny_with_workspace;
 use crate::store::{
     emit_audit_record, AuditCounters, AuditEvent, AuditSender, DecisionTokenStore, SessionRuleStore,
 };
 use corin::core::sync::{Mutex, RwLock};
-use corin::core::{run_blocking_io, BlockingError, CancelToken, Ctx, ErrorPayload};
+use corin::core::{CancelToken, Ctx, ErrorPayload};
 use corin::CallContext;
 use elfin_contracts::{ApprovalContractClient, PermissionContract};
 use elfin_ir::{
@@ -154,43 +153,10 @@ impl PermissionService {
         self.tokens.consume(token, session_id, tool_name, args)
     }
 
-    /// Non-interactive Hard Deny check for L2 [`crate::PermissionCallInterceptor`], offloading
-    /// canonicalization off Tokio worker threads when `workspace_root` is configured.
-    pub(crate) async fn check_hard_deny_only_async(
-        &self,
-        tool_name: &str,
-        args: &Value,
-        cancel: &CancelToken,
-    ) -> std::result::Result<Option<(String, String)>, Box<ErrorPayload>> {
-        let cfg = self.config.read().clone();
-        if cfg.workspace_root.is_none() {
-            return Ok(check_hard_deny_with_workspace(
-                tool_name,
-                args,
-                &cfg.hard_deny_paths,
-                None,
-            ));
-        }
-        let (tool_o, args_o) = (tool_name.to_string(), args.clone());
-        match run_blocking_io(cancel.clone(), move |_| {
-            check_hard_deny_with_workspace(
-                &tool_o,
-                &args_o,
-                &cfg.hard_deny_paths,
-                cfg.workspace_root.as_deref(),
-            )
-        })
-        .await
-        {
-            Ok(hit) => Ok(hit),
-            Err(BlockingError::CancelledBeforeStart(_) | BlockingError::CancelledInFlight(_)) => {
-                Err(Box::new(cancel_payload("permission interceptor cancelled")))
-            }
-            Err(BlockingError::Failed(msg)) => Ok(Some((
-                "hard_deny.fs_check_error".to_string(),
-                format!("workspace path verification failed (fail-closed): {msg}"),
-            ))),
-        }
+    /// Snapshot both settings under the same lock for one L2 check.
+    pub(crate) fn hard_deny_config(&self) -> (Option<String>, Vec<String>) {
+        let cfg = self.config.read();
+        (cfg.workspace_root.clone(), cfg.hard_deny_paths.clone())
     }
 
     pub(crate) fn invalidate_classifier_cache(&self, session_id: &str) {

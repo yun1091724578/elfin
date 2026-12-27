@@ -14,7 +14,8 @@
 
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
-    App, BoxFuture, CallContext, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin, StreamSink,
+    App, BoxFuture, CallContext, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin,
+    TypedStreamSink,
 };
 use elfin_contracts::{
     EngineContractClient, ProviderContract, ProviderContractService, SessionContractClient,
@@ -156,7 +157,7 @@ impl ProviderContract for ScriptedProvider {
         &self,
         _ctx: CallContext,
         req: ProviderCallRequest,
-        sink: StreamSink,
+        sink: TypedStreamSink<AssistantMessageEvent>,
     ) -> std::result::Result<(), ErrorPayload> {
         self.recorded.lock().push(req.context);
         let msg = self
@@ -168,9 +169,7 @@ impl ProviderContract for ScriptedProvider {
             reason: msg.stop_reason,
             message: msg,
         };
-        let _ = sink
-            .send(serde_json::to_value(ev).expect("serialize done"))
-            .await;
+        let _ = sink.send(ev).await;
         sink.close();
         Ok(())
     }

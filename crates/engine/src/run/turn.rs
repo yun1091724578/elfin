@@ -25,6 +25,7 @@ use crate::run::turn_context::{
 };
 use crate::session::Clock;
 use corin::core::Ctx;
+use elfin_contracts::wire_decode_error;
 
 use elfin_ir::{
     context_request_fingerprint, AgentEvent, AssistantMessage, AssistantMessageEvent,
@@ -157,7 +158,7 @@ pub(crate) async fn call_provider_turn(
 
         if let Some(failure) = pending_error.take() {
             return match next_item {
-                Err(_) => ProviderStreamOutcome::ProviderError(failure),
+                Err(err) if wire_decode_error(&err).is_none() => ProviderStreamOutcome::ProviderError(failure),
                 Ok(None) => ProviderStreamOutcome::ProviderError(ProviderFailure {
                     kind: ProviderErrorKind::Protocol,
                     message: "provider@1 stream closed normally after Error event; expected structured transport failure"
@@ -171,7 +172,7 @@ pub(crate) async fn call_provider_turn(
                     tool_calls_observed: failure.tool_calls_observed,
                     from_error_event: false,
                 }),
-                Ok(Some(_)) => ProviderStreamOutcome::ProviderError(ProviderFailure {
+                Ok(Some(_)) | Err(_) => ProviderStreamOutcome::ProviderError(ProviderFailure {
                     kind: ProviderErrorKind::Protocol,
                     message: "provider@1 stream emitted another event after Error event"
                         .to_string(),
@@ -220,8 +221,8 @@ pub(crate) async fn call_provider_turn(
                         }
                         tail = tokio::time::timeout(TRANSPORT_SETTLE_TIMEOUT, provider_stream.next()) => match tail {
                             Ok(Ok(None)) => return ProviderStreamOutcome::Done(message),
-                            Ok(Ok(Some(_))) => "emitted another event after Done",
-                            Ok(Err(_)) => "failed after Done",
+                            Ok(Err(err)) if wire_decode_error(&err).is_none() => "failed after Done",
+                            Ok(Ok(Some(_)) | Err(_)) => "emitted another event after Done",
                             Err(_) => "did not close after Done",
                         },
                     };
@@ -248,7 +249,7 @@ pub(crate) async fn call_provider_turn(
 }
 
 async fn handle_provider_stream_item(
-    item: corin::core::Result<Option<serde_json::Value>>,
+    item: corin::core::Result<Option<AssistantMessageEvent>>,
     turn: u32,
     acc: &mut PartialAccumulator,
     clock: &dyn Clock,
@@ -256,44 +257,20 @@ async fn handle_provider_stream_item(
     usage_recorded: &mut bool,
 ) -> Option<ProviderStreamOutcome> {
     match item {
-        Ok(Some(val)) => {
-            let ev: AssistantMessageEvent = match serde_json::from_value(val) {
-                Ok(e) => e,
-                Err(err) => {
-                    let partial = acc.snapshot(StopReason::Error, clock);
-                    if !*usage_recorded {
-                        add_partial_usage(state, &partial);
-                        *usage_recorded = true;
-                    }
-                    return Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
-                        kind: ProviderErrorKind::Protocol,
-                        message: format!(
-                            "provider@1::stream emitted invalid AssistantMessageEvent: {err}"
-                        ),
-                        status: None,
-                        provider_code: None,
-                        retry_after_ms: None,
-                        partial,
-                        withdrawn_chars: acc.streamed_text_chars(),
-                        answer_text_exposed: acc.has_exposed_answer_text(),
-                        tool_calls_observed: acc.tool_calls_observed,
-                        from_error_event: false,
-                    }));
-                }
-            };
+        Ok(Some(ev)) => {
             acc.on_event(&ev);
+            // Only terminal events also feed settlement. Move all deltas straight through.
+            let terminal = matches!(
+                ev,
+                AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+            )
+            .then(|| ev.clone());
             state
                 .sink
-                .emit(
-                    AgentEvent::ModelEvent {
-                        turn,
-                        event: ev.clone(),
-                    },
-                    &state.budget,
-                )
+                .emit(AgentEvent::ModelEvent { turn, event: ev }, &state.budget)
                 .await;
 
-            match ev {
+            match terminal? {
                 AssistantMessageEvent::Done { message, .. } => {
                     if !*usage_recorded {
                         record_turn_usage(state, &message.usage);
@@ -356,7 +333,9 @@ async fn handle_provider_stream_item(
             }))
         }
         Err(err) => {
-            let stop_reason = if state.budget.is_cancelled() {
+            let decode_error = wire_decode_error(&err);
+            let cancelled = decode_error.is_none() && state.budget.is_cancelled();
+            let stop_reason = if cancelled {
                 StopReason::Aborted
             } else {
                 StopReason::Error
@@ -365,14 +344,15 @@ async fn handle_provider_stream_item(
             let answer_text_exposed = acc.has_exposed_answer_text();
             let partial = acc.snapshot(stop_reason, clock);
             if !*usage_recorded {
-                if partial.is_some()
+                if decode_error.is_some()
+                    || partial.is_some()
                     || corin::core::to_error_payload(err.as_ref()).certainty != "not_executed"
                 {
                     add_partial_usage(state, &partial);
                 }
                 *usage_recorded = true;
             }
-            if state.budget.is_cancelled() {
+            if cancelled {
                 return Some(ProviderStreamOutcome::Cancelled {
                     partial,
                     withdrawn_chars,
@@ -381,7 +361,12 @@ async fn handle_provider_stream_item(
             let classified = classify_provider_call_error(&err);
             Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                 kind: classified.kind,
-                message: classified.message,
+                message: match decode_error {
+                    Some(msg) => {
+                        format!("provider@1::stream emitted invalid AssistantMessageEvent: {msg}")
+                    }
+                    None => classified.message,
+                },
                 status: classified.status,
                 provider_code: classified.provider_code,
                 retry_after_ms: classified.retry_after_ms,

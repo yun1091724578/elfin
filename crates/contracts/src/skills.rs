@@ -5,7 +5,7 @@ use elfin_ir::{
     SkillStatusReport, SkillTrustOutcome,
 };
 
-#[corin::service(name = "skills", version = 1, envelope = "object")]
+#[corin::service(name = "skills", version = 1, envelope = "object", native = true)]
 pub trait SkillsContract {
     /// Inspect skill service availability, snapshot generation, total count, and active budgets.
     async fn capabilities(

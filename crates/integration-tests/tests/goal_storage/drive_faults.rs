@@ -1,7 +1,7 @@
 //! Controlled transport faults against the actual Driver and JSONL CAS.
 use super::*;
 use corin::core::{
-    CallContext, CallInterceptor, CallInvocation, ErrorPayload, InterceptDecision, StreamSink,
+    CallContext, CallInterceptor, CallInvocation, ErrorPayload, InterceptDecision, TypedStreamSink,
 };
 use elfin_contracts::EngineControl;
 use elfin_ir::{
@@ -81,20 +81,20 @@ impl EngineControl for Frames {
         &self,
         _ctx: CallContext,
         q: ControlledRun,
-        sink: StreamSink,
+        sink: TypedStreamSink<ControlledEvent>,
     ) -> Result<(), ErrorPayload> {
         let mut q = q;
         self.runs.fetch_add(1, Ordering::SeqCst);
         let _ = sink
-            .send(json!(ControlledEvent::Event(frame(
+            .send(ControlledEvent::Event(frame(
                 1,
                 AgentEvent::RunStarted {
                     session_id: ID.into(),
                     run_id: "r".into(),
                     client_run_id: None,
-                    parent_run_id: None
-                }
-            ))))
+                    parent_run_id: None,
+                },
+            )))
             .await;
         if matches!(self.fault, Fault::Stall) {
             _ctx.cancel().cancelled().await;
@@ -112,10 +112,10 @@ impl EngineControl for Frames {
         };
         for seq in 2..end {
             let _ = sink
-                .send(json!(ControlledEvent::Event(frame(
+                .send(ControlledEvent::Event(frame(
                     seq,
-                    AgentEvent::TurnStarted { turn: 1 }
-                ))))
+                    AgentEvent::TurnStarted { turn: 1 },
+                )))
                 .await;
         }
         if matches!(self.fault, Fault::FloodStall) {
@@ -186,30 +186,30 @@ impl EngineControl for Frames {
             }
             _ => AgentEvent::RunCompleted { result },
         };
-        let terminal = json!(ControlledEvent::Terminal {
-            event: frame(end, event),
+        let terminal = || ControlledEvent::Terminal {
+            event: frame(end, event.clone()),
             evidence: RunEvidence {
-                owner: q.owner,
+                owner: q.owner.clone(),
                 commit: CommitOutcome::NotRequired,
                 initial_input_observation: InitialInputObservation::NotSubmitted,
                 cost_complete: true,
-                blockers: vec![]
-            }
-        });
+                blockers: vec![],
+            },
+        };
         if !matches!(self.fault, Fault::Missing) {
-            let _ = sink.send(terminal.clone()).await;
+            let _ = sink.send(terminal()).await;
         }
         match self.fault {
             Fault::NoClose => _ctx.cancel().cancelled().await,
             Fault::Duplicate => {
-                let _ = sink.send(terminal).await;
+                let _ = sink.send(terminal()).await;
             }
             Fault::Trailing => {
                 let _ = sink
-                    .send(json!(ControlledEvent::Event(frame(
+                    .send(ControlledEvent::Event(frame(
                         end + 1,
-                        AgentEvent::TurnStarted { turn: 2 }
-                    ))))
+                        AgentEvent::TurnStarted { turn: 2 },
+                    )))
                     .await;
             }
             Fault::AfterError | Fault::SavedTail => {
