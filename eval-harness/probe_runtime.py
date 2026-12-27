@@ -93,11 +93,15 @@ print('access denied as expected')
                    *(["--isolate-tools"] if isolated else []), "-p", "Check the example project."]
             start = time.monotonic()
             try:
-                p = subprocess.run(cmd, cwd=ws, env=env, timeout=150, capture_output=True)
+                p = subprocess.run(
+                    cmd, cwd=ws, env=env, stdin=subprocess.DEVNULL, timeout=150, capture_output=True
+                )
             finally:
                 leases = list((home / ".elfin" / "sandbox-acls").glob("*.manifest.json"))
                 if leases:
-                    subprocess.run([exe, "sandbox", "cleanup", ws], env=env, cwd=ws, check=True)
+                    subprocess.run(
+                        [exe, "sandbox", "cleanup", ws], env=env, cwd=ws, stdin=subprocess.DEVNULL, check=True
+                    )
             changed = [str(path) for path in saved if acl(path) != saved[path]]
             messages = ([str(m["content"]) for m in server.requests[-1]["messages"]
                          if m["role"] == "tool"] if server.requests else [])

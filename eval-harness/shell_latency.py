@@ -16,7 +16,7 @@ def probe(cli, count, scenario, delay_ms):
         "empty": {"command": "git", "argv": ["--version"]},
         "short": {"command": sys.executable, "argv": ["-I", "-c", "print(1)"]},
         "timeout": {"command": sys.executable, "argv": ["-I", "-c", "import time; time.sleep(5)"],
-                    "timeout_ms": 250},
+                    "timeout_ms": 250, "kill_on_timeout": True},
     }[scenario]
 
     classifier_calls = 0
@@ -66,7 +66,8 @@ def probe(cli, count, scenario, delay_ms):
                 "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--model", "gpt-4o",
                 "--api-key-env", "PROBE_KEY", "--max-turns", str(count + 2),
                 "--max-tool-calls", str(count + 1), "-p", "Run the local timing fixture."],
-                cwd=workspace, env=env, stdout=subprocess.PIPE, timeout=60 + 10 * count, check=True)
+                cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                timeout=60 + 10 * count, check=True)
         finally:
             server.shutdown()
     starts = {}

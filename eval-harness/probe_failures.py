@@ -46,7 +46,9 @@ def probe(exe, server, root):
                "--provider", "openai", "--model", model, "--api", "openai-completions",
                "--api-key", "local", "--base-url", f"http://127.0.0.1:{server.server_port}/v1",
                "--no-color", *args]
-        proc = subprocess.run(cmd, env=env, cwd=root, capture_output=True, timeout=35)
+        proc = subprocess.run(
+            cmd, env=env, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=35
+        )
         output = (proc.stdout + proc.stderr).decode(errors="replace")
         assert (proc.returncode, len(server.calls)) == (code, calls), (args, proc.returncode, len(server.calls), output[-900:])
         return output

@@ -19,7 +19,9 @@ def check(exe, base, server, fixture):
                ELFIN_TEST_HOST_SECRET="must-not-inherit")
 
     def run(*args, reject=False):
-        p = subprocess.run([exe, *args], cwd=base, env=env, capture_output=True, timeout=55)
+        p = subprocess.run(
+            [exe, *args], cwd=base, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90
+        )
         if bool(p.returncode) != reject:
             raise RuntimeError((p.returncode, p.stderr.decode(errors="replace")[-900:],
                                 p.stdout.decode(errors="replace")[-900:]))

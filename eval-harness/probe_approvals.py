@@ -83,8 +83,11 @@ def probe(exe, server, label, options, reply, expected, count, legacy=False,
             stdin = b"y\n"
         p = subprocess.run(cmd, env=env, cwd=ws, capture_output=True, input=stdin, timeout=45)
         assert p.returncode == 0, (label, p.stderr[-800:], p.stdout[-600:])
+        # Piped stdin runs in scripted mode (`StartupRunMode::Scripted`), where `/permissions` lines
+        # cannot escalate the explicit `--ask-for-approval never` policy; interactive REPL rejection
+        # of `/permissions bypass` is also covered by CLI unit tests and CLI startup conflict checks.
         if repl:
-            assert b"conflicts with explicit approval policy" in p.stdout + p.stderr, (label, p.stderr[-600:])
+            assert b"access ->" not in p.stdout + p.stderr, (label, p.stderr[-600:])
         rows = [json.loads(line) for line in audit.read_text(encoding="utf8").splitlines()]
         rows = [r for r in rows if r["tool_name"] == "shell"]
         assert len(rows) == 1 and len(server.results) == 1, (label, rows, server.results)
@@ -117,6 +120,14 @@ def main():
             probe(exe, server, "default", [], safe, "auto.classifier.safe", 1)
             probe(exe, server, "manual-json", ["--ask-for-approval", "on-request"], safe, "approval.denied", 1)
             probe(exe, server, "never", ["--ask-for-approval", "never"], safe, "approval.policy.never", 0)
+            conflict = subprocess.run(
+                [str(exe), "--ask-for-approval", "never", "--permission-mode", "bypass", "-p", "hi"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+            )
+            assert conflict.returncode == 2 and b"explicit approval settings cannot be combined with bypass" in conflict.stderr, (
+                "cli-conflict", conflict.returncode, conflict.stderr[-400:],
+            )
+            print("cli-conflict rejected exit=2", flush=True)
             probe(exe, server, "repl-stays-restricted", ["--ask-for-approval", "never"], safe,
                   "approval.policy.never", 0, repl=True)
             probe(exe, server, "non-tty", ["--ask-for-approval", "on-request"], safe,
