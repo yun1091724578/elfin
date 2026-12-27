@@ -198,11 +198,11 @@ async fn execute(
             }
             v = stream.next() => v.map_err(err)?,
         };
-        let Some(raw) = item else { break };
+        let Some(event) = item else { break };
         if terminal.is_some() {
             return Err("trailing driver event".into());
         }
-        match serde_json::from_value::<DriverEvent>(raw).map_err(err)? {
+        match event {
             DriverEvent::Started { drive_id, .. } if id.is_none() => id = Some(drive_id),
             DriverEvent::Finished { goal } => terminal = Some(*goal),
             DriverEvent::Started { .. } => return Err("duplicate drive".into()),

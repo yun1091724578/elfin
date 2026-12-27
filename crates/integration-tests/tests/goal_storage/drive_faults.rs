@@ -263,11 +263,11 @@ async fn isolated(
     let client = DriverContractClient::new(slot.get().unwrap());
     (app, client, frames, fiber)
 }
-pub(super) async fn failed(mut stream: corin::core::AsyncStream) {
+pub(super) async fn failed(mut stream: corin::core::TypedAsyncStream<DriverEvent>) {
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             match stream.next().await {
-                Ok(Some(v)) => assert!(v.get("Finished").is_none()),
+                Ok(Some(event)) => assert!(!matches!(event, DriverEvent::Finished { .. })),
                 Ok(None) => panic!("unexpected successful close"),
                 Err(_) => break,
             }

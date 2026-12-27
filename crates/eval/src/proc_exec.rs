@@ -1,11 +1,11 @@
 //! Bounded synchronous subprocess execution for `elfin-eval` with OS Job Object / process-tree
 //! termination on timeout and capped stdout/stderr capture.
 
-use corin_process::{JobLimits, ManagedChild};
+use corin_process::{sandbox::launch_managed, DefaultProcessLauncher, JobLimits, SandboxPolicy};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,17 +13,6 @@ static EVAL_PROC_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISK_SAFETY_CAP: u64 = 2 * MAX_CAPTURE_BYTES;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Single pinned production `std::process::Command::spawn()` call site for `elfin-eval`
-/// (tracked by `xtask arch`).
-fn spawn_eval_child(cmd: &mut Command) -> std::io::Result<Child> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    cmd.spawn()
-}
 
 struct TempIoFiles {
     out_path: PathBuf,
@@ -102,9 +91,8 @@ fn combined_temp_output_bytes(temp_files: &TempIoFiles) -> u64 {
     out_len.saturating_add(err_len)
 }
 
-/// Run a synchronous `Command` to completion under a wall-clock `timeout`, attaching it to a
-/// [`ManagedChild`] Job Object / process group so a timed-out subprocess tree is terminated and
-/// reaped rather than hanging `elfin-eval`.
+/// Run a synchronous `Command` under a wall-clock `timeout`. On timeout,
+/// [`corin_process::ManagedChild`] terminates and reaps the subprocess tree.
 pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -126,9 +114,13 @@ fn run_command_with_timeout_and_cap(
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));
 
-    let child = spawn_eval_child(cmd).map_err(|e| format!("{label}: spawn failed: {e}"))?;
-    let mut guard = ManagedChild::attach(child, JobLimits::default())
-        .map_err(|e| format!("{label}: attach ManagedChild: {e}"))?;
+    let (mut guard, _) = launch_managed(
+        cmd,
+        &DefaultProcessLauncher,
+        &SandboxPolicy::default(),
+        JobLimits::default(),
+    )
+    .map_err(|e| format!("{label}: spawn failed: {e}"))?;
 
     let deadline = Instant::now() + timeout;
     let status: ExitStatus = loop {
@@ -186,6 +178,24 @@ mod tests {
         assert!(read_bounded_file(&files.out_path, 3).is_err());
         std::fs::remove_file(&files.out_path).unwrap();
         assert!(read_bounded_file(&files.out_path, 4).is_err());
+    }
+
+    #[test]
+    fn eval_command_captures_stdout_and_stderr_separately() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/D", "/C", "(echo out)&(echo err) 1>&2"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo out; echo err >&2"]);
+            c
+        };
+        let output =
+            run_command_with_timeout(&mut cmd, Duration::from_secs(5), "stdio-test").unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.trim_ascii_end(), b"out");
+        assert_eq!(output.stderr.trim_ascii_end(), b"err");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Driver owns this optional contract together with its public Goal types.
 //! Only the isolated host supplies bindings and decisions. No command on the wire.
 use crate::domain::{Caps, Check, Definition, GoalSnapshot, Key, Stop, Verification};
-use corin::core::{BoxFuture, CancelToken, StreamSink};
+use corin::core::{BoxFuture, CancelToken, TypedStreamSink};
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{goal::AdmissionRefusal, AgentEventEnvelope, SessionLoadRequest};
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,13 @@ pub enum DriverEvent {
     },
 }
 
-#[corin::service(name = "driver", version = 1, envelope = "object", stream_window = 16)]
+#[corin::service(
+    name = "driver",
+    version = 1,
+    envelope = "object",
+    native = true,
+    stream_window = 16
+)]
 pub trait DriverContract {
     async fn get(
         &self,
@@ -108,12 +114,12 @@ pub trait DriverContract {
         ctx: CallContext,
         #[flatten] req: Abandon,
     ) -> std::result::Result<View, ErrorPayload>;
-    #[stream]
+    #[stream(item = DriverEvent)]
     async fn drive_stream(
         &self,
         ctx: CallContext,
         #[flatten] req: Start,
-        sink: StreamSink,
+        sink: TypedStreamSink<DriverEvent>,
     ) -> std::result::Result<(), ErrorPayload>;
 }
 

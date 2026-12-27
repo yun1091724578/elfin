@@ -6,7 +6,7 @@ use crate::{
     runtime::{fault, invalid, owner, Calls, Lease, Result},
     stream::{self, Observation, CLEANUP_MS},
 };
-use corin::core::{CancelToken, ManagedStreamSink};
+use corin::core::{CancelToken, ManagedTypedStreamSink};
 use elfin_ir::{
     goal::{AdmissionRefusal, Change, ControlledRun},
     RunRequest, TurnBudget,
@@ -50,7 +50,7 @@ pub async fn drive(
     mut calls: Calls,
     lease: Lease,
     req: Start,
-    sink: &ManagedStreamSink,
+    sink: &ManagedTypedStreamSink<DriverEvent>,
 ) -> Result<()> {
     let started = Instant::now();
     let permit = calls
@@ -69,7 +69,7 @@ async fn drive_admitted(
     calls: Calls,
     lease: Lease,
     req: Start,
-    sink: &ManagedStreamSink,
+    sink: &ManagedTypedStreamSink<DriverEvent>,
     started: Instant,
 ) -> Result<()> {
     let (old, v) = calls.read(&req.key).await?;
@@ -247,7 +247,7 @@ async fn dispatch(
     calls: &Calls,
     g: &Goal,
     p: Pending,
-    sink: &ManagedStreamSink,
+    sink: &ManagedTypedStreamSink<DriverEvent>,
     deadline: Instant,
     since: Instant,
 ) -> Result<Observation> {

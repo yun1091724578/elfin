@@ -19,16 +19,8 @@ pub(crate) struct SpawnAllowEntry {
 ///
 /// Keyed by `(file, enclosing_symbol, call_kind)` rather than file totals, so replacing an
 /// allowlisted spawn with an unregistered one elsewhere in the same file always fails CI.
-/// Production tools delegate process creation to Corin. Evaluation runs separate host binaries.
-pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
-    SpawnAllowEntry {
-        file: "crates/eval/src/proc_exec.rs",
-        enclosing_fn: "spawn_eval_child",
-        call_kind: ".spawn()",
-        count: 1,
-        boundary: "std::process::Command::spawn for bounded eval subprocesses; reaped by ManagedChild Job Object / process-tree kill on wall-clock timeout",
-    },
-];
+/// Production tools and evaluation delegate process creation to Corin.
+pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CrateRule {

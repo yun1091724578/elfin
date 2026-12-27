@@ -3,7 +3,7 @@
 use crate::api::DriverEvent;
 use crate::domain::{Caps, Check, Commit, Facts, Halt, Input, Report, Run, Usage};
 use crate::runtime::{fault, remote, Calls, Result};
-use corin::core::{ManagedStreamSink, PushOutcome, TypedAsyncStream};
+use corin::core::{ManagedTypedStreamSink, PushOutcome, TypedAsyncStream};
 use elfin_contracts::wire_decode_error;
 use elfin_ir::{goal::*, AgentEvent, AgentEventEnvelope, RunStatus, StopReason};
 use std::time::Duration;
@@ -12,11 +12,14 @@ use tokio::time::{timeout, timeout_at, Instant};
 pub const CLEANUP_MS: u64 = 500;
 const SEND: Duration = Duration::from_millis(250);
 
-pub async fn send(sink: &ManagedStreamSink, event: DriverEvent, until: Instant) -> Result<()> {
-    let value = serde_json::to_value(event).map_err(|_| fault("encode"))?;
+pub async fn send(
+    sink: &ManagedTypedStreamSink<DriverEvent>,
+    event: DriverEvent,
+    until: Instant,
+) -> Result<()> {
     if Instant::now() >= until
         || !matches!(
-            timeout_at(until.min(Instant::now() + SEND), sink.send(value)).await,
+            timeout_at(until.min(Instant::now() + SEND), sink.send(event)).await,
             Ok(PushOutcome::Sent)
         )
     {
@@ -179,7 +182,7 @@ async fn drain(
     stream: &mut TypedAsyncStream<ControlledEvent>,
     owner: &Owner,
     version: u64,
-    sink: &ManagedStreamSink,
+    sink: &ManagedTypedStreamSink<DriverEvent>,
     until: Instant,
     slow: &mut bool,
     decoder: &mut Decoder,
@@ -262,7 +265,7 @@ pub async fn receive(
     mut stream: TypedAsyncStream<ControlledEvent>,
     owner: &Owner,
     version: u64,
-    sink: &ManagedStreamSink,
+    sink: &ManagedTypedStreamSink<DriverEvent>,
     until: Instant,
 ) -> Result<Observation> {
     let mut slow = false;

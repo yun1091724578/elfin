@@ -158,7 +158,7 @@ async fn ignored_checker_cancel_keeps_pending_and_releases_slot() {
 async fn notification_backpressure_cannot_reverse_commit() {
     let (dir, _, db, g) = setup();
     let (app, client, frames, _) = isolated(&dir, Fault::NotifyFull).await;
-    let stream = client.drive_stream(start(&g)).unwrap();
+    let mut stream = client.drive_stream(start(&g)).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while current(&db).rounds() == 0 || view(&client).await.drive_id.is_some() {
             tokio::task::yield_now().await;
@@ -166,7 +166,26 @@ async fn notification_backpressure_cannot_reverse_commit() {
     })
     .await
     .unwrap();
-    failed(stream).await;
+    // Drain the full window in order before observing the failed notification.
+    tokio::time::timeout(Duration::from_secs(6), async {
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Some(DriverEvent::Started { .. })
+        ));
+        for seq in 1..16 {
+            assert!(matches!(
+                stream.next().await.unwrap(),
+                Some(DriverEvent::Engine { event, .. }) if event.seq == seq
+            ));
+        }
+        let err = stream.next().await.unwrap_err();
+        assert_eq!(
+            corin::core::to_error_payload(err.as_ref()).code,
+            "driver.delivery_failed"
+        );
+    })
+    .await
+    .unwrap();
     assert_eq!(current(&db).rounds(), 1);
     assert_eq!(frames.runs.load(Ordering::SeqCst), 1);
     assert_eq!(frames.cancels.load(Ordering::SeqCst), 0);

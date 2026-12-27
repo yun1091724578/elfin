@@ -4,7 +4,10 @@ use crate::{
     flow,
     runtime::{fault, fresh_id, invalid, owner, same, Calls, Service, Slot},
 };
-use corin::core::{BoxFuture, CallContext, Config, Ctx, ErrorPayload, Inject, Plugin, StreamSink};
+use corin::core::{
+    BoxFuture, CallContext, Config, Ctx, ErrorPayload, Inject, ManagedTypedStreamSink, Plugin,
+    TypedStreamSink,
+};
 use elfin_ir::{
     goal::{Change, StopIntent, ENGINE_CONTROL_KEY, SERVICE_KEY},
     SessionLoadRequest,
@@ -295,7 +298,7 @@ impl DriverContract for Service {
         &self,
         ctx: CallContext,
         req: Start,
-        sink: StreamSink,
+        sink: TypedStreamSink<DriverEvent>,
     ) -> Result<(), ErrorPayload> {
         let opened = self
             .calls(ctx, "drive_stream")
@@ -319,13 +322,13 @@ impl DriverContract for Service {
 
 // Construct both the managed sink and captured lease before the first poll.
 fn producer<F>(
-    sink: StreamSink,
+    sink: TypedStreamSink<DriverEvent>,
     scope: corin::core::CancelToken,
     cancel: corin::core::CancelToken,
     start: F,
 ) -> impl std::future::Future<Output = ()>
 where
-    F: AsyncFnOnce(&corin::core::ManagedStreamSink) -> Reply<()>,
+    F: AsyncFnOnce(&ManagedTypedStreamSink<DriverEvent>) -> Reply<()>,
 {
     let guard = sink.into_managed(*fault("producer_dropped"));
     async move {
@@ -356,7 +359,7 @@ mod tests {
             revision: 1,
         };
         let lease = slot.acquire(&key).unwrap();
-        let (sink, mut stream) = StreamSink::new(1);
+        let (sink, mut stream) = TypedStreamSink::new(1);
         let fut = producer(
             sink,
             CancelToken::new(),

@@ -158,11 +158,11 @@ fn start(g: &Goal) -> Start {
         version: g.expected_version(),
     }
 }
-async fn consume(mut stream: corin::core::AsyncStream) -> Vec<DriverEvent> {
+async fn consume(mut stream: corin::core::TypedAsyncStream<DriverEvent>) -> Vec<DriverEvent> {
     tokio::time::timeout(Duration::from_secs(12), async {
         let mut out = vec![];
-        while let Some(v) = stream.next().await.unwrap() {
-            out.push(serde_json::from_value(v).unwrap());
+        while let Some(event) = stream.next().await.unwrap() {
+            out.push(event);
         }
         assert!(matches!(out.last(), Some(DriverEvent::Finished { .. })));
         out

@@ -115,7 +115,16 @@ async fn dedicated_host_excludes_aliases_other_sessions_and_duplicate_owners() {
     let mut shared = second.binding();
     shared.workspace = e.workspace.path().into();
     assert!(second.open(shared).await.is_err());
-    let _ = e.create(h.client()).await;
+    let mut req = e.create(h.client()).await;
+    req.key.instance ^= 1;
+    let err = match h.client().drive_stream(req) {
+        Err(err) => err,
+        Ok(mut stream) => stream.next().await.unwrap_err(),
+    };
+    assert_eq!(
+        corin::core::to_error_payload(err.as_ref()).code,
+        "host.drive_closed"
+    );
     assert!(h
         .client()
         .get(SessionLoadRequest {
@@ -288,8 +297,8 @@ async fn one_drive_two_checks_one_real_repair() {
     let mut phases = Vec::new();
     let mut starts = 0;
     tokio::time::timeout(Duration::from_secs(115), async {
-        while let Some(v) = stream.next().await.unwrap() {
-            match serde_json::from_value::<DriverEvent>(v).unwrap() {
+        while let Some(event) = stream.next().await.unwrap() {
+            match event {
                 DriverEvent::Started { .. } => starts += 1,
                 DriverEvent::RoundSettled { goal, .. } => {
                     eprintln!(
